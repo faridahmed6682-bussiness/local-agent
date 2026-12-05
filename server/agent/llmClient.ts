@@ -36,7 +36,7 @@
 // full tool output. If the cheap model makes bad tool choices, the guardrail
 // escalates that turn to an OpenRouter free model (see apiOrchestrator.ts).
 // Hydrogen is never the escalation target.
-import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, type TaskKind } from './modelChain.ts';
+import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 
 // ---------------------------------------------------------------------------
@@ -215,12 +215,18 @@ function verifiedEnvChain(varName: string): string[] | null {
  * live, in order). getChainForTask() appends 3 `auto:` floor entries AFTER
  * the limit cut, so a chain can hold up to limit + 3 entries.
  */
+function prependPreferredModel(pref: string | undefined, chain: string[]): string[] {
+  if (!pref) return chain;
+  return [pref, ...chain.filter((m) => m !== pref)];
+}
+
 export function liveChain(task: TaskKind, envVar: string, seed: string[]): string[] {
   const override = verifiedEnvChain(envVar);
   if (override) return override;
+  const pref = getPreferredModelForTask(task);
   const chain = getChainForTask(task, undefined, 8).map((e) => e.model);
-  if (chain.length) return chain;
-  return seed.filter((m) => m.startsWith('auto:'));
+  if (chain.length) return prependPreferredModel(pref, chain);
+  return prependPreferredModel(pref, seed.filter((m) => m.startsWith('auto:')));
 }
 
 export function codingChain(): string[] { return liveChain('coding', 'FREE_LLM_API_MODEL_CODING', CODING_SEED); }
@@ -239,7 +245,9 @@ export function planningChain(): string[] { return liveChain('planning', 'FREE_L
  * default chain (both call chatChain()).
  */
 export function chatChain(): string[] {
-  return verifiedEnvChain('FREE_LLM_API_MODEL_CHAT') ?? cheapChain();
+  const envOverride = verifiedEnvChain('FREE_LLM_API_MODEL_CHAT');
+  if (envOverride) return envOverride;
+  return prependPreferredModel(getPreferredModelForTask('chat'), cheapChain());
 }
 
 /**
@@ -773,6 +781,8 @@ export function routeTurnModel(prompt: string, configuredDefault: string, taskOv
     const chain = planningChain();
     return chain[0] || configuredDefault;
   }
+  const taskPref = getPreferredModelForTask(task === 'coding' ? 'coding' : 'chat');
+  if (taskPref) return taskPref;
   return cheapChain()[0] || configuredDefault;
 }
 

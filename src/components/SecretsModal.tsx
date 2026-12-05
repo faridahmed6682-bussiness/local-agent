@@ -28,7 +28,9 @@ import {
   getPreferOnlyCustomKeys,
   setPreferOnlyCustomKeys,
   getLastSuccessfulKeyId,
-  setLastSuccessfulKeyId
+  setLastSuccessfulKeyId,
+  normalizeClientKeyGroup,
+  saveLocalKeysAndSync,
 } from '../lib/secretsManager';
 
 interface SecretsModalProps {
@@ -88,6 +90,7 @@ interface PoolEntry {
   limitLabel?: string | null;
   dailyResetAt?: number | null;
   retryInSec?: number;
+  group?: string | null;
 }
 
 function asPoolEntry(value: unknown): PoolEntry | null {
@@ -113,6 +116,7 @@ function asPoolEntry(value: unknown): PoolEntry | null {
     limitLabel: asString(value.limitLabel),
     dailyResetAt: asNumber(value.dailyResetAt),
     retryInSec: asNumber(value.retryInSec),
+    group: asString(value.group) ?? null,
   };
 }
 
@@ -220,6 +224,8 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   // cross-provider model (e.g. a Groq key saved with a Gemini model) would
   // fail. Key VALUES are never shown back — results show only provider + a
   // 4-char hint.
+  const [bulkGroup, setBulkGroup] = useState('');
+  const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkText, setBulkText] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
@@ -232,16 +238,26 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     return null;
   };
 
-  const handleAddBulkKeys = () => {
+  const handleAddBulkKeys = async () => {
     const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (!lines.length) return;
+    if (!lines.length || bulkBusy) return;
+    const normGroup = normalizeClientKeyGroup(bulkGroup);
+    if (!normGroup.ok) {
+      setBulkError(normGroup.reason);
+      return;
+    }
+    setBulkError(null);
     setBulkBusy(true);
     setBulkResults([]);
-    // addLocalKey() does NOT dedupe — check against the existing local pool
-    // (plus keys added earlier in this same run) before saving.
-    const seen = new Set(getLocalKeys().map((k) => k.apiKey));
+
+    const existing = getLocalKeys();
+    const seen = new Set(existing.map((k) => k.apiKey));
     const results: BulkResult[] = [];
-    for (const line of lines) {
+    const pendingEntries: Array<{ resultIdx: number; entry: KeyConfig }> = [];
+    let testKeyForbidden = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const provider = detectProvider(line);
       const hint = `${line.slice(0, 4)}…`;
       if (!provider) {
@@ -252,23 +268,80 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         results.push({ provider, hint, status: 'exists', message: 'এই key আগেই পুলে আছে।' });
         continue;
       }
-      try {
-        const model = getProviderPreset(provider).models[0]?.id || 'gemini-3.8-flash';
-        addLocalKey({
-          name: `${provider.toUpperCase()} (${model.split('/').pop() ?? model})`,
-          apiKey: line,
-          provider,
-          model,
-          isActive: true,
-          rpmLimit: provider === 'gemini' || provider === 'groq' ? 15 : 20,
-        });
-        seen.add(line);
-        results.push({ provider, hint, status: 'added' });
-      } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : '';
-        results.push({ provider, hint, status: 'failed', message: message || 'যোগ করা যায়নি' });
+      seen.add(line);
+      const model = getProviderPreset(provider).models[0]?.id || 'gemini-3.8-flash';
+
+      // Verify sequentially before adding when caller can call test-key;
+      // non-owner pairings (403) fall back to server-side verifyNewSecretsKeys.
+      if (!testKeyForbidden) {
+        try {
+          const { res, data } = await postTestKey({
+            provider,
+            apiKey: line,
+            model,
+            draft: true,
+          });
+          if (res.status === 403) {
+            testKeyForbidden = true;
+          } else if (!data) {
+            results.push({ provider, hint, status: 'failed', message: SERVER_WAKING_MESSAGE });
+            continue;
+          } else {
+            const body = asTestKeyResponse(data);
+            const ok = Boolean(res.ok && (body?.success || body?.valid));
+            if (!ok) {
+              results.push({ provider, hint, status: 'failed', message: body?.message || body?.error || 'Key যাচাই ব্যর্থ হয়েছে' });
+              continue;
+            }
+          }
+        } catch (err: unknown) {
+          const message = errorMessage(err);
+          results.push({ provider, hint, status: 'failed', message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
+          continue;
+        }
+      }
+
+      const uniqueName = `${provider.toUpperCase()} (${model.split('/').pop() ?? model}) #${String(i + 1)}`;
+      const entry: KeyConfig = {
+        id: `key_${String(Date.now())}_${String(i)}_${Math.random().toString(36).slice(2, 6)}`,
+        provider,
+        name: uniqueName,
+        apiKey: line,
+        model,
+        isActive: true,
+        rpmLimit: provider === 'gemini' || provider === 'groq' ? 15 : 20,
+        status: 'healthy',
+        ...(normGroup.group ? { group: normGroup.group } : {}),
+      };
+      const resultIdx = results.push({ provider, hint, status: 'added' }) - 1;
+      pendingEntries.push({ resultIdx, entry });
+    }
+
+    if (pendingEntries.length > 0) {
+      const sync = await saveLocalKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
+      if (!sync.ok) {
+        localStorage.setItem('nexus_api_keys_pool', JSON.stringify(existing));
+        for (const p of pendingEntries) {
+          results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: sync.error || 'সার্ভারে সেভ করা যায়নি' };
+        }
+      } else if (sync.rejected.length > 0) {
+        const rejectedMap = new Map<string, string>();
+        for (const r of sync.rejected) {
+          if (r.name) rejectedMap.set(r.name, r.reason || 'Key যাচাই ব্যর্থ হয়েছে');
+        }
+        const keptEntries: KeyConfig[] = [];
+        for (const p of pendingEntries) {
+          const rejReason = rejectedMap.get(p.entry.name);
+          if (rejReason) {
+            results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: rejReason };
+          } else {
+            keptEntries.push(p.entry);
+          }
+        }
+        localStorage.setItem('nexus_api_keys_pool', JSON.stringify([...existing, ...keptEntries]));
       }
     }
+
     setBulkResults(results);
     setBulkText('');
     setBulkBusy(false);
@@ -701,8 +774,19 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <span>একসাথে অনেক key বসান (বাল্ক)</span>
             </p>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              সব key একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে। প্রতিটা key-তে তার প্রোভাইডারের ডিফল্ট ফ্রি মডেল বসবে। Key-র মান কোথাও দেখানো হয় না।
+              একটি Gmail নাম দিয়ে ওই Gmail-এর সব key (১০–১৫টি) একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে এবং সেভের আগে যাচাই হবে। Key-র মান কোথাও দেখানো হয় না।
             </p>
+            <div>
+              <label className="text-[10px] text-slate-400 mb-1 block">Gmail / Group নাম (ঐচ্ছিক — রোটেশন সব Gmail-এর মধ্যে ভাগ করে চলবে):</label>
+              <input
+                type="text"
+                value={bulkGroup}
+                onChange={(e) => { setBulkGroup(e.target.value); setBulkError(null); }}
+                placeholder="e.g. account1@gmail.com বা gmail-1"
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white text-xs placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+              {bulkError && <p className="text-[10px] text-rose-400 mt-1">{bulkError}</p>}
+            </div>
             <textarea
               value={bulkText}
               onChange={(e) => { setBulkText(e.target.value); }}
@@ -713,7 +797,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleAddBulkKeys}
+                onClick={() => void handleAddBulkKeys()}
                 disabled={!bulkText.trim() || bulkBusy}
                 className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
               >
@@ -721,7 +805,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               </button>
               {bulkResults.length > 0 && (
                 <span className="text-[11px] text-slate-400">
-                  {bulkResults.filter((r) => r.status === 'added').length}টি যুক্ত হয়েছে · {bulkResults.filter((r) => r.status === 'exists').length}টি আগে থেকেই ছিল
+                  {bulkResults.filter((r) => r.status === 'added').length}টি যুক্ত হয়েছে · {bulkResults.filter((r) => r.status === 'exists').length}টি আগে থেকেই ছিল · {bulkResults.filter((r) => r.status === 'failed' || r.status === 'unrecognized').length}টি ব্যর্থ
                 </span>
               )}
             </div>
@@ -762,6 +846,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                       <span className={`w-2 h-2 rounded-full shrink-0 ${p.status === 'healthy' ? 'bg-emerald-400' : p.limitKind === 'rpd' ? 'bg-rose-400' : 'bg-amber-400'}`} />
                       <span className="text-xs font-semibold text-slate-200 truncate">{p.name}</span>
                       <span className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">{p.provider}</span>
+                      {p.group && (
+                        <span className="px-1.5 py-0.5 rounded text-[9px] bg-sky-500/15 text-sky-300 border border-sky-500/25 truncate max-w-[140px]" title={p.group}>{p.group}</span>
+                      )}
                       <span className="text-[10px] font-mono text-slate-500 truncate">{p.model}</span>
                     </div>
                     {p.limitLabel ? (
@@ -841,6 +928,11 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                             <span className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
                               {k.provider}
                             </span>
+                            {k.group && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-sky-500/15 text-sky-300 border border-sky-500/25 truncate max-w-[140px]" title={k.group}>
+                                {k.group}
+                              </span>
+                            )}
                             {isPinned && k.isActive && (
                               <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                                 ★ সচল কী (Pinned)

@@ -112,25 +112,13 @@ export function extractFileContracts(planText: string): Map<string, string> {
   const after = text.slice(start).replace(/^FILE OPERATIONS:\s*/i, '');
   const end = after.search(/^PARTS:/im);
   const section = end >= 0 ? after.slice(0, end) : after;
-  // A FILE OPERATIONS line may name several files ("create a, b, c.") or
-  // one file per contract ("a — hero + grid. b — cards."). Split each
-  // line at every file token: the contract for a file is the prose up to
-  // the NEXT file token, so a bare file list yields no contracts at all
-  // (the old code took only the first token and swallowed the other
-  // filenames on the line as that file's "contract" — leaking other
-  // parts' files into a coder's prompt, cp-plan-file-proof §5).
-  const fileRe = /([\w./\\-]+\.(?:tsx|ts|jsx|js|css|html|json|svg|xml|webmanifest|md))\b/gi;
   for (const line of section.split('\n')) {
-    const toks = [...line.matchAll(fileRe)];
-    for (let i = 0; i < toks.length; i++) {
-      const tok = toks[i]!;
-      const f = normalizePlanFile(tok[1]!);
-      if (!f || out.has(f)) continue;
-      const segStart = (tok.index ?? 0) + tok[0].length;
-      const segEnd = i + 1 < toks.length ? (toks[i + 1]!.index ?? line.length) : line.length;
-      const contract = line.slice(segStart, segEnd).replace(/^[\s\-–—:•,;]+/, '').replace(/[\s.,;]+$/, '').trim().slice(0, 160);
-      if (contract) out.set(f, contract);
-    }
+    const tok = /([\w./\\-]+\.(?:tsx|ts|jsx|js|css|html|json|svg|xml|webmanifest|md))\b/i.exec(line);
+    if (!tok) continue;
+    const f = normalizePlanFile(tok[1]);
+    if (!f || out.has(f)) continue;
+    const contract = line.replace(tok[0], '').replace(/^[\s\-–—:•]+/, '').trim().slice(0, 160);
+    if (contract) out.set(f, contract);
   }
   return out;
 }
@@ -144,6 +132,8 @@ export interface ParallelCoderPartResult {
   title: string;
   files: string[];
   keyId: string;
+  /** Optional Gmail/account group label (name only, never key/fingerprint). */
+  groupName?: string;
   provider: string;
   model: string;
   status: 'done' | 'failed' | 'skipped';
@@ -258,13 +248,6 @@ function normalizePlanFile(raw: string): string | null {
   const base = (f.split('/').pop() || '').toLowerCase();
   if (PROTECTED_FILES.has(base)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
-  // PAR-M1: any other relative path with a directory component is a real
-  // file (components/Navbar.tsx, lib/utils.ts, ...) — the old code dropped
-  // it, so coders never received it. sessionFileTarget places it under
-  // projects/<session>/; the executor ownership guard still enforces
-  // foreign paths. Bare names keep the site-asset allowlist, so a stray
-  // word never becomes a file.
-  if (f.includes('/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
     if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
@@ -468,15 +451,14 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
+  const usedGroups = new Set<string>();
   const usedUnits = new Set<string>();
 
-  // PAR-L2: iterate the FULL list every round — pickLeasableKey already
-  // skips `seen` keys, so slicing by round only shrank the pool (a key
-  // skipped for a leased unit in round 0 never came back).
   while (assigned.length < partCount) {
-    const chosen = await pickLeasableKey(geminiList, 'gemini', seen, usedUnits, holder);
+    const chosen = await pickLeasableKey(geminiList, 'gemini', seen, usedUnits, holder, usedGroups);
     if (chosen) {
       seen.add(chosen.id);
+      usedGroups.add(routerKeyGroup(chosen));
       usedUnits.add(routerKeyUnit(chosen));
       assigned.push(chosen);
     } else {
@@ -494,14 +476,12 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   for (const provider of fallbackProviders) {
     if (assigned.length >= partCount) break;
     const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
+    if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
     while (assigned.length < partCount) {
-      const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder);
+      const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups);
       if (chosen) {
-        // PAR-L1: only record the fallback provider when a key is
-        // actually leased from it — a non-empty list whose keys are all
-        // leased/unusable is not a fallback.
-        if (!fallbackProviderUsed) fallbackProviderUsed = provider;
         seen.add(chosen.id);
+        usedGroups.add(routerKeyGroup(chosen));
         assigned.push(chosen);
       } else {
         break;
@@ -516,23 +496,42 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   return assigned;
 }
 
-/** First leasable key in a provider's list, fresh project units before
- * same-unit keys (Phase 5 preference, preserved). A key leased to
- * another holder is skipped, never taken — the lease is what makes the
- * assignment exclusive across concurrent runs. */
-async function pickLeasableKey(list: RouterKey[], provider: RouterProvider, seen: Set<string>, usedUnits: Set<string>, holder: string): Promise<RouterKey | undefined> {
-  const fresh: RouterKey[] = [];
-  const sameUnit: RouterKey[] = [];
+/** First leasable key in a provider's list, preferring keys from a fresh
+ * Gmail group AND a fresh project unit before reusing either. A key leased
+ * to another holder is skipped, never taken. */
+async function pickLeasableKey(
+  list: RouterKey[],
+  provider: RouterProvider,
+  seen: Set<string>,
+  usedUnits: Set<string>,
+  holder: string,
+  usedGroups: Set<string> = new Set(),
+): Promise<RouterKey | undefined> {
+  const freshGroupAndUnit: RouterKey[] = [];
+  const freshGroupOnly: RouterKey[] = [];
+  const sameGroupFreshUnit: RouterKey[] = [];
+  const fallbackSameBoth: RouterKey[] = [];
   for (const k of list) {
     if (seen.has(k.id)) continue;
-    if (provider !== 'gemini' || !usedUnits.has(routerKeyUnit(k))) fresh.push(k);
-    else sameUnit.push(k);
+    const freshGroup = !usedGroups.has(routerKeyGroup(k));
+    const freshUnit = provider !== 'gemini' || !usedUnits.has(routerKeyUnit(k));
+    if (freshGroup && freshUnit) freshGroupAndUnit.push(k);
+    else if (freshGroup) freshGroupOnly.push(k);
+    else if (freshUnit) sameGroupFreshUnit.push(k);
+    else fallbackSameBoth.push(k);
   }
-  for (const k of [...fresh, ...sameUnit]) {
+  for (const k of [...freshGroupAndUnit, ...freshGroupOnly, ...sameGroupFreshUnit, ...fallbackSameBoth]) {
     const leased = await leaseKey(k.provider, k.key, holder).catch(() => false);
     if (leased) return k;
   }
   return undefined;
+}
+
+/** Gmail/account group identity of a router key: `group:<group>` when
+ * grouped, or `key:<fingerprint>` for an ungrouped/env key so every
+ * ungrouped key is treated as its own independent group. */
+export function routerKeyGroup(k: RouterKey): string {
+  return k.group ? `group:${k.group}` : `key:${keyFingerprint(k.key)}`;
 }
 
 /** Phase 5 project unit of a router key: `project:<id>` for a labelled
@@ -688,25 +687,49 @@ function coderRetryPrompt(task: string, architecture: string, partIndex: number,
  * from the failed attempt's. Best-effort — an empty list means the retry
  * runs unpinned on the cheap chain instead of not running at all.
  */
-async function assignSpareKeys(excludeIds: Set<string>, count: number, holder: string, ownerKey?: string): Promise<RouterKey[]> {
+export async function assignSpareKeys(
+  excludeIds: Set<string>,
+  count: number,
+  holder: string,
+  ownerKey?: string,
+  excludeGroups: Set<string> = new Set(),
+): Promise<RouterKey[]> {
   const spares: RouterKey[] = [];
+  const pickedIds = new Set<string>(excludeIds);
+  const pickedGroups = new Set<string>();
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
-  const lists: RouterKey[][] = [];
-  for (const p of providers) {
-    // R1 M2: same owner scoping as assignDistinctKeys above — spare
-    // keys for the retry pass are the caller's own keys, never another
-    // pairing's.
-    lists.push(await listRouterKeys(p, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]));
-  }
-  // Round-robin across providers so the spares are not all one provider.
-  const pool: RouterKey[] = [];
-  const maxLen = Math.max(0, ...lists.map((l) => l.length));
-  for (let r = 0; r < maxLen; r++) for (const l of lists) if (l[r]) pool.push(l[r]);
-  for (const k of pool) {
+
+  for (const provider of providers) {
     if (spares.length >= count) break;
-    if (excludeIds.has(k.id) || spares.some((s) => s.id === k.id)) continue;
-    const leased = await leaseKey(k.provider, k.key, holder).catch(() => false);
-    if (leased) spares.push(k);
+    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
+    while (spares.length < count) {
+      const freshBoth: RouterKey[] = [];
+      const freshFromFailed: RouterKey[] = [];
+      const freshAmongSpares: RouterKey[] = [];
+      const lastResort: RouterKey[] = [];
+      for (const k of list) {
+        if (pickedIds.has(k.id)) continue;
+        const g = routerKeyGroup(k);
+        const notFailedGroup = !excludeGroups.has(g);
+        const notPickedGroup = !pickedGroups.has(g);
+        if (notFailedGroup && notPickedGroup) freshBoth.push(k);
+        else if (notFailedGroup) freshFromFailed.push(k);
+        else if (notPickedGroup) freshAmongSpares.push(k);
+        else lastResort.push(k);
+      }
+      let chosen: RouterKey | undefined;
+      for (const k of [...freshBoth, ...freshFromFailed, ...freshAmongSpares, ...lastResort]) {
+        const leased = await leaseKey(k.provider, k.key, holder).catch(() => false);
+        if (leased) {
+          chosen = k;
+          break;
+        }
+      }
+      if (!chosen) break;
+      pickedIds.add(chosen.id);
+      pickedGroups.add(routerKeyGroup(chosen));
+      spares.push(chosen);
+    }
   }
   return spares;
 }
@@ -1066,190 +1089,27 @@ export async function runParallelCoders(opts: {
     // update looked like a new step. One stable id per coder per run.
     const stepIds = parts.map((_, i) => `parallel_coder_${String(i)}_${String(startedAt)}`);
 
-    // Failed files as a set: a retry that later writes a file removes it
-    // again, so the result never reports a file as both written and failed.
-    // Declared here (not with the merge state below) because the
-    // per-file Show-details renderers below read writtenSet.
-    const writtenSet = new Set<string>();
-    const failedSet = new Set<string>();
-
-    // Slice 8c: per-part architecture — the slice, not the full plan.
-    // Computed once here so the first attempt and the retry use the same
-    // slice for a part. PAR-H1: a caller-supplied architecture wins as
-    // the base (the old code silently REPLACED it with the bare slice
-    // whenever planText was set, dropping those contracts). Either way,
-    // THIS part's per-file contracts are APPENDED to the base — never
-    // another part's (cp-plan-file-proof §5: a shared architecture
-    // carrying every part's contracts leaks cross-part files into each
-    // coder's prompt). Without them the coder never saw e.g.
-    // "index.html: dark hero, Bengali copy" and built a generic page.
-    // R1 M7: the slice is the shared architecture only (byte-identical
-    // across parts); the per-part title is added by coderUserPrompt's
-    // YOUR PART tail, not by the slice.
-    const sliceContracts = opts.planText ? extractFileContracts(opts.planText) : null;
-    const partArchitectures = parts.map((part) => {
-      const base = opts.architecture?.trim()
-        ? opts.architecture
-        : opts.planText
-          ? planSliceForPart(opts.planText).architecture
-          : opts.architecture;
-      if (!sliceContracts || !base) return base;
-      const contractLines = part.files.map((f) => {
-        const c = sliceContracts.get(f);
-        return c ? `- ${f}: ${c}` : null;
-      }).filter((x): x is string => !!x);
-      return contractLines.length
-        ? `${base}\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`
-        : base;
-    });
-
-    // ------------------------------------------------------------------
-    // Show details: per-file progress for each parallel coder.
-    //
-    // The UI renders a step's `detail` as its details box and `output`
-    // as its output box (src/lib/gemini.ts maps the SSE step's `detail`
-    // onto the client's `details`; ActionHistoryAccordion shows both
-    // only when Show details is on). Every update below goes out on the
-    // SAME stable step id (`parallel_coder_<i>_<startedAt>`) — the
-    // client upserts by id, so the per-file list accumulates on the one
-    // step instead of spawning a step per file. Labels never carry file
-    // names or statuses (labels-only rule when Show details is off).
-    //
-    // Status transitions are honest: a file is `done` only after its
-    // write actually landed on disk (line count from the written
-    // content); a file whose write/apply threw is `failed` with the
-    // error; a file the coder never produced stays `pending` and is
-    // named missing at completion. The state lives OUTSIDE mergePart so
-    // the retry pass (same step id, same map) resumes it instead of
-    // resetting it.
-    // ------------------------------------------------------------------
-    type PerFileStatus = 'pending' | 'writing' | 'done' | 'failed';
-    interface PerFileState {
-      status: PerFileStatus;
-      /** Line count of the content actually written (done only). */
-      lines?: number;
-      /** Write/apply error (failed only). */
-      error?: string;
-      /** e.g. 'written by another coder' — done without this part writing it. */
-      note?: string;
-    }
-    const perFileStateByPart: Array<Map<string, PerFileState>> = parts.map((part) =>
-      new Map(part.files.map((f) => [f, { status: 'pending' as PerFileStatus }])),
-    );
-
-    /** L1: the retry runs on the cheap CHAT chain with a spare key — the
-     * key each retried part's retry actually used, so the completion
-     * line attributes attempt-2 writes to the retry (chat + spare key),
-     * not to the first attempt's engine/key. Populated in the retry
-     * pass below; empty until a retry settles. */
-    const retryKeyByPart = new Map<number, { provider: string; id: string }>();
-
-    /** Per-file list for the step's details box: one line per file with
-     * its status, line count when done, error when failed, and what the
-     * file is FOR (the per-file contract from the plan, when the plan
-     * states one). */
-    const renderFileDetail = (i: number): string => {
-      const part = parts[i];
-      const states = perFileStateByPart[i];
-      return part.files.map((f) => {
-        const st = states.get(f);
-        const contract = sliceContracts?.get(f);
-        const what = contract ? ` — ${contract}` : '';
-        if (st?.status === 'done') {
-          const lines = st.lines !== undefined ? ` (${String(st.lines)} lines)` : '';
-          const note = st.note ? ` — ${st.note}` : '';
-          return `${f} — done${lines}${note}${what}`;
-        }
-        if (st?.status === 'failed') return `${f} — failed: ${st.error ?? 'write failed'}${what}`;
-        if (st?.status === 'writing') return `${f} — writing…${what}`;
-        return `${f} — pending${what}`;
-      }).join('\n');
-    };
-
-    /** Running summary for the step's output box, e.g.
-     * `2/3 files done — writing src/components/Navbar.tsx…`. */
-    const renderFileSummary = (i: number, currentFile?: string): string => {
-      const part = parts[i];
-      const states = perFileStateByPart[i];
-      const done = part.files.filter((f) => states.get(f)?.status === 'done').length;
-      const failed = part.files.filter((f) => states.get(f)?.status === 'failed').length;
-      const total = part.files.length;
-      const head = currentFile
-        ? `${String(done)}/${String(total)} files done — writing ${currentFile}…`
-        : `${String(done)}/${String(total)} files done`;
-      return failed > 0 ? `${head} · ${String(failed)} failed` : head;
-    };
-
-    /** Completion output: keeps the existing `wrote X/Y file(s)` line
-     * (cumulative across attempts, so a retry that finishes the part
-     * reports the part total, not just the retry's writes) and the
-     * engine/key line, and names every failed and every missing file.
-     * NOTE: no `Engine: … · Assigned key: …` line existed in the code
-     * before this change (the spec's "keep the engine/key line" refers
-     * to the step's assigned engine + key, which were previously only
-     * in the part result / usage ledger) — this ADDS it to the step
-     * output, in the spec's exact format, so Show details shows which
-     * engine and key ran this coder. */
-    const renderCompletionOutput = (i: number, attempt: number): string => {
-      const part = parts[i];
-      const states = perFileStateByPart[i];
-      const writtenTotal = part.files.filter((f) => writtenSet.has(f)).length;
-      const failed = part.files.filter((f) => states.get(f)?.status === 'failed');
-      const missing = part.files.filter((f) => !writtenSet.has(f) && states.get(f)?.status !== 'failed');
-      // L1: attempt 2 ran on the cheap CHAT chain with a spare key — name
-      // THAT engine/key, not the first attempt's (an Antigravity first
-      // attempt whose retry wrote the files must not be credited to
-      // antigravity + the first key). Attempt 1 keeps the assigned
-      // engine/key as before. Only provider/id are ever emitted — never
-      // key values.
-      // R-L1: the retry ALWAYS runs the chat chain, so attempt 2 is
-      // 'chat' unconditionally — the old `retryKey ? 'chat' : ...`
-      // fell back to the first attempt's engine whenever no retry key
-      // was recorded. And when no retry key IS recorded (no spare
-      // existed, and the production chat retry returns no keyId), the
-      // retry ran unpinned — say so, never assert the first attempt's
-      // key for a retry that ran under different pinning.
-      const retryKey = attempt > 1 ? retryKeyByPart.get(i) : undefined;
-      const engine = attempt > 1 ? 'chat' : (opts.coderEngine ?? 'chat');
-      const keyLabel = attempt > 1
-        ? (retryKey ? `${retryKey.provider}/${retryKey.id}` : 'unpinned')
-        : `${keys[i].provider}/${keys[i].id}`;
-      const lines = [
-        `wrote ${String(writtenTotal)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`,
-        `Engine: ${engine} · Assigned key: ${keyLabel}`,
-      ];
-      if (failed.length > 0) {
-        lines.push(`Failed: ${failed.map((f) => `${f} (${states.get(f)?.error ?? 'write failed'})`).join('; ')}`);
-      }
-      if (missing.length > 0) {
-        lines.push(`Missing (not produced by the coder): ${missing.join(', ')}`);
-      }
-      return lines.join('\n');
-    };
-
-    /** Emit a parallel-coder update on its stable step id, carrying the
-     * current per-file list (details) and summary (output). */
-    const emitCoderStep = (i: number, label: string, status: 'running' | 'done' | 'error', output: string, durationSec?: number): void => {
+    // Background status only — workers never talk to the user.
+    parts.forEach((part, i) => {
+      const groupName = keys[i]?.group;
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
-        label,
-        detail: renderFileDetail(i),
-        output,
-        status,
-        ...(durationSec !== undefined ? { durationSec } : {}),
+        label: `Parallel coder ${String(i + 1)}/${String(n)} — ${part.title}`,
+        detail: part.files.join(', '),
+        ...(groupName ? { output: `Group: ${groupName}` } : {}),
+        status: 'running',
       });
-    };
-
-    const coderLaunchLabel = (i: number): string =>
-      `Parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`;
-
-    // Background status only — workers never talk to the user.
-    // Launch detail is the per-file list (all pending, with contracts),
-    // not the bare comma-joined file list.
-    parts.forEach((part, i) => {
-      emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
     });
+
+    // Slice 8c: per-part architecture — the slice, not the full plan.
+    // Computed once here so the first attempt and the retry use the same
+    // slice for a part. R1 M7: the slice is the shared architecture only
+    // (byte-identical across parts); the per-part title is added by
+    // coderUserPrompt's YOUR PART tail, not by the slice.
+    const partArchitectures = parts.map(() =>
+      opts.planText ? planSliceForPart(opts.planText).architecture : opts.architecture,
+    );
 
     // Launch ALL workers together — this is the parallelism (not serial rounds).
     const settled = await Promise.allSettled(
@@ -1304,6 +1164,7 @@ export async function runParallelCoders(opts: {
           // that reports the key it actually used (Antigravity) wins
           // over the assigned key.
           keyName: v.keyId ?? keys[i].id,
+          ...(keys[i].group ? { groupName: keys[i].group } : {}),
         });
       });
     }
@@ -1312,18 +1173,6 @@ export async function runParallelCoders(opts: {
     // round-boundary semantics as the main loops — in-flight calls finish,
     // but their output is discarded, never merged).
     if (opts.isCancelled?.()) {
-      // M16: the launch steps above were emitted `running` — close each
-      // one as cancelled so the UI stops spinning on work that was
-      // discarded (the result itself records status 'skipped').
-      parts.forEach((part, i) => {
-        emitCoderStep(
-          i,
-          `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
-          'error',
-          `Cancelled before merge — coder output discarded.\n${renderCompletionOutput(i, 1)}`,
-          Math.max(0.1, (Date.now() - startedAt) / 1000),
-        );
-      });
       return {
         ...empty,
         cancelled: true,
@@ -1333,6 +1182,7 @@ export async function runParallelCoders(opts: {
           const item = settled[i];
           return {
             title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
+            ...(keys[i].group ? { groupName: keys[i].group } : {}),
             model: item.status === 'fulfilled' ? item.value.model : 'unknown',
             status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
             promptTokens: 0, completionTokens: 0, estimated: false,
@@ -1343,6 +1193,10 @@ export async function runParallelCoders(opts: {
 
     // Deterministic merge, part order, each file exactly once.
     const writtenFiles: string[] = [];
+    const writtenSet = new Set<string>();
+    // Failed files as a set: a retry that later writes a file removes it
+    // again, so the result never reports a file as both written and failed.
+    const failedSet = new Set<string>();
     const partResults: ParallelCoderPartResult[] = [];
     let previewUrl: string | undefined;
     let deployedHtml: string | undefined;
@@ -1389,7 +1243,7 @@ export async function runParallelCoders(opts: {
     // the first concrete merge error (write denial / read failure) so the
     // caller can report the real cause instead of the parser diagnosis.
     // `filesOverride` (H13 truncated retry) merges only the listed files.
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[]): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string> }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
@@ -1405,12 +1259,6 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
-      // L14: count only files THIS merge call actually wrote
-      // (writtenSet additions in this call). The old label counted
-      // `part.files` minus failures — a file an earlier part already
-      // wrote (skipped via writtenSet above) was still credited to
-      // this part, so one file written once counted for two coders.
-      const writtenBefore = writtenSet.size;
       // R1 M3: TWO error channels. `writeError` is a DETERMINISTIC write
       // denial (S18 ownership / protected path / write refusal) — the
       // same writes would be denied again, so the part is NOT retried
@@ -1422,45 +1270,16 @@ export async function runParallelCoders(opts: {
       let writeError: string | undefined;
       let retryableError: string | undefined;
       const perFileErrors: Record<string, string> = {};
-      // PAR-M2: the files whose write was DETERMINISTICALLY denied
-      // (recordError with retryable=false) — the retry excludes exactly
-      // these files, not the whole part.
-      const deterministicErrorFiles: string[] = [];
       const recordError = (f: string, msg: string, retryable = false): void => {
         perFileErrors[f] = msg;
         if (retryable) {
           if (!retryableError) retryableError = msg;
-        } else {
-          if (!deterministicErrorFiles.includes(f)) deterministicErrorFiles.push(f);
-          if (!writeError) writeError = msg;
+        } else if (!writeError) {
+          writeError = msg;
         }
       };
       for (const f of files) {
-        const fileState = perFileStateByPart[i].get(f);
-        if (writtenSet.has(f)) {
-          // Another part already wrote this file — it IS done on disk,
-          // just not by this coder (L14: never credit it to this part).
-          if (fileState && fileState.status !== 'done') {
-            fileState.status = 'done';
-            fileState.note = 'written by another coder';
-            // L3: a file that failed on a prior attempt carries a stale
-            // error — done clears it.
-            delete fileState.error;
-            // L2: every done file carries a line count — this part did
-            // not write the file, so count the lines of the content on
-            // disk (falling back to this attempt's own parsed copy when
-            // the disk read fails); a done file without a count is a
-            // spec gap.
-            try {
-              const onDisk = await fs.readFile(path.join(process.cwd(), sessionTargetFile(f)), 'utf-8');
-              fileState.lines = onDisk.split('\n').length;
-            } catch {
-              const own = parsed.get(f);
-              if (own !== undefined) fileState.lines = own.split('\n').length;
-            }
-          }
-          continue;
-        }
+        if (writtenSet.has(f)) continue;
         let content = parsed.get(f);
         // R1 M3: an Aider apply overwrites the file it just patched — the
         // write below must carry Overwrite: true for it. Without the flag
@@ -1515,24 +1334,8 @@ export async function runParallelCoders(opts: {
         }
         if (content === undefined) {
           failedSet.add(f);
-          // Show details: a file the coder never produced stays
-          // `pending` and is named missing at completion — EXCEPT when
-          // producing it was attempted and failed (Aider read/apply),
-          // which is `failed` with the error, never silently dropped.
-          const attemptError = perFileErrors[f];
-          if (fileState && attemptError !== undefined) {
-            fileState.status = 'failed';
-            fileState.error = attemptError;
-            emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
-          }
           continue;
         }
-        // Show details: content is available — the file is `writing`
-        // now, before its write lands (not only after all files are
-        // written). The retry reuses this same emit, so a retried file
-        // shows as `writing` again on the same step.
-        if (fileState) fileState.status = 'writing';
-        emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i, f));
         try {
           const res = await executeServerTool(
             'write_to_file',
@@ -1545,11 +1348,6 @@ export async function runParallelCoders(opts: {
             failedSet.add(f);
             const msg = typeof resObj.error === 'string' && resObj.error ? resObj.error : 'write failed';
             recordError(f, /access denied/i.test(msg) ? `write denied: ${msg}` : `write failed: ${msg}`);
-            if (fileState) {
-              fileState.status = 'failed';
-              fileState.error = perFileErrors[f];
-            }
-            emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
           } else {
             wroteAny = true;
             writtenSet.add(f);
@@ -1561,47 +1359,31 @@ export async function runParallelCoders(opts: {
               previewUrl = resObj.previewUrl;
               deployedHtml = typeof resObj.deployedHtml === 'string' ? resObj.deployedHtml : undefined;
             }
-            // `done` only now — the write actually landed on disk.
-            if (fileState) {
-              fileState.status = 'done';
-              fileState.lines = content.split('\n').length;
-              // L3: clear a prior attempt's error — a file that failed
-              // on attempt 1 and is written by the retry is done, and
-              // a done file carries no error.
-              delete fileState.error;
-            }
-            emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
           }
         } catch (e) {
           failedSet.add(f);
           recordError(f, `write failed: ${e instanceof Error ? e.message : 'write failed'}`);
-          if (fileState) {
-            fileState.status = 'failed';
-            fileState.error = perFileErrors[f];
-          }
-          emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
         }
       }
-      // L14: files this merge call actually wrote (writtenSet
-      // additions), not files another part already wrote.
-      const wroteCount = writtenSet.size - writtenBefore;
-      emitCoderStep(
-        i,
-        wroteAny
-          ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(wroteCount)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
+      const activeGroupName = groupNameOverride ?? keys[i]?.group;
+      onAgentStep?.({
+        id: stepIds[i],
+        kind: 'agent',
+        label: wroteAny
+          ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(part.files.filter((f) => !failedSet.has(f)).length)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
           : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing${attempt > 1 ? ' after retry' : ''} — ${part.title}`,
-        wroteAny ? 'done' : 'error',
-        renderCompletionOutput(i, attempt),
-        Math.max(0.1, durationMs / 1000),
-      );
-      return { wroteAny, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
+        detail: part.files.join(', '),
+        ...(activeGroupName ? { output: `Group: ${activeGroupName}` } : {}),
+        status: wroteAny ? 'done' : 'error',
+        durationSec: Math.max(0.1, durationMs / 1000),
+      });
+      return { wroteAny, perFileErrors, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
     // Pass 1 — merge every coder's first attempt (coding chain).
     const wroteAnyByPart: boolean[] = [];
+    const writeErrorByPart: Array<string | undefined> = [];
     const retryableErrorByPart: Array<string | undefined> = [];
-    // PAR-M2: per-file deterministic denials, for the retry exclusion.
-    const deterministicErrorFilesByPart: Array<string[]> = [];
     const perFileErrorsByPart: Array<Record<string, string>> = [];
     const lastTextByPart: Array<string | null> = [];
     for (let i = 0; i < n; i++) {
@@ -1612,6 +1394,7 @@ export async function runParallelCoders(opts: {
       const durationMs = fulfilled ? fulfilled.endedAt - fulfilled.startedAt : 0;
       const base: ParallelCoderPartResult = {
         title: part.title, files: part.files, keyId: fulfilled?.keyId ?? key.id, provider: fulfilled?.provider ?? key.provider,
+        ...(key.group ? { groupName: key.group } : {}),
         model: fulfilled ? fulfilled.model : 'unknown',
         status: 'failed', durationMs,
         startedAt: fulfilled ? fulfilled.startedAt : startedAt,
@@ -1630,27 +1413,27 @@ export async function runParallelCoders(opts: {
         for (const f of part.files) failedSet.add(f);
         lastTextByPart.push(null);
         wroteAnyByPart.push(false);
+        writeErrorByPart.push(undefined);
         retryableErrorByPart.push(undefined);
-        deterministicErrorFilesByPart.push([]);
         perFileErrorsByPart.push({});
         partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
-        // The coder produced nothing, so every file stays `pending` and
-        // is named missing in the completion output — never shown done.
-        emitCoderStep(
-          i,
-          `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
-          'error',
-          `Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`,
-          Math.max(0.1, durationMs / 1000),
-        );
+        onAgentStep?.({
+          id: stepIds[i],
+          kind: 'agent',
+          label: `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
+          detail: reasonMsg.slice(0, 120),
+          ...(key.group ? { output: `Group: ${key.group}` } : {}),
+          status: 'error',
+          durationSec: Math.max(0.1, durationMs / 1000),
+        });
         continue;
       }
       lastTextByPart.push(s.value.text);
       const merged = await mergePart(i, s.value.text, 1, durationMs);
       const wroteAny = merged.wroteAny;
       wroteAnyByPart.push(wroteAny);
+      writeErrorByPart.push(merged.writeError);
       retryableErrorByPart.push(merged.retryableError);
-      deterministicErrorFilesByPart.push(merged.deterministicErrorFiles);
       perFileErrorsByPart.push(merged.perFileErrors);
       if (!wroteAny) {
         // Server-side log: key id + model + diagnosis only — never key
@@ -1680,36 +1463,36 @@ export async function runParallelCoders(opts: {
     // a prompt that names the failure. A part that wrote even one file
     // is not retried — the main agent finishes its missing files.
     // M26: a part whose merge returned a DETERMINISTIC writeError
-    // (S18 ownership, protected path) is NOT retried for THOSE files:
-    // the same writes would be denied again on the cheap chain. PAR-M2:
-    // the exclusion is PER FILE, not per part — a part with one denied
-    // file and one retryable file IS retried, for the retryable file
-    // only. A part is skipped only when every file is deterministically
-    // denied or already written. R1 M3: a part whose only failure is a
-    // RETRYABLE content error (Aider SEARCH miss, read failure —
-    // retryableError, no writeError) IS retried, and the retry hint
-    // names that failure so the retry can fix it.
-    const failedIdx = wroteAnyByPart.map((w, i) => {
-      if (w) return -1;
-      const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
-      const hasRetryableFile = parts[i].files.some((f) => !denied.has(f) && !writtenSet.has(f));
-      return hasRetryableFile ? i : -1;
-    }).filter((i) => i >= 0);
+    // (S18 ownership, protected path) is NOT retried: the same writes
+    // would be denied again on the cheap chain. R1 M3: a part whose
+    // only failure is a RETRYABLE content error (Aider SEARCH miss,
+    // read failure — retryableError, no writeError) IS retried, and
+    // the retry hint names that failure so the retry can fix it.
+    const failedIdx = wroteAnyByPart.map((w, i) => (w || writeErrorByPart[i] ? -1 : i)).filter((i) => i >= 0);
     if (failedIdx.length && !opts.isCancelled?.()) {
       // Element type carries `| undefined`: the spare list may be
       // shorter than failedIdx (pool short, or a test passing fewer
       // spares), so spareKeys[p] is genuinely nullable and the retry
       // below must handle an unpinned spare.
-      const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(new Set(keys.map((k) => k.id)), failedIdx.length, leaseHolder, runOwnerKey);
+      const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(
+        new Set(keys.map((k) => k.id)),
+        failedIdx.length,
+        leaseHolder,
+        runOwnerKey,
+        new Set(keys.map((k) => routerKeyGroup(k))),
+      );
       for (const sk of spareKeys) if (sk) leasedKeys.push(sk);
-      for (const i of failedIdx) {
-        emitCoderStep(
-          i,
-          `Parallel coder ${String(i + 1)}/${String(n)} retrying — ${parts[i].title}`,
-          'running',
-          `${renderFileSummary(i)} · retrying missing files`,
-        );
-      }
+      failedIdx.forEach((i, p) => {
+        const retryGroup = spareKeys[p]?.group ?? keys[i]?.group;
+        onAgentStep?.({
+          id: stepIds[i],
+          kind: 'agent',
+          label: `Parallel coder ${String(i + 1)}/${String(n)} retrying — ${parts[i].title}`,
+          detail: parts[i].files.join(', '),
+          ...(retryGroup ? { output: `Group: ${retryGroup}` } : {}),
+          status: 'running',
+        });
+      });
       // H13: on a TRUNCATED first attempt the retry asks for the MISSING
       // files only (or one file) — re-asking for the whole part at the
       // same cap truncates deterministically again. The retry part is
@@ -1725,19 +1508,14 @@ export async function runParallelCoders(opts: {
           const spare = spareKeys[p];
           const firstText = lastTextByPart[i];
           const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
-          // PAR-M2: retry only files that are neither written nor
-          // deterministically denied — a denied file is never re-asked
-          // (it would be denied again), and a written file is never
-          // re-written.
-          const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
-          const missing = parts[i].files.filter((f) => !writtenSet.has(f) && !denied.has(f));
+          const missing = parts[i].files.filter((f) => !writtenSet.has(f));
           // Truncation is deterministic at the same cap for the whole
           // part, so the retry asks for ONE missing file only — 8000
           // tokens is ample for a single file, and the rest fall to the
           // main agent exactly like a partial success.
           const retryFiles = diagnosis?.kind === 'truncated' && missing.length > 0
             ? missing.slice(0, 1)
-            : missing;
+            : parts[i].files;
           retryFilesByPart.set(i, retryFiles);
           const retryPart: BuildPart = {
             title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
@@ -1779,27 +1557,10 @@ export async function runParallelCoders(opts: {
             cachedTokens: u?.cached_tokens,
             estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry)`,
             keyName: v.keyId ?? spareKeys[p]?.id ?? 'unpinned',
+            ...(spareKeys[p]?.group ? { groupName: spareKeys[p].group } : {}),
           });
         });
       }
-      // L1: record which key each retried part's retry actually ran
-      // under — the retryCoderFn's reported key wins; else the pinned
-      // spare (the retry was pinned to it, so it is the key the attempt
-      // ran under even when the call itself failed). renderCompletionOutput
-      // reads this for attempt 2, so the completion line names chat +
-      // the spare key, not the first attempt's engine/key.
-      failedIdx.forEach((i, p) => {
-        const spare = spareKeys[p];
-        if (spare) retryKeyByPart.set(i, { provider: spare.provider, id: spare.id });
-      });
-      retrySettled.forEach((rs, p) => {
-        if (rs.status !== 'fulfilled') return;
-        const v = rs.value;
-        const i = failedIdx[p];
-        if (v.keyId) {
-          retryKeyByPart.set(i, { provider: v.provider ?? spareKeys[p]?.provider ?? keys[i].provider, id: v.keyId });
-        }
-      });
       // Stop: a retry that finished after the user stopped the turn has
       // its output discarded, never merged (same round-boundary
       // semantics as the main loops).
@@ -1808,21 +1569,9 @@ export async function runParallelCoders(opts: {
         const i = failedIdx[p];
         const rs = retrySettled[p];
         const prev = partResults[i];
+        const spareGroup = spareKeys[p]?.group;
         if (retryCancelled) {
-          // M16: the retrying step above was emitted `running` — close
-          // it as cancelled so it never spins forever after Stop.
           partResults[i] = { ...prev, retried: true, status: 'failed' };
-          emitCoderStep(
-            i,
-            `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${parts[i].title}`,
-            'error',
-            // L4: the retry was cancelled before merging, so its output
-            // wrote nothing — render the completion as attempt 1 (the
-            // files on disk are the first attempt's), never claiming
-            // "after retry".
-            `Cancelled before retry merge — retry output discarded.\n${renderCompletionOutput(i, 1)}`,
-            Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
-          );
           continue;
         }
         if (rs.status === 'rejected') {
@@ -1832,26 +1581,30 @@ export async function runParallelCoders(opts: {
             ...prev,
             retried: true,
             status: 'failed',
+            ...(spareGroup ? { groupName: spareGroup } : {}),
             // M28: keep the first attempt's reason alongside the retry's.
             failureReason: prev.failureReason ? `first attempt: ${prev.failureReason}; retry failed: ${reasonMsg.slice(0, 200)}` : `retry failed: ${reasonMsg.slice(0, 200)}`,
             rawPreview: lastTextByPart[i]?.slice(0, 500) ?? '',
           };
-          // The retry produced nothing, so the files stay as attempt 1
-          // left them (pending, never shown done) and are named missing.
-          emitCoderStep(
-            i,
-            `Parallel coder ${String(i + 1)}/${String(n)} retry failed — ${parts[i].title}`,
-            'error',
-            `Coder retry failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 2)}`,
+          onAgentStep?.({
+            id: stepIds[i],
+            kind: 'agent',
+            label: `Parallel coder ${String(i + 1)}/${String(n)} retry failed — ${parts[i].title}`,
+            detail: reasonMsg.slice(0, 120),
+            ...(spareGroup ? { output: `Group: ${spareGroup}` } : {}),
+            status: 'error',
             // L36: real elapsed time, not a hardcoded 0.1s.
-            Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
-          );
+            durationSec: Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
+          });
           continue;
         }
         const v = rs.value;
         const retryDurationMs = v.endedAt - v.startedAt;
         lastTextByPart[i] = v.text;
-        const merged = await mergePart(i, v.text, 2, retryDurationMs, retryFilesByPart.get(i));
+        const merged = await mergePart(i, v.text, 2, retryDurationMs, retryFilesByPart.get(i), spareGroup);
+        if (spareGroup) {
+          partResults[i] = { ...partResults[i], groupName: spareGroup };
+        }
         const wroteAny = merged.wroteAny;
         if (!wroteAny) {
           console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keys[i].id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint}`);
@@ -2007,11 +1760,15 @@ export async function tryRunParallelBuild(opts: {
   // (H13) instead of folding dropped parts into the last one.
   const useParts = parts.length > keys.length ? balanceParts(parts, keys.length) : parts;
   // M31: coders get the plan's design section (not a blind 3000-char
-  // prefix). Per-file contracts are NOT appended here: a shared
-  // architecture carrying every part's contracts would leak other
-  // parts' files into each coder's prompt (cp-plan-file-proof §5) —
-  // runParallelCoders appends each part's OWN contracts per part.
-  const architecture = opts.architecture || extractArchitecture(opts.planText);
+  // prefix) plus a one-line contract per planned file when the plan
+  // states one.
+  let architecture = opts.architecture || extractArchitecture(opts.planText);
+  const contracts = extractFileContracts(opts.planText);
+  const contractLines = parts.flatMap((p) => p.files).map((f) => {
+    const c = contracts.get(f);
+    return c ? `- ${f}: ${c}` : null;
+  }).filter((x): x is string => !!x);
+  if (contractLines.length) architecture += `\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`;
   const result = await runParallelCoders({
     task: opts.task,
     architecture,

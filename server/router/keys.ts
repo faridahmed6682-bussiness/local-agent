@@ -27,7 +27,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
-import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
+import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -58,6 +58,9 @@ export interface RouterKey {
    * Keys in one project share one 500/day Gemini budget; an unlabeled key
    * is its own project unit. Env keys have no label. */
   projectId?: string;
+  /** Gmail/account group label (e.g. "team@gmail.com") — rotation
+   * interleaves across groups and parallel coders pick distinct groups. */
+  group?: string;
   /** Pairing that added this dashboard key (S18-H7): the nexus_pair_id
    * that added it, or null for the legacy/default owner. Keys added
    * before this stamp existed have no value — they belong to the owner.
@@ -75,6 +78,7 @@ export interface RouterKeyStatus {
   limitLabel?: string;
   retryInSec?: number;
   uses: number;
+  group?: string;
 }
 
 let keys: RouterKey[] = [];
@@ -123,6 +127,7 @@ interface SecretsPoolEntry {
   apiKey: string;
   name?: string;
   model?: string;
+  group?: string;
   isActive?: boolean;
   /** Pairing that saved this secrets-pool key (S18-H7 stamp, same as
    * KeyConfig.addedBy) — null/undefined predates stamps (legacy owner). */
@@ -143,12 +148,14 @@ async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
       if (!apiKey || k.isActive === false || k.id === 'env-freellmapi' || apiKey === ROUTER_API_KEY) {
         return [];
       }
+      const normGroup = normalizeKeyGroup(k.group);
       return [{
         id: typeof k.id === 'string' ? k.id : '',
         provider: k.provider,
         apiKey,
         name: typeof k.name === 'string' ? k.name : undefined,
         model: typeof k.model === 'string' ? k.model : undefined,
+        group: normGroup.ok ? normGroup.group : undefined,
         isActive: typeof k.isActive === 'boolean' ? k.isActive : undefined,
         addedBy: typeof k.addedBy === 'string' ? k.addedBy : null,
       }];
@@ -241,9 +248,10 @@ function parseEnvList(value: string | undefined): string[] {
 async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
   const seen = new Set<string>();
-  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string, addedBy?: string | null) => {
+  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string, addedBy?: string | null, group?: string) => {
     if (!key || seen.has(key)) return;
     seen.add(key);
+    const normGroup = normalizeKeyGroup(group);
     next.push({
       id: id || `${provider}-${source}-${String(next.filter((k) => k.provider === provider).length + 1)}`,
       provider,
@@ -253,6 +261,7 @@ async function doLoadKeys(): Promise<void> {
       cooldownUntil: 0,
       uses: 0,
       projectId,
+      ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
       addedBy: addedBy ?? null,
     });
   };
@@ -291,18 +300,19 @@ async function doLoadKeys(): Promise<void> {
           typeof s.id === 'string' ? s.id : undefined,
           typeof s.projectId === 'string' ? s.projectId : undefined,
           typeof s.addedBy === 'string' ? s.addedBy : null,
+          typeof s.group === 'string' ? s.group : undefined,
         );
       }
     }
   } catch { /* no dashboard keys yet */ }
-  // Phase 5: a dashboard key's stored project label is pushed into the
-  // unified store on load — only when a label is present. A dashboard
-  // entry WITHOUT a label never deletes a label (setProjectId is only
-  // ever called with a label here), so a label set another way survives
-  // a restart even if the dashboard entry was saved before labels existed.
+  // Phase 5: a dashboard key's stored project label (and Gmail group)
+  // is pushed into the unified store on load — only when present.
   for (const k of next) {
     if (k.source === 'dashboard' && k.projectId) {
       await setProjectId(k.provider, k.key, k.projectId).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+    }
+    if (k.source === 'dashboard' && k.group) {
+      await setKeyGroup(k.provider, k.key, k.group).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
     }
   }
   // Phase 2: rehydrate each pool key's runtime state from the unified
@@ -323,7 +333,9 @@ async function doLoadKeys(): Promise<void> {
 async function saveDashboardKeys(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({
-    id: k.id, provider: k.provider, key: k.key, ...(k.projectId ? { projectId: k.projectId } : {}),
+    id: k.id, provider: k.provider, key: k.key,
+    ...(k.projectId ? { projectId: k.projectId } : {}),
+    ...(k.group ? { group: k.group } : {}),
     ...(k.addedBy ? { addedBy: k.addedBy } : {}),
   }));
   // LOW bug (silent write failure): the old code swallowed write errors
@@ -341,9 +353,10 @@ async function saveDashboardKeys(): Promise<void> {
  * Phase 5: an optional Gemini project label is stored on the dashboard
  * entry (data/router-keys.json) and pushed into the unified store right
  * away, so the label is live immediately — not only after a restart.
+ * Optional Gmail/account group label is normalized and persisted identically.
  * S18-H7: the adding pairing is stamped (addedBy) — only the adder (or
  * the legacy owner) may delete the key. */
-export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null): Promise<{ id: string }> {
+export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null, group?: string): Promise<{ id: string }> {
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
@@ -352,11 +365,28 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
   // a second copy of it to the router pool.
   if ((await readSecretsPool()).some((k) => k.apiKey === clean)) throw new Error('This key is already in the pool.');
   const cleanLabel = (projectId || '').trim() || undefined;
-  const id = `dashboard-${provider}-${Date.now().toString(36)}`;
-  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0, projectId: cleanLabel, addedBy: addedBy ?? null });
+  const normGroup = normalizeKeyGroup(group);
+  if (!normGroup.ok) throw new Error(normGroup.reason);
+  const cleanGroup = normGroup.group;
+  const id = `dashboard-${provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+  keys.push({
+    id,
+    provider,
+    name: `${provider} key (dashboard)`,
+    key: clean,
+    source: 'dashboard',
+    cooldownUntil: 0,
+    uses: 0,
+    projectId: cleanLabel,
+    ...(cleanGroup ? { group: cleanGroup } : {}),
+    addedBy: addedBy ?? null,
+  });
   await saveDashboardKeys();
   if (cleanLabel) {
     await setProjectId(provider, clean, cleanLabel).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+  }
+  if (cleanGroup) {
+    await setKeyGroup(provider, clean, cleanGroup).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
   }
   return { id };
 }
@@ -435,49 +465,14 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
       lastError: overlay.lastError,
       invalidKey: overlay.invalidKey || undefined,
       uses: overlay.uses,
+      ...(s.group ? { group: s.group } : {}),
       // R2 S01 M-7: carry the S18-H7 stamp so the owner filter below (and
       // callers that sort own-keys-first) can see who added this key.
       addedBy: s.addedBy ?? null,
     });
   }
-  // Phase 3 (updated Phase 5): pre-send daily budget — drop keys at/over
-  // their provider's daily budget BEFORE the sort, so neither
-  // routeChatCompletion's inner key loop nor parallelBuild's key
-  // assignment can send on them. The check reads the persisted store,
-  // not the in-memory `uses` counters, so it survives restarts and sees
-  // uses from every pool (router, secrets, orchestrator) for the same
-  // key value. A provider whose only keys are over budget reads as
-  // keyless here, so the chain drops its models instead of burning
-  // attempts on dead keys.
-  //
-  // Phase 5: for Gemini the check is per PROJECT, not per key
-  // (isProjectOverDailyBudget) — Google's quota is per project, so two
-  // keys in one project share one 500/day budget and the PROJECT total
-  // decides. An unlabeled key is its own project unit, so the project
-  // check subsumes the per-key check for Gemini. A20 (M88): Groq
-  // (org-wide) and OpenRouter (account-wide) quotas are shared across
-  // ALL keys, so they now consult the PERSISTED shared provider
-  // day-counter (isProviderOverDailyBudget) alongside the per-key
-  // check — the per-key check alone stops only the worst case (one key
-  // hammered past the whole budget alone), never the shared pool.
-  //
-  // Phase 4A: also drop keys disabled by a 401 (router-side permanent
-  // disable) — the check reads the persisted store (getKeyState), so it
-  // survives restarts. Do NOT use isKeyUsable here: it is also false
-  // for any key whose park hasn't expired, which would silently drop
-  // all cooldown-parked keys from selection. The same getKeyState call
-  // also supplies the Phase 5 project label for the returned RouterKey.
   const selectable: RouterKey[] = [];
   for (const k of out) {
-    // R2 S01 M-7: when the caller threads an owner, foreign pairings'
-    // keys never enter the selectable pool — a second pairing's turns
-    // cannot burn the owner's keys/quota. Env keys stay shared (they are
-    // server-wide by design: the operator's env lists).
-    // R3 L1: without an owner (and without the explicit unfiltered
-    // flag) the pool is env-only — the same env-visibility rule as
-    // isRouterKeyVisibleTo, without its legacy-owner branch: an
-    // unstamped dashboard key belongs to the legacy owner, so it must
-    // not leak to a caller that forgot to say who it is.
     if (opts?.ownerKey === undefined && opts?.unfiltered !== true
       && !(k.source === 'env' || k.id.startsWith('env-'))) continue;
     if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey)) continue;
@@ -488,21 +483,68 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     const state = await getKeyState(k.provider, k.key).catch(() => null);
     if (state?.status === 'disabled') continue;
     if (state?.projectId) k.projectId = state.projectId;
-    // Phase 6: a live lease reserves the key for its holder — drop keys
-    // leased to another holder (or to anyone, when no holder is given).
-    // A key leased to the given holder stays: it is this caller's own
-    // reservation (a parallel coder's pinned key). Without this, a run
-    // holding every key would read as keyless and fail its own calls.
+    if (!k.group && state?.group) k.group = state.group;
     const lease = await getKeyLease(k.provider, k.key).catch(() => null);
     if (lease && lease.holder !== opts?.leaseHolder) continue;
     selectable.push(k);
   }
-  // R2 S01 M-7: with an owner threaded, the caller's own keys sort before
-  // shared env keys, so a turn burns its own quota first (then healthy
-  // first, least-used first, as before).
+  // R2 S01 M-7: own keys sort before shared env keys, healthy before
+  // cooling-down, least-used first — then interleave across Gmail groups
+  // within each (ownRank, inCooldown) tier so rotation alternates
+  // Gmail1-P1, Gmail2-P1, ..., Gmail1-P2, ... instead of draining one
+  // Gmail's quota first.
   const ownRank = (k: RouterKey): number => (opts?.ownerKey !== undefined && (k.addedBy ?? null) === opts.ownerKey ? 0 : 1);
   selectable.sort((a, b) => ownRank(a) - ownRank(b) || (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
-  return selectable;
+  return interleaveByGroup(selectable, now, ownRank);
+}
+
+/** Interleave keys by `group` within each `(ownRank, inCooldown)` tier,
+ * preserving the least-used order inside each group. Ungrouped/env keys
+ * act as their own singleton group so they never collapse together. */
+function interleaveByGroup(
+  sorted: RouterKey[],
+  now: number,
+  ownRank: (k: RouterKey) => number,
+): RouterKey[] {
+  if (sorted.length <= 1) return sorted;
+  const result: RouterKey[] = [];
+  let idx = 0;
+  while (idx < sorted.length) {
+    const tierOwn = ownRank(sorted[idx]);
+    const tierCd = sorted[idx].cooldownUntil > now ? 1 : 0;
+    const buckets = new Map<string, RouterKey[]>();
+    const groupOrder: string[] = [];
+    while (
+      idx < sorted.length
+      && ownRank(sorted[idx]) === tierOwn
+      && (sorted[idx].cooldownUntil > now ? 1 : 0) === tierCd
+    ) {
+      const k = sorted[idx];
+      const gk = k.group ? `group:${k.group}` : `ungrouped:${k.id}`;
+      let list = buckets.get(gk);
+      if (!list) {
+        list = [];
+        buckets.set(gk, list);
+        groupOrder.push(gk);
+      }
+      list.push(k);
+      idx++;
+    }
+    let remaining = true;
+    let round = 0;
+    while (remaining) {
+      remaining = false;
+      for (const gk of groupOrder) {
+        const list = buckets.get(gk)!;
+        if (round < list.length) {
+          result.push(list[round]);
+          if (round + 1 < list.length) remaining = true;
+        }
+      }
+      round++;
+    }
+  }
+  return result;
 }
 
 export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null): Promise<void> {
@@ -681,6 +723,7 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
       limitLabel: gateLabel || k.lastError || undefined,
       retryInSec: retryInSec || undefined,
       uses: k.uses,
+      ...(k.group ? { group: k.group } : {}),
     });
   }
   // Secrets-pool keys (added in the "Free API Keys" panel) are listed too,
@@ -711,6 +754,7 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
       limitLabel: gateLabel || overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
       retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
       uses: overlay.uses,
+      ...(s.group ? { group: s.group } : {}),
     });
   }
   return list;

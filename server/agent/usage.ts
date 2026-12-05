@@ -215,6 +215,8 @@ export interface UsageStep {
   model?: string;
   provider?: string;
   keyName?: string;
+  /** Optional Gmail/account group label (name only, never a key value). */
+  groupName?: string;
   tier: CostTier;
   requests: number;
   promptTokens: number;

@@ -20,6 +20,7 @@ interface ProviderKey {
   limitLabel?: string;
   retryInSec?: number;
   uses: number;
+  group?: string;
 }
 
 interface UsageModelRow {
@@ -154,7 +155,9 @@ function isProviderKey(value: unknown): value is ProviderKey {
 }
 
 function asProviderKeys(value: unknown): ProviderKey[] {
-  return Array.isArray(value) ? value.filter(isProviderKey) : [];
+  return Array.isArray(value)
+    ? value.filter(isProviderKey).map((k) => ({ ...k, group: asString((k as unknown as Record<string, unknown>).group) }))
+    : [];
 }
 
 function isUsageModelRow(value: unknown): value is UsageModelRow {
@@ -385,6 +388,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // Provider is auto-detected from the key prefix; unrecognized lines are
   // reported and never sent. Key VALUES are never shown back — results show
   // only provider + a 4-char hint.
+  const [bulkGroup, setBulkGroup] = useState('');
   const [bulkText, setBulkText] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
@@ -399,10 +403,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
   const addBulkKeys = async () => {
     const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (!lines.length) return;
+    if (!lines.length || bulkBusy) return;
     setBulkBusy(true);
     setBulkResults([]);
+
     const results: BulkResult[] = [];
+    const batchItems: Array<{ resultIdx: number; provider: 'gemini' | 'groq' | 'openrouter'; key: string; hint: string }> = [];
     for (const line of lines) {
       const provider = detectProvider(line);
       const hint = `${line.slice(0, 4)}…`;
@@ -410,25 +416,66 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         results.push({ provider: 'অচেনা', hint, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
         continue;
       }
+      const resultIdx = results.push({ provider, hint, status: 'failed', message: 'যাচাই হচ্ছে…' }) - 1;
+      batchItems.push({ resultIdx, provider, key: line, hint });
+    }
+
+    if (batchItems.length > 0) {
       try {
         const res = await fetch('/api/router/keys', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ provider, key: line }),
+          body: JSON.stringify({
+            group: bulkGroup.trim() || undefined,
+            keys: batchItems.map((item) => ({ provider: item.provider, key: item.key })),
+          }),
         });
-        const d: unknown = await res.json();
+        const d: unknown = await res.json().catch(() => null);
         if (!res.ok) {
-          const msg = (isRecord(d) ? asString(d.error) : undefined) || 'Failed to add key';
-          results.push({ provider, hint, status: msg.includes('already in the pool') ? 'exists' : 'failed', message: msg });
-        } else {
-          results.push({ provider, hint, status: 'added' });
+          const msg = (isRecord(d) ? asString(d.error) : undefined) || `HTTP ${String(res.status)} ব্যর্থ হয়েছে`;
+          for (const item of batchItems) {
+            results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
+          }
+        } else if (isRecord(d) && (Array.isArray(d.added) || Array.isArray(d.rejected))) {
+          const addedArr = Array.isArray(d.added) ? d.added : [];
+          const rejArr = Array.isArray(d.rejected) ? d.rejected : [];
+          for (const a of addedArr) {
+            if (!isRecord(a)) continue;
+            const idx = asNumber(a.index);
+            const item = idx !== undefined ? batchItems[idx] : undefined;
+            if (item) {
+              results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'added' };
+            }
+          }
+          for (const r of rejArr) {
+            if (!isRecord(r)) continue;
+            const idx = asNumber(r.index);
+            const item = idx !== undefined ? batchItems[idx] : undefined;
+            const st = asString(r.status);
+            const status: BulkResult['status'] =
+              st === 'exists' || st === 'unrecognized' || st === 'failed' ? st : 'failed';
+            if (item) {
+              results[item.resultIdx] = {
+                provider: item.provider,
+                hint: item.hint,
+                status,
+                message: asString(r.reason) || 'ব্যর্থ হয়েছে',
+              };
+            }
+          }
         }
       } catch (e: unknown) {
-        results.push({ provider, hint, status: 'failed', message: errorMessage(e) });
+        const msg = errorMessage(e);
+        for (const item of batchItems) {
+          results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
+        }
       }
     }
+
     setBulkResults(results);
-    setBulkText('');
+    if (results.some((r) => r.status === 'added')) {
+      setBulkText('');
+    }
     setBulkBusy(false);
     void load();
   };
@@ -640,6 +687,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <span className="text-white font-medium truncate">{k.name}</span>
                       <span className="text-slate-400 flex-shrink-0 whitespace-nowrap">· {k.provider} · {k.source}</span>
                       <span className="text-slate-400 truncate">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec ? ` (${String(k.retryInSec)}s)` : ''}</span>
+                      {k.group && <span className="hidden sm:inline text-sky-300 truncate max-w-[120px]">· {k.group}</span>}
                       <span className="hidden sm:inline text-slate-500">· {k.uses} uses</span>
                     </div>
                     {k.source === 'dashboard' && (
@@ -672,8 +720,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               <div className="mt-5 border-t border-slate-800 pt-4">
                 <p className="text-xs font-semibold text-white mb-1">একসাথে অনেক key বসান (বাল্ক)</p>
                 <p className="text-[11px] text-slate-500 mb-2 leading-relaxed">
-                  সব key একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে। Key-র মান কোথাও দেখানো হয় না।
+                  একটি Gmail নাম দিয়ে ওই Gmail-এর সব key (১০–১৫টি) একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে ও যাচাই হয়ে সেভ হবে। Key-র মান কোথাও দেখানো হয় না।
                 </p>
+                <input
+                  type="text"
+                  value={bulkGroup}
+                  onChange={(e) => { setBulkGroup(e.target.value); }}
+                  placeholder="Gmail / Group নাম (ঐচ্ছিক, যেমন account1@gmail.com)"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none mb-2"
+                />
                 <textarea
                   value={bulkText}
                   onChange={(e) => { setBulkText(e.target.value); }}
@@ -687,7 +742,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   </button>
                   {bulkResults.length > 0 && (
                     <span className="text-[11px] text-slate-400">
-                      {bulkResults.filter((r) => r.status === 'added').length}টি যুক্ত হয়েছে · {bulkResults.filter((r) => r.status === 'exists').length}টি আগে থেকেই ছিল
+                      {bulkResults.filter((r) => r.status === 'added').length}টি যুক্ত হয়েছে · {bulkResults.filter((r) => r.status === 'exists').length}টি আগে থেকেই ছিল · {bulkResults.filter((r) => r.status === 'failed' || r.status === 'unrecognized').length}টি ব্যর্থ
                     </span>
                   )}
                 </div>

@@ -821,11 +821,113 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     if (activeCoderTab === 'preview') sendAnnotationModeToPreview(annotationMode);
   }, [annotationMode, activeCoderTab, previewKey, sendAnnotationModeToPreview]);
 
+  type ModelTaskTab = 'coding' | 'planning' | 'chat' | 'vision' | 'voice' | 'tts';
+  type SelectableModelTask = 'coding' | 'planning' | 'chat' | 'vision';
+  interface LiveModelOption {
+    id: string;
+    provider: string;
+    label: string;
+    short: string;
+    desc: string;
+    healthy: boolean;
+    limitLabel?: string;
+    selectable: boolean;
+  }
+  const MODEL_TASK_TABS: ReadonlyArray<{ id: ModelTaskTab; label: string; selectable: boolean }> = [
+    { id: 'coding', label: 'Coding', selectable: true },
+    { id: 'planning', label: 'Plan', selectable: true },
+    { id: 'chat', label: 'Chat', selectable: true },
+    { id: 'vision', label: 'Vision', selectable: true },
+    { id: 'voice', label: 'Voice', selectable: false },
+    { id: 'tts', label: 'TTS', selectable: false },
+  ];
+  const [modelsByTask, setModelsByTask] = useState<Partial<Record<ModelTaskTab, LiveModelOption[]>>>({});
+  const [activeModelTaskTab, setActiveModelTaskTab] = useState<ModelTaskTab>('coding');
+  const [taskModelPrefs, setTaskModelPrefs] = useState<Partial<Record<SelectableModelTask, string>>>(() => {
+    try {
+      const saved = localStorage.getItem('nexus_model_prefs_by_task');
+      return saved ? (JSON.parse(saved) as Partial<Record<SelectableModelTask, string>>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [modelPrefSaveError, setModelPrefSaveError] = useState<string | null>(null);
+
+  const refreshLiveModels = useCallback(async () => {
+    try {
+      const res = await fetch('/api/models/chain');
+      if (!res.ok) return;
+      const data: unknown = await res.json();
+      if (data && typeof data === 'object') {
+        const rec = data as { byTask?: Partial<Record<ModelTaskTab, LiveModelOption[]>>; preferences?: Partial<Record<SelectableModelTask, string>> };
+        if (rec.byTask && typeof rec.byTask === 'object') {
+          setModelsByTask(rec.byTask);
+        }
+        if (rec.preferences && typeof rec.preferences === 'object') {
+          setTaskModelPrefs((prev) => {
+            const merged = { ...prev, ...rec.preferences };
+            try {
+              localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(merged));
+            } catch { /* ignore storage errors */ }
+            return merged;
+          });
+        }
+      }
+    } catch { /* fallback to MODEL_OPTIONS */ }
+  }, []);
+
+  useEffect(() => {
+    void refreshLiveModels();
+  }, [refreshLiveModels]);
+
+  useEffect(() => {
+    if (showModelDropdown) void refreshLiveModels();
+  }, [showModelDropdown, refreshLiveModels]);
+
   const effectiveModel = selectedModel ?? selectedModelLabel;
   const handleSelectModel = (modelId: string) => {
     setSelectedModelLabel(modelId);
     setSelectedModel?.(modelId);
     setShowModelDropdown(false);
+  };
+  const handleSelectModelForTask = async (task: ModelTaskTab, modelId: string) => {
+    if (task === 'voice' || task === 'tts') return;
+    setModelPrefSaveError(null);
+    const nextPrefs: Partial<Record<SelectableModelTask, string>> = { ...taskModelPrefs };
+    if (modelId === 'Default') {
+      delete nextPrefs[task];
+    } else {
+      nextPrefs[task] = modelId;
+    }
+    setTaskModelPrefs(nextPrefs);
+    try {
+      localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(nextPrefs));
+    } catch { /* ignore storage errors */ }
+    if (task === 'coding') {
+      handleSelectModel(modelId);
+    } else {
+      setShowModelDropdown(false);
+    }
+    try {
+      const res = await fetch('/api/models/preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task, model: modelId === 'Default' ? '' : modelId }),
+      });
+      const payload = await res.json().catch(() => null) as { preferences?: Partial<Record<SelectableModelTask, string>>; error?: string } | null;
+      if (!res.ok) {
+        if (res.status === 400 && payload?.error) {
+          setModelPrefSaveError(payload.error);
+        }
+        return;
+      }
+      if (payload?.preferences && typeof payload.preferences === 'object') {
+        setTaskModelPrefs(payload.preferences);
+        try {
+          localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(payload.preferences));
+        } catch { /* ignore storage errors */ }
+      }
+    } catch { /* keep local preference if offline */ }
   };
   /** Coder engine options — a coder ENGINE, not a model: 'Chat' runs
    * the parallel coders on the coding chain; 'Antigravity' runs each
@@ -846,6 +948,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', short: '3.6 Flash', desc: 'Free tier · fast coding' },
     { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', short: '3.1 Lite', desc: 'Free tier · ≈500 RPD/project' },
     { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Hydrogen', desc: 'Flagship deep reasoning' },
+  ];
+  const allLiveModelOptions: Array<{ id: string; label: string; short: string; desc: string }> = [
+    ...MODEL_OPTIONS,
+    ...(['coding', 'planning', 'chat', 'vision'] as SelectableModelTask[])
+      .flatMap((t) => modelsByTask[t] ?? [])
+      .filter((live, idx, arr) =>
+        arr.findIndex((x) => x.id === live.id) === idx && !MODEL_OPTIONS.some((m) => m.id === live.id),
+      ),
   ];
   const PERSONA_OPTIONS = [
     { id: '', label: 'Default Senior Engineer' },
@@ -2129,8 +2239,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           40px VoiceCall replaces the 32px mic and the
                           button shrinks to 80px via min-w-0 instead of
                           pushing Send off-screen. */}
-                      <span className="sm:hidden truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.short || effectiveModel}</span>
-                      <span className="hidden sm:inline truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
+                      <span className="sm:hidden truncate">{allLiveModelOptions.find(m => m.id === effectiveModel)?.short || effectiveModel}</span>
+                      <span className="hidden sm:inline truncate">{allLiveModelOptions.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
                       <ChevronDown className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
                     </button>
 
@@ -2233,19 +2343,96 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         onClick={() => { setShowModelDropdown(false); }}
                       />
                       <div className="absolute bottom-full mb-2 left-0 sm:left-auto sm:right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
-                        {MODEL_OPTIONS.map((m) => (
-                          <button
-                            key={m.id}
-                            onClick={() => { handleSelectModel(m.id); }}
-                            className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
-                          >
-                            <div>
-                              <div className="font-medium text-white">{m.label}</div>
-                              <div className="text-[10px] text-slate-400">{m.desc}</div>
-                            </div>
-                            {effectiveModel === m.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
-                          </button>
-                        ))}
+                        <div className="flex flex-wrap gap-1 px-1 pb-1.5 mb-1 border-b border-slate-800">
+                          {MODEL_TASK_TABS.map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => { setActiveModelTaskTab(tab.id); }}
+                              className={cn(
+                                "px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer",
+                                activeModelTaskTab === tab.id
+                                  ? "bg-indigo-600/30 text-indigo-300 border border-indigo-500/40"
+                                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800"
+                              )}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+                        {modelPrefSaveError && (
+                          <div className="px-2 py-1 mb-1 text-[10px] text-amber-300 bg-amber-950/40 rounded">
+                            {modelPrefSaveError}
+                          </div>
+                        )}
+                        <div className="max-h-[260px] overflow-y-auto space-y-0.5">
+                          {activeModelTaskTab !== 'voice' && activeModelTaskTab !== 'tts' && (
+                            <button
+                              type="button"
+                              onClick={() => { void handleSelectModelForTask(activeModelTaskTab, 'Default'); }}
+                              className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-medium text-white truncate">Default (Auto Chain)</div>
+                                <div className="text-[10px] text-slate-400 truncate">Task automatic free rotation</div>
+                              </div>
+                              {((activeModelTaskTab === 'coding' ? effectiveModel === 'Default' : !taskModelPrefs[activeModelTaskTab])) && (
+                                <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                              )}
+                            </button>
+                          )}
+                          {(() => {
+                            const liveList = modelsByTask[activeModelTaskTab];
+                            const fallbackList: LiveModelOption[] =
+                              activeModelTaskTab === 'coding' || activeModelTaskTab === 'planning' || activeModelTaskTab === 'chat'
+                                ? MODEL_OPTIONS.filter((m) => m.id !== 'Default').map((m) => ({
+                                    id: m.id,
+                                    provider: 'gemini',
+                                    label: m.label,
+                                    short: m.short,
+                                    desc: m.desc,
+                                    healthy: true,
+                                    selectable: true,
+                                  }))
+                                : [];
+                            const items = liveList && liveList.length > 0 ? liveList : fallbackList;
+                            const activePref =
+                              activeModelTaskTab !== 'voice' && activeModelTaskTab !== 'tts'
+                                ? (taskModelPrefs[activeModelTaskTab] || (activeModelTaskTab === 'coding' ? effectiveModel : ''))
+                                : '';
+                            if (items.length === 0) {
+                              return (
+                                <div className="px-3 py-2 text-[11px] text-slate-500">
+                                  No live free models in this category yet.
+                                </div>
+                              );
+                            }
+                            return items.map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                disabled={!m.selectable}
+                                onClick={() => {
+                                  if (m.selectable) void handleSelectModelForTask(activeModelTaskTab, m.id);
+                                }}
+                                className={cn(
+                                  "w-full text-left px-3 py-2 rounded-lg text-xs flex items-center justify-between gap-2",
+                                  m.selectable ? "hover:bg-slate-800 text-slate-200 cursor-pointer" : "text-slate-400 cursor-default opacity-80"
+                                )}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-white truncate">{m.label}</div>
+                                  <div className="text-[10px] text-slate-400 truncate">
+                                    {m.desc}{!m.healthy && m.limitLabel ? ` · ${m.limitLabel}` : ''}
+                                  </div>
+                                </div>
+                                {m.selectable && activePref === m.id && (
+                                  <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                                )}
+                              </button>
+                            ));
+                          })()}
+                        </div>
                       </div>
                     </>
                   )}

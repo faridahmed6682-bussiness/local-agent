@@ -12,7 +12,7 @@
 // The uploaded image is shown in the conversation (client) and stored with
 // the chat turn (server memory), never sent anywhere except the model call.
 import { chatOnce, planningChain, cheapChain } from './llmClient.ts';
-import { verifyLive } from './modelChain.ts';
+import { verifyLive, getPreferredModelForTask } from './modelChain.ts';
 
 const VISION_SYSTEM = `You are a UI designer describing a screenshot/design image so a website builder can recreate it as a working site. Describe ONLY what you can see. Be concrete and structured:
 
@@ -48,7 +48,9 @@ export async function describeImage(
   opts: { forBuild?: boolean } = {},
 ): Promise<ImageBrief> {
   const forBuild = opts.forBuild !== false;
-  const chain = forBuild ? planningChain() : browserVisionChain();
+  const visionPref = getPreferredModelForTask('vision');
+  const baseChain = forBuild ? planningChain() : browserVisionChain();
+  const chain = visionPref ? [visionPref, ...baseChain.filter((m) => m !== visionPref)] : baseChain;
   const { text, model, usage } = await chatOnce({
     system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
     user: forBuild
@@ -95,7 +97,9 @@ export const BROWSER_VISION_SEED = ['gemini-3.8-flash', 'gemini-3.5-flash-lite',
  * image) uses planningChain() only when the brief feeds a build turn;
  * casual image Q&A uses this chain instead (see describeImage). */
 export function browserVisionChain(): string[] {
-  return [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
+  const base = [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
+  const visionPref = getPreferredModelForTask('vision');
+  return visionPref ? [visionPref, ...base.filter((m) => m !== visionPref)] : base;
 }
 
 /** Browser-accuracy (Item 3) — a vision model refusing to describe a

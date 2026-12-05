@@ -305,11 +305,33 @@ export interface KeyStateEntry {
   disabledReason: string | null;
   /** Phase 5 fills this in (which Gemini project the key belongs to). */
   projectId?: string;
+  /** Gmail/account group label (e.g. "team@gmail.com" or "gmail1") used
+   * to interleave rotation and keep parallel coders on separate Gmails. */
+  group?: string;
   /** Phase 6 fills this in (which agent holds the key right now). */
   lease?: KeyLease;
   /** First time this entry was seen — bounds pruning for entries that
    * were recorded (e.g. failed) but never successfully used. */
   firstSeenAt: number;
+}
+
+export type NormalizeKeyGroupResult =
+  | { ok: true; group: string | undefined }
+  | { ok: false; reason: string };
+
+/** Validate + normalize an optional Gmail/account group label. Allows
+ * email characters (`@`, `.`) alongside `[A-Za-z0-9_-]`, trimmed, max 64
+ * chars. Blank/absent means ungrouped. */
+export function normalizeKeyGroup(value: unknown): NormalizeKeyGroupResult {
+  if (value === undefined || value === null) return { ok: true, group: undefined };
+  if (typeof value !== 'string') return { ok: false, reason: 'Group label must be text.' };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, group: undefined };
+  if (trimmed.length > 64) return { ok: false, reason: 'Group label is too long — use at most 64 characters.' };
+  if (!/^[A-Za-z0-9._@-]+$/.test(trimmed)) {
+    return { ok: false, reason: 'Group label may only use letters, numbers, ".", "_", "@" and "-".' };
+  }
+  return { ok: true, group: trimmed };
 }
 
 /** What callers see: the stored entry plus a display-safe fingerprint
@@ -435,6 +457,7 @@ function normalizeEntry(raw: unknown): KeyStateEntry | null {
     consecutiveFailures: typeof raw.consecutiveFailures === 'number' ? raw.consecutiveFailures : 0,
     disabledReason: typeof raw.disabledReason === 'string' ? raw.disabledReason : null,
     projectId: typeof raw.projectId === 'string' ? raw.projectId : undefined,
+    group: typeof raw.group === 'string' && normalizeKeyGroup(raw.group).ok ? raw.group.trim() || undefined : undefined,
     lease,
     firstSeenAt: typeof raw.firstSeenAt === 'number' ? raw.firstSeenAt : now,
   };
@@ -734,6 +757,17 @@ export async function setProjectId(provider: string, apiKey: string, projectId: 
   return toView(entry);
 }
 
+/** Attach a normalized Gmail/account group label to a key. */
+export async function setKeyGroup(provider: string, apiKey: string, group: string | undefined): Promise<KeyStateView> {
+  await loadEntries();
+  const entry = getOrCreate(provider, apiKey);
+  const norm = normalizeKeyGroup(group);
+  if (norm.ok && norm.group) entry.group = norm.group;
+  else delete entry.group;
+  await saveEntries();
+  return toView(entry);
+}
+
 // ---------------------------------------------------------------------------
 // Phase 5: pool keyed by project
 // ---------------------------------------------------------------------------
@@ -758,6 +792,12 @@ export function projectUnitKey(entry: { projectId?: string; fingerprint: string 
 export async function getProjectId(provider: string, apiKey: string): Promise<string | undefined> {
   await loadEntries();
   return entries.get(mapKey(provider, keyFingerprint(apiKey)))?.projectId;
+}
+
+/** Stored Gmail/account group label for one key value, or undefined. */
+export async function getKeyGroup(provider: string, apiKey: string): Promise<string | undefined> {
+  await loadEntries();
+  return entries.get(mapKey(provider, keyFingerprint(apiKey)))?.group;
 }
 
 /** Total uses today (current Pacific day) across every key in the same

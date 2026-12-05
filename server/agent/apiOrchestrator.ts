@@ -44,7 +44,9 @@ import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
   parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel,
-  classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds, type TaskKind, type RateLimitKind,
+  classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds,
+  getPreferredModelForTask, providerOf,
+  type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import {
   getKeyState as getPersistedKeyState,
@@ -65,6 +67,8 @@ import {
   projectUnitKey,
   pruneKeyStates,
   setProjectId as persistSetProjectId,
+  setKeyGroup as persistSetKeyGroup,
+  normalizeKeyGroup,
   INVALID_KEY_MESSAGE,
 } from "./keyState.ts";
 
@@ -86,6 +90,9 @@ export interface KeyConfig {
    * project unit. Groq/OpenRouter quotas are org/account-wide, so the
    * label does not group them — it is still stored and shown. */
   projectId?: string;
+  /** Optional Gmail/account group label used for interleaved rotation and
+   * per-Gmail parallel coder assignment. */
+  group?: string;
   /** Pairing that added this secrets-pool key (S18-H7): the nexus_pair_id
    * that saved it, or null for the legacy/default owner. Keys saved
    * before this stamp existed have no value — they belong to the owner. */
@@ -1148,6 +1155,12 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     if (k.projectId) {
       await persistSetProjectId(k.provider, k.apiKey, k.projectId).catch(() => {});
     }
+    if (k.group) {
+      const norm = normalizeKeyGroup(k.group);
+      if (norm.ok && norm.group) {
+        await persistSetKeyGroup(k.provider, k.apiKey, norm.group).catch(() => {});
+      }
+    }
   }
   try {
     const today = pacificDayString(Date.now());
@@ -1323,6 +1336,7 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
       dailyResetAt: limitKind === 'rpd' && stats.dailyResetAt ? stats.dailyResetAt : null,
       retryInSec,
       projectId: k.projectId ?? null,
+      group: k.group ?? null,
     };
   });
 }
@@ -1677,18 +1691,19 @@ export async function testApiKey(
   provider: string,
   apiKey: string,
   model?: string,
-  baseUrl?: string
+  baseUrl?: string,
+  opts?: { draft?: boolean }
 ): Promise<{ success: boolean; latencyMs: number; message?: string }> {
   const start = Date.now();
   // Phase 4B: a successful test is the way back for a key disabled by a
   // (possibly transient) 401 — re-enable it in the persisted store, but
-  // ONLY when it was disabled; live keys are untouched (reenableIfDisabled
-  // no-ops for them and creates no entry). A normal turn success
-  // (recordKeySuccess) deliberately does NOT re-enable. The key passed in
-  // is the one actually tested (cleanKey for Gemini — quotes stripped).
-  const maybeReenable = (testedKey: string) => persistReenableIfDisabled(provider, testedKey).catch((e: unknown) => {
-    console.error('[key-state] Failed to re-enable key after successful test:', e);
-  });
+  // ONLY when it was disabled and not a read-only draft check.
+  const maybeReenable = (testedKey: string) => {
+    if (opts?.draft) return Promise.resolve();
+    return persistReenableIfDisabled(provider, testedKey).catch((e: unknown) => {
+      console.error('[key-state] Failed to re-enable key after successful test:', e);
+    });
+  };
   try {
     if (provider === 'gemini') {
       const cleanKey = apiKey.trim().replace(/^["']|["']$/g, '');
@@ -2395,7 +2410,12 @@ export async function executeToolWithLiveEvents(
       const summary = {
         ran: true,
         coders: pb.parts.length,
-        workers: pb.parts.map((p) => ({ provider: p.provider, model: p.model, status: p.status })),
+        workers: pb.parts.map((p) => ({
+          provider: p.provider,
+          model: p.model,
+          status: p.status,
+          ...(p.groupName ? { groupName: p.groupName } : {}),
+        })),
         writtenFiles: pb.writtenFiles,
         failedFiles: pb.failedFiles,
         note: pb.writtenFiles.length
@@ -7559,8 +7579,15 @@ export async function handleOrchestratedChat(
   // preloads) so direct commands, build cache hits, and casual turns never
   // pay for an extra disk check, while retries within the turn still use
   // the pre-loop snapshot.
-  const explicitGeminiModel = selectedModel && selectedModel !== 'Default' && selectedModel !== 'auto'
-    ? normalizeModelName('gemini', selectedModel)
+  const rawSelectedModel = selectedModel && selectedModel !== 'Default' && selectedModel !== 'auto'
+    ? selectedModel.trim()
+    : null;
+  const safeSelectedModel = rawSelectedModel && !isModelExcluded(rawSelectedModel) && !isNonGenerativeModel(rawSelectedModel)
+    ? rawSelectedModel
+    : null;
+  const selectedProvider = safeSelectedModel ? providerOf(safeSelectedModel) : null;
+  const explicitGeminiModel = rawSelectedModel && (!selectedProvider || selectedProvider === 'gemini')
+    ? normalizeModelName('gemini', rawSelectedModel)
     : null;
 
   const sessionPreviewTarget = sessionId
@@ -8290,32 +8317,30 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // A20 L22: routing-off falls back to the text classification
   // (modeTurnTask's routingOff parameter).
   const turnTask = modeTurnTask(mode, initialLastMessage, (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off');
+  const savedTaskPref = getPreferredModelForTask(turnTask);
+  if (effectivePreferredProvider === 'all') {
+    const desiredModel = safeSelectedModel || savedTaskPref;
+    if (desiredModel) {
+      const desiredProvider = providerOf(desiredModel);
+      if (desiredProvider && desiredProvider !== 'freellmapi' && activePool.some((k) => k.provider === desiredProvider)) {
+        effectivePreferredProvider = desiredProvider;
+      }
+    }
+  }
 
   const buildGeminiModelChain = (primary?: string | null, explicitPrimary = false) => {
-    // STEP 16 (b): the primary model comes from the key's STORED model
-    // (or the explicit override) and used to be prepended unchecked — a
-    // key whose stored model is paid-only (gemini-4-argon/carbon etc.)
-    // was attempted here even though the router blocks those ids. The
-    // same exclusion gate the router uses (gateGeminiPrimary, built on
-    // isModelExcluded) now applies: an excluded primary is dropped and
-    // the chain falls back to the live/default list instead of
-    // attempting a paid model.
-    const usablePrimary = gateGeminiPrimary(primary);
+    const prefGemini = !explicitPrimary && savedTaskPref && providerOf(savedTaskPref) === 'gemini'
+      ? gateGeminiPrimary(normalizeModelName('gemini', savedTaskPref))
+      : null;
+    const usablePrimary = prefGemini ?? gateGeminiPrimary(primary);
+    const effectiveExplicitPrimary = explicitPrimary || Boolean(prefGemini);
     if (primary && !usablePrimary) {
       console.warn(`[orchestrator] Stored primary model ${primary} is paid-only/retired — excluded from the Gemini chain.`);
     }
-    // Live-discovered Gemini-only chain (quality-ordered for THIS turn's
-    // task, healthy only; Hydrogen already scores 95 so it stays first
-    // when live). The hardcoded list inside orderGeminiChain is the
-    // cold-boot fallback when the catalog is empty — never the authority.
-    // Ordering itself (cheap-first for chat AND coding — A20 H5 —,
-    // primary-first only for planning / explicit picks / routing-off)
-    // lives in the exported orderGeminiChain, unit-tested in
-    // test-gemini-chat-chain.ts.
     return orderGeminiChain({
       turnTask,
       primary: usablePrimary,
-      explicitPrimary,
+      explicitPrimary: effectiveExplicitPrimary,
       live: getChainForTask(turnTask, 'gemini', 12).map((e) => e.model),
       cheapGemini: cheapChain().filter((m) => m.startsWith('gemini-')),
       failed: failedGeminiModels,
@@ -8762,15 +8787,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // classification, so the mode decides the budget on every
           // provider, not just Gemini.
           const configuredModel = normalizeModelName(key.provider, key.model);
-          // R1 C1: after a tool-failure escalation the turn resumes on the
-          // parked OpenRouter :free model (not the router's cheap head) —
-          // but only on a key that can serve it (openrouter.ai, or the
-          // FreeLLMAPI router which fans out to OpenRouter). Any other
-          // provider keeps the routed model (the escalation simply cannot
-          // land there).
+          const explicitNonGemini = safeSelectedModel && (selectedProvider === key.provider || key.provider === 'freellmapi')
+            ? safeSelectedModel
+            : null;
+          const savedForProvider = savedTaskPref && (providerOf(savedTaskPref) === key.provider || key.provider === 'freellmapi')
+            ? savedTaskPref
+            : null;
           const targetModel = escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
             ? escalatedModel
-            : routeTurnModel(initialLastMessage, configuredModel, turnTask);
+            : (explicitNonGemini ?? savedForProvider ?? routeTurnModel(initialLastMessage, configuredModel, turnTask));
           const turnEffort = turnReasoningEffort(initialLastMessage, turnTask);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'

@@ -165,6 +165,16 @@ export function getLocalKeys(): KeyConfig[] {
   }
 }
 
+export function normalizeClientKeyGroup(value: string): { ok: true; group?: string } | { ok: false; reason: string } {
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, group: undefined };
+  if (trimmed.length > 64) return { ok: false, reason: 'Gmail/group নাম সর্বোচ্চ ৬৪ অক্ষরের হতে হবে।' };
+  if (!/^[A-Za-z0-9._@-]+$/.test(trimmed)) {
+    return { ok: false, reason: 'Gmail/group নামে শুধু অক্ষর, সংখ্যা, ".", "_", "@", "-" ব্যবহার করা যাবে।' };
+  }
+  return { ok: true, group: trimmed };
+}
+
 export function saveLocalKeys(keys: KeyConfig[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
@@ -175,6 +185,52 @@ export function saveLocalKeys(keys: KeyConfig[]): void {
     }).catch(() => {});
   } catch (err) {
     console.error('Failed to save local API keys:', err);
+  }
+}
+
+export interface SyncRejectedItem {
+  provider?: string;
+  name?: string;
+  reason?: string;
+}
+
+export async function saveLocalKeysAndSync(
+  keys: KeyConfig[],
+): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
+  try {
+    const res = await fetch('/api/secrets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys }),
+    });
+    const ct = res.headers.get('content-type') || '';
+    const data: unknown = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+    if (!res.ok) {
+      const errText =
+        typeof data === 'object' && data !== null && typeof (data as { error?: unknown }).error === 'string'
+          ? (data as { error: string }).error
+          : `Server rejected save (HTTP ${String(res.status)})`;
+      return { ok: false, rejected: [], error: errText };
+    }
+    const rawRej =
+      typeof data === 'object' && data !== null && Array.isArray((data as { rejected?: unknown }).rejected)
+        ? ((data as { rejected: unknown[] }).rejected)
+        : [];
+    const rejected: SyncRejectedItem[] = rawRej
+      .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
+      .map((r) => ({
+        provider: typeof r.provider === 'string' ? r.provider : undefined,
+        name: typeof r.name === 'string' ? r.name : undefined,
+        reason: typeof r.reason === 'string' ? r.reason : undefined,
+      }));
+    return { ok: true, rejected };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      rejected: [],
+      error: err instanceof Error ? err.message : 'Network error syncing keys.',
+    };
   }
 }
 
@@ -250,6 +306,7 @@ export function addLocalKey(keyData: Partial<KeyConfig>): KeyConfig {
   const current = getLocalKeys();
   const provider = keyData.provider || 'gemini';
   const preset = getProviderPreset(provider);
+  const normGroup = keyData.group ? normalizeClientKeyGroup(keyData.group) : { ok: true as const, group: undefined };
   const newKey: KeyConfig = {
     id: `key_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
     provider,
@@ -260,6 +317,7 @@ export function addLocalKey(keyData: Partial<KeyConfig>): KeyConfig {
     isActive: keyData.isActive !== false,
     rpmLimit: keyData.rpmLimit || 15,
     status: 'healthy',
+    ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
   };
   current.push(newKey);
   saveLocalKeys(current);

@@ -195,6 +195,7 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   /veo/i,
   /omni-flash/i,
   /lyria/i,
+  /genie/i,
   /imagen/i,
   /flash-image/i,
   /-image/i,
@@ -1034,6 +1035,7 @@ async function loadPersistedCatalog(): Promise<void> {
 let refreshTimer: NodeJS.Timeout | null = null;
 export async function initModelChain(): Promise<void> {
   await loadPersistedCatalog();
+  loadPreferencesSync();
   // Age of the persisted catalog BEFORE this boot's live refresh — the
   // refresh never re-stamps fetchedAt on failure (see refreshCatalog), so
   // this is the honest staleness signal for the warning below.
@@ -1318,4 +1320,215 @@ export function degradationBetween(startModel: string, currentModel: string, tas
   const fromTier = tierOfModel(startModel, task);
   const toTier = tierOfModel(currentModel, task);
   return { dropped: toTier > fromTier, fromTier, toTier, fromModel: startModel, toModel: currentModel };
+}
+
+// ---------------------------------------------------------------------------
+// Per-task free-only model preferences & All-Models catalog
+// ---------------------------------------------------------------------------
+export type AllModelTask = 'coding' | 'planning' | 'chat' | 'vision' | 'voice' | 'tts';
+export type SelectableTask = 'coding' | 'planning' | 'chat' | 'vision';
+export type ModelPreferences = Partial<Record<SelectableTask, string>>;
+
+export interface AllModelOption {
+  id: string;
+  provider: string;
+  label: string;
+  short: string;
+  desc: string;
+  healthy: boolean;
+  limitLabel?: string;
+  selectable: boolean;
+}
+
+const PREFERENCES_FILE = path.join(DATA_DIR, 'model-preferences.json');
+const SELECTABLE_TASKS: ReadonlySet<string> = new Set<SelectableTask>(['coding', 'planning', 'chat', 'vision']);
+let storedPreferences: ModelPreferences = {};
+let preferencesLoaded = false;
+
+/** True when a model id is a live, free, generative text/multimodal model
+ * permitted in per-task overrides. Blocks paid, retired, Live, TTS, image,
+ * and non-generative IDs even if manually placed in the store. */
+export function isSelectableFreeModel(modelId: string): { ok: true; id: string } | { ok: false; reason: string } {
+  const clean = (modelId || '').trim();
+  if (!clean) return { ok: false, reason: 'Model ID is required.' };
+  if (clean.startsWith('auto:')) {
+    return { ok: false, reason: 'Router aliases (auto:*) are managed automatically.' };
+  }
+  if (isModelExcluded(clean) || isNonGenerativeModel(clean) || /-(live|tts|image)$/i.test(clean)) {
+    return { ok: false, reason: `Model ${clean} is paid, retired, media-only, or non-generative and cannot be selected.` };
+  }
+  if (verifyLive([clean]).length !== 1) {
+    return { ok: false, reason: `Model ${clean} is not present in the live free catalog.` };
+  }
+  return { ok: true, id: clean };
+}
+
+function loadPreferencesSync(): void {
+  if (preferencesLoaded) return;
+  preferencesLoaded = true;
+  try {
+    const raw = readFileSync(PREFERENCES_FILE, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return;
+    const next: ModelPreferences = {};
+    for (const task of ['coding', 'planning', 'chat', 'vision'] as SelectableTask[]) {
+      const val = parsed[task];
+      if (typeof val === 'string' && val.trim()) {
+        next[task] = val.trim();
+      }
+    }
+    storedPreferences = next;
+  } catch {
+    storedPreferences = {};
+  }
+}
+
+/** Force reload preferences from disk (primarily for unit tests). */
+export function reloadModelPreferencesForTest(): void {
+  preferencesLoaded = false;
+  storedPreferences = {};
+  loadPreferencesSync();
+}
+
+/** Read-time validated preferences: drops any ID that fails verifyLive,
+ * isModelExcluded, or isNonGenerativeModel. */
+export function getTaskModelPreferences(): ModelPreferences {
+  loadPreferencesSync();
+  const out: ModelPreferences = {};
+  for (const task of ['coding', 'planning', 'chat', 'vision'] as SelectableTask[]) {
+    const candidate = storedPreferences[task];
+    if (!candidate) continue;
+    if (isSelectableFreeModel(candidate).ok) {
+      out[task] = candidate;
+    }
+  }
+  return out;
+}
+
+/** Validated preferred free model for one task (undefined when unset or invalid). */
+export function getPreferredModelForTask(task: SelectableTask): string | undefined {
+  return getTaskModelPreferences()[task];
+}
+
+export async function setTaskModelPreference(
+  task: string,
+  modelId: string | null | undefined,
+): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
+  loadPreferencesSync();
+  if (!SELECTABLE_TASKS.has(task)) {
+    return { ok: false, reason: `Task "${task}" cannot store a text model override.` };
+  }
+  const t = task as SelectableTask;
+  const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!trimmed || trimmed.toLowerCase() === 'default') {
+    delete storedPreferences[t];
+  } else {
+    const check = isSelectableFreeModel(trimmed);
+    if (!check.ok) return { ok: false, reason: check.reason };
+    storedPreferences[t] = check.id;
+  }
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  const toSave = getTaskModelPreferences();
+  // Persist clean validated preferences atomically.
+  const tmp = `${PREFERENCES_FILE}.tmp-${String(process.pid)}`;
+  await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
+  await fs.rename(tmp, PREFERENCES_FILE);
+  storedPreferences = toSave;
+  return { ok: true, preferences: toSave };
+}
+
+function shortLabelForModel(id: string): string {
+  if (id === 'gemini-4-hydrogen') return 'Hydrogen';
+  if (id === 'gemini-3.8-flash') return '3.8 Flash';
+  if (id === 'gemini-3.6-flash') return '3.6 Flash';
+  if (id === 'gemini-3.5-flash-lite') return '3.5 Lite';
+  if (id === 'gemini-3.1-flash-lite') return '3.1 Lite';
+  if (id === 'gemini-2.5-flash-lite') return '2.5 Lite';
+  if (id === 'gemma-3-27b-it') return 'Gemma 27B';
+  if (id === 'openrouter/free') return 'OR Free';
+  if (id === 'openai/gpt-oss-120b') return 'GPT-120B';
+  if (id === 'openai/gpt-oss-20b') return 'GPT-20B';
+  if (id === 'qwen/qwen3.8-27b') return 'Qwen 3.8';
+  const tail = (id.split('/').pop() ?? id).replace(/:free$/i, '');
+  if (tail.length <= 10) return tail;
+  const compact = tail
+    .replace(/^gemini-/i, '')
+    .replace(/-instruct/i, '')
+    .replace(/-preview/i, '')
+    .replace(/-it$/i, '');
+  return compact.length <= 10 ? compact : compact.slice(0, 10);
+}
+
+function labelForModel(id: string): string {
+  if (id === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
+  if (id === 'gemini-3.8-flash') return 'Gemini 3.8 Flash';
+  if (id === 'gemini-3.6-flash') return 'Gemini 3.6 Flash';
+  if (id === 'gemini-3.5-flash-lite') return 'Gemini 3.5 Flash Lite';
+  if (id === 'gemini-3.1-flash-lite') return 'Gemini 3.1 Flash Lite';
+  if (id === 'gemini-2.5-flash-lite') return 'Gemini 2.5 Flash Lite';
+  if (id === 'gemma-3-27b-it') return 'Gemma 3 27B';
+  if (id === 'openrouter/free') return 'OpenRouter Free Auto';
+  return id.replace(/:free$/i, ' (:free)');
+}
+
+function isVisionCapableFreeModel(id: string, provider: string): boolean {
+  if (provider === 'gemini' && /^gemini-/i.test(id)) return true;
+  return /(vl|omni|vision|multimodal|gemma-4)/i.test(id);
+}
+
+export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsModels?: readonly string[] } = {}): Record<AllModelTask, AllModelOption[]> {
+  const now = Date.now();
+  const baseSelectable: Array<{ id: string; provider: string; healthy: boolean; limitLabel?: string }> = [];
+  for (const [id] of catalog) {
+    if (id.startsWith('auto:')) continue;
+    if (!isSelectableFreeModel(id).ok) continue;
+    const u = peekUsage(id);
+    const inCooldown = u.cooldownUntil > now;
+    baseSelectable.push({
+      id,
+      provider: providerOf(id),
+      healthy: isHealthy(id),
+      limitLabel: u.lastLimitKind ? limitLabel(u.lastLimitKind, inCooldown ? Math.ceil((u.cooldownUntil - now) / 1000) : undefined) : undefined,
+    });
+  }
+  const toOption = (entry: { id: string; provider: string; healthy: boolean; limitLabel?: string }, taskLabel: string): AllModelOption => ({
+    id: entry.id,
+    provider: entry.provider,
+    label: labelForModel(entry.id),
+    short: shortLabelForModel(entry.id),
+    desc: `${entry.provider} · free · ${taskLabel}`,
+    healthy: entry.healthy,
+    ...(entry.limitLabel ? { limitLabel: entry.limitLabel } : {}),
+    selectable: true,
+  });
+
+  const sortFor = (task: TaskKind) =>
+    [...baseSelectable].sort((a, b) => scoreModel(b.id, task) - scoreModel(a.id, task) || a.id.localeCompare(b.id));
+
+  return {
+    coding: sortFor('coding').map((e) => toOption(e, 'coding')),
+    planning: sortFor('planning').map((e) => toOption(e, 'planning')),
+    chat: sortFor('chat').map((e) => toOption(e, 'chat')),
+    vision: sortFor('planning')
+      .filter((e) => isVisionCapableFreeModel(e.id, e.provider))
+      .map((e) => toOption(e, 'vision')),
+    voice: (opts.voiceModels ?? []).map((id) => ({
+      id,
+      provider: 'gemini',
+      label: id,
+      short: 'Voice Live',
+      desc: 'gemini · free · Live API (read-only)',
+      healthy: true,
+      selectable: false,
+    })),
+    tts: (opts.ttsModels ?? []).map((id) => ({
+      id,
+      provider: 'gemini',
+      label: id,
+      short: 'TTS Audio',
+      desc: 'gemini · free · TTS audio (read-only)',
+      healthy: true,
+      selectable: false,
+    })),
+  };
 }

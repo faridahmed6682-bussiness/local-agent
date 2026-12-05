@@ -259,6 +259,12 @@ check('H29: model dropdown panel fits the viewport at 360px', () => {
   // left edge ≈ 16+12+6 = 34) -> 34..234 fits.
   assert.ok(16 + 12 + 6 + 200 <= 360, 'coder-engine panel 34..234 must fit inside 360px');
 });
+check('H29: model dropdown fetches live free models by task inside the existing panel', () => {
+  mustContain(coderSrc, "fetch('/api/models/chain')", 'fetches live free model catalog');
+  mustContain(coderSrc, "fetch('/api/models/preferences'", 'saves per-task free model preference');
+  mustContain(coderSrc, 'MODEL_TASK_TABS.map((tab)', 'renders task group tabs inside dropdown panel');
+  mustContain(coderSrc, 'max-h-[260px] overflow-y-auto', 'scrolls live model list inside existing panel');
+});
 
 // --- H30: Artifacts code-viewer header ------------------------------------
 check('H30: path sub-bar truncates with full path in title', () => {

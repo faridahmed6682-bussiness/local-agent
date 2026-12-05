@@ -37,4 +37,5 @@ export interface KeyConfig {
   totalRequests?: number;
   lastError?: string | null;
   apiKeyMasked?: string;
+  group?: string;
 }
