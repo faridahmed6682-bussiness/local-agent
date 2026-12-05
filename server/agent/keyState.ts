@@ -12,12 +12,13 @@
 // of the key value), so the same key value reached via the router pool, the
 // secrets pool or an env list maps to ONE state entry even though each
 // pool gives it a different id — AND the same value held by two Google
-// accounts is TWO entries (Google sign-in, 2026-12-06): one account's
-// 401-disable / cooldown / daily budget must never leak into another
-// account's use of the same value. The owner is the verified Google `sub`
-// for per-user pool keys; '' (the shared/legacy namespace) for env keys
-// and keys with no Google account — which preserves every pre-existing
-// entry on disk, since those were written with no owner at all.
+// accounts is TWO entries (Google sign-in, 2026-12-06, now Firebase
+// Auth): one account's 401-disable / cooldown / daily budget must never
+// leak into another account's use of the same value. The owner is the
+// verified Firebase Auth `uid` for per-user pool keys; '' (the
+// shared/legacy namespace) for env keys and keys with no Google account
+// — which preserves every pre-existing entry on disk, since those were
+// written with no owner at all.
 //
 // Persistence: data/key-state.json (gitignored data dir, same as
 // router-keys.json). Atomic write (tmp file + rename, the
@@ -115,10 +116,10 @@ export function isOverDailyBudget(provider: string, usesToday: number, dayBucket
  * orchestrator) for the same key value. A key never recorded has 0 uses
  * and is never over. A store error fails OPEN (returns false) — a budget
  * check must never break selection. */
-export async function isKeyOverDailyBudget(provider: string, apiKey: string, ownerSub?: string | null): Promise<boolean> {
+export async function isKeyOverDailyBudget(provider: string, apiKey: string, ownerUid?: string | null): Promise<boolean> {
   try {
     await loadEntries();
-    const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+    const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
     if (!entry) return false;
     return isOverDailyBudget(provider, entry.usesToday, entry.dayBucket);
   } catch {
@@ -139,18 +140,18 @@ export function isSharedBudgetProvider(provider: string): boolean {
   return p === 'groq' || p === 'openrouter';
 }
 
-function providerDayKey(provider: string, nowMs = Date.now(), ownerSub?: string | null): string {
-  const owner = normalizeOwnerSub(ownerSub);
+function providerDayKey(provider: string, nowMs = Date.now(), ownerUid?: string | null): string {
+  const owner = normalizeOwnerUid(ownerUid);
   const base = `${(provider || '').toLowerCase()}:${pacificDayString(nowMs)}`;
   return owner ? `${owner}:${base}` : base;
 }
 
 /** Shared uses today for a provider (current Pacific day), from the
  * persisted store. A store error fails OPEN (returns 0). */
-export async function providerUsesToday(provider: string, ownerSub?: string | null): Promise<number> {
+export async function providerUsesToday(provider: string, ownerUid?: string | null): Promise<number> {
   try {
     await loadEntries();
-    const row = providerDayCounts.get(providerDayKey(provider, Date.now(), ownerSub));
+    const row = providerDayCounts.get(providerDayKey(provider, Date.now(), ownerUid));
     if (!row || row.day !== pacificDayString()) return 0;
     return row.count;
   } catch {
@@ -160,19 +161,19 @@ export async function providerUsesToday(provider: string, ownerSub?: string | nu
 
 /** True when the provider's SHARED daily budget is exhausted. Gemini
  * never counts here — its budget is per project, not shared. */
-export async function isProviderOverDailyBudget(provider: string, ownerSub?: string | null): Promise<boolean> {
+export async function isProviderOverDailyBudget(provider: string, ownerUid?: string | null): Promise<boolean> {
   if (!isSharedBudgetProvider(provider)) return false;
   const budget = dailyBudgetFor(provider);
   if (budget === undefined) return false;
-  return (await providerUsesToday(provider, ownerSub)) >= budget;
+  return (await providerUsesToday(provider, ownerUid)) >= budget;
 }
 
 /** Bump the shared day-counter for a provider by one (a successful
  * use). Only shared-budget providers count; other providers no-op.
  * The bump rides the same save as the caller's entry write. */
-function bumpProviderDayCount(provider: string, now: number, ownerSub?: string | null): void {
+function bumpProviderDayCount(provider: string, now: number, ownerUid?: string | null): void {
   if (!isSharedBudgetProvider(provider)) return;
-  const key = providerDayKey(provider, now, ownerSub);
+  const key = providerDayKey(provider, now, ownerUid);
   const today = pacificDayString(now);
   const row = providerDayCounts.get(key);
   if (!row || row.day !== today) providerDayCounts.set(key, { day: today, count: 1 });
@@ -188,9 +189,9 @@ export function resetProviderDayCountsForTests(): void {
 /** Test-only: set the shared provider counter for today (in-memory
  * only). Lets a test drive the shared-budget gate at the boundary
  * (999 vs 1000) without burning a thousand real requests. */
-export function setProviderDayCountForTests(provider: string, count: number, ownerSub?: string | null): void {
+export function setProviderDayCountForTests(provider: string, count: number, ownerUid?: string | null): void {
   const today = pacificDayString();
-  providerDayCounts.set(providerDayKey(provider, Date.now(), ownerSub), { day: today, count });
+  providerDayCounts.set(providerDayKey(provider, Date.now(), ownerUid), { day: today, count });
 }
 
 // ---------------------------------------------------------------------------
@@ -205,9 +206,9 @@ export function setProviderDayCountForTests(provider: string, count: number, own
  * PROJECT total (the key's own usesToday, since the project total is
  * the sum of its keys' usesToday); Groq/OpenRouter count against the
  * shared provider counter; any other provider counts per key. */
-function governingUsesToday(provider: string, entry: KeyStateEntry, ownerSub?: string | null): number {
+function governingUsesToday(provider: string, entry: KeyStateEntry, ownerUid?: string | null): number {
   if (isSharedBudgetProvider(provider)) {
-    const row = providerDayCounts.get(providerDayKey(provider, Date.now(), ownerSub));
+    const row = providerDayCounts.get(providerDayKey(provider, Date.now(), ownerUid));
     return row && row.day === pacificDayString() ? row.count : 0;
   }
   return entry.dayBucket === pacificDayString() ? entry.usesToday : 0;
@@ -219,11 +220,11 @@ function governingUsesToday(provider: string, entry: KeyStateEntry, ownerSub?: s
  * reserves serialize. On success, record the send with
  * recordKeySuccess(..., { alreadyReserved: true }) so the use is not
  * counted twice; on failure, call refundDailyUse. */
-export async function reserveDailyUse(provider: string, apiKey: string, ownerSub?: string | null): Promise<boolean> {
+export async function reserveDailyUse(provider: string, apiKey: string, ownerUid?: string | null): Promise<boolean> {
   const task = saveQueue.then(async (): Promise<boolean> => {
     await loadEntries();
     const now = Date.now();
-    const entry = getOrCreate(provider, apiKey, ownerSub);
+    const entry = getOrCreate(provider, apiKey, ownerUid);
     const budget = dailyBudgetFor(provider);
     if (budget !== undefined) {
       if ((provider || '').toLowerCase() === 'gemini') {
@@ -231,22 +232,22 @@ export async function reserveDailyUse(provider: string, apiKey: string, ownerSub
         // only — another account's keys in the same project label do not
         // spend this account's budget).
         const unit = projectUnitKey(entry);
-        const owner = normalizeOwnerSub(ownerSub);
+        const owner = normalizeOwnerUid(ownerUid);
         const today = pacificDayString(now);
         let total = 0;
         for (const e of entries.values()) {
           if (e.provider !== provider) continue;
-          if (normalizeOwnerSub(e.ownerSub) !== owner) continue;
+          if (normalizeOwnerUid(e.ownerUid) !== owner) continue;
           if (projectUnitKey(e) !== unit) continue;
           if (e.dayBucket === today) total += e.usesToday;
         }
         if (total >= budget) return false;
-      } else if (governingUsesToday(provider, entry, ownerSub) >= budget) {
+      } else if (governingUsesToday(provider, entry, ownerUid) >= budget) {
         return false;
       }
     }
     rollDayBucket(entry, now);
-    if (isSharedBudgetProvider(provider)) bumpProviderDayCount(provider, now, ownerSub);
+    if (isSharedBudgetProvider(provider)) bumpProviderDayCount(provider, now, ownerUid);
     else entry.usesToday++;
     entry.lastUsedAt = now;
     await writeKeyStateAtomic();
@@ -258,12 +259,12 @@ export async function reserveDailyUse(provider: string, apiKey: string, ownerSub
 
 /** Refund one reserved use after a failed send (floor 0). A use that
  * was never reserved refunds nothing — the counter never goes below 0. */
-export async function refundDailyUse(provider: string, apiKey: string, ownerSub?: string | null): Promise<void> {
+export async function refundDailyUse(provider: string, apiKey: string, ownerUid?: string | null): Promise<void> {
   const task = saveQueue.then(async (): Promise<void> => {
     await loadEntries();
     const now = Date.now();
     if (isSharedBudgetProvider(provider)) {
-      const key = providerDayKey(provider, now, ownerSub);
+      const key = providerDayKey(provider, now, ownerUid);
       const row = providerDayCounts.get(key);
       if (row && row.day === pacificDayString(now) && row.count > 0) {
         row.count--;
@@ -271,7 +272,7 @@ export async function refundDailyUse(provider: string, apiKey: string, ownerSub?
       }
       return;
     }
-    const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+    const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
     if (entry && entry.dayBucket === pacificDayString(now) && entry.usesToday > 0) {
       entry.usesToday--;
       await writeKeyStateAtomic();
@@ -297,10 +298,10 @@ export interface KeyLease {
 
 export interface KeyStateEntry {
   provider: string;
-  /** Owner namespace: the verified Google `sub` for per-user pool keys,
+  /** Owner namespace: the Firebase Auth `uid` for per-user pool keys,
    * absent/'' for the shared/legacy namespace (env keys and pre-login
    * entries). Same value + different owner = different entry. */
-  ownerSub?: string;
+  ownerUid?: string;
   /** Full SHA-256 hex of the key value — the lookup identity. Never log it. */
   fingerprint: string;
   status: KeyStateStatus;
@@ -371,12 +372,12 @@ export function fingerprintPrefix(fingerprint: string): string {
   return fingerprint.slice(0, 12);
 }
 
-/** Normalize a key-state owner: the verified Google `sub` for per-user
+/** Normalize a key-state owner: the Firebase Auth `uid` for per-user
  * pool keys, '' for the shared/legacy namespace (env keys, unsigned
  * callers, and every entry written before per-login pools existed).
- * Callers pass the sub only from the verified token, never from the
+ * Callers pass the uid only from the verified token, never from the
  * client. */
-export function normalizeOwnerSub(value: string | null | undefined): string {
+export function normalizeOwnerUid(value: string | null | undefined): string {
   return (value || '').trim();
 }
 
@@ -448,8 +449,8 @@ let entriesLoadPromise: Promise<void> | null = null;
 /** A20 (M88): in-memory view of the shared day-counters above. */
 let providerDayCounts = new Map<string, { day: string; count: number }>();
 
-function mapKey(provider: string, fingerprint: string, ownerSub?: string | null): string {
-  const owner = normalizeOwnerSub(ownerSub);
+function mapKey(provider: string, fingerprint: string, ownerUid?: string | null): string {
+  const owner = normalizeOwnerUid(ownerUid);
   return owner ? `${owner}:${provider}:${fingerprint}` : `${provider}:${fingerprint}`;
 }
 
@@ -470,7 +471,13 @@ function normalizeEntry(raw: unknown): KeyStateEntry | null {
       : undefined;
   return {
     provider,
-    ...(typeof raw.ownerSub === 'string' && raw.ownerSub ? { ownerSub: raw.ownerSub } : {}),
+    ...(typeof raw.ownerUid === 'string' && raw.ownerUid ? { ownerUid: raw.ownerUid }
+      // GIS-era entries stored the owner under `ownerSub` (a Google
+      // sub, never equal to a Firebase uid). Carried forward as-is so
+      // they stay namespaced under that unmatchable value instead of
+      // collapsing into the shared namespace — a stale GIS-era
+      // 401-disable must never disable the same value for everyone.
+      : typeof (raw as Record<string, unknown>).ownerSub === 'string' && (raw as Record<string, unknown>).ownerSub ? { ownerUid: (raw as Record<string, unknown>).ownerSub as string } : {}),
     fingerprint,
     status: raw.status === 'cooldown' || raw.status === 'limited' || raw.status === 'disabled' ? raw.status : 'live',
     cooldownUntil: typeof raw.cooldownUntil === 'number' ? raw.cooldownUntil : 0,
@@ -524,7 +531,7 @@ async function doLoadEntries(): Promise<void> {
       const rawLastError = isRecord(v) && typeof v.lastError === 'string' ? v.lastError : null;
       if (rawLastError !== null && scrubKeyMaterial(rawLastError) !== rawLastError) scrubbedOnLoad = true;
       const entry = normalizeEntry(v);
-      if (entry) next.set(mapKey(entry.provider, entry.fingerprint, entry.ownerSub), entry);
+      if (entry) next.set(mapKey(entry.provider, entry.fingerprint, entry.ownerUid), entry);
     }
     entries = next;
     // A20 (M88): load the shared provider day-counters from the same
@@ -585,16 +592,16 @@ async function saveEntries(): Promise<void> {
   return task;
 }
 
-function getOrCreate(provider: string, apiKey: string, ownerSub?: string | null): KeyStateEntry {
+function getOrCreate(provider: string, apiKey: string, ownerUid?: string | null): KeyStateEntry {
   const fingerprint = keyFingerprint(apiKey);
-  const key = mapKey(provider, fingerprint, ownerSub);
+  const key = mapKey(provider, fingerprint, ownerUid);
   let entry = entries.get(key);
   if (!entry) {
     const now = Date.now();
-    const owner = normalizeOwnerSub(ownerSub);
+    const owner = normalizeOwnerUid(ownerUid);
     entry = {
       provider,
-      ...(owner ? { ownerSub: owner } : {}),
+      ...(owner ? { ownerUid: owner } : {}),
       fingerprint,
       status: 'live',
       cooldownUntil: 0,
@@ -630,28 +637,28 @@ function rollDayBucket(entry: KeyStateEntry, now: number): void {
 /** Stored state for one key value, or null when never recorded. The
  * returned status is the effective status right now (an expired park
  * reads as 'live'). Never returns a key value. */
-export async function getKeyState(provider: string, apiKey: string, ownerSub?: string | null): Promise<KeyStateView | null> {
+export async function getKeyState(provider: string, apiKey: string, ownerUid?: string | null): Promise<KeyStateView | null> {
   await loadEntries();
-  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
   return entry ? toView(entry) : null;
 }
 
 /** All stored key states (effective statuses), provider then fingerprint. */
-export async function listKeyStates(ownerSub?: string | null): Promise<KeyStateView[]> {
+export async function listKeyStates(ownerUid?: string | null): Promise<KeyStateView[]> {
   await loadEntries();
   const now = Date.now();
-  const owner = ownerSub === undefined ? undefined : normalizeOwnerSub(ownerSub);
+  const owner = ownerUid === undefined ? undefined : normalizeOwnerUid(ownerUid);
   return [...entries.values()]
-    .filter((e) => owner === undefined || normalizeOwnerSub(e.ownerSub) === owner)
+    .filter((e) => owner === undefined || normalizeOwnerUid(e.ownerUid) === owner)
     .map((e) => toView(e, now))
     .sort((a, b) => a.provider.localeCompare(b.provider) || a.fingerprint.localeCompare(b.fingerprint));
 }
 
 /** False when the key is disabled, or its park has not expired yet. A key
  * never recorded is usable. */
-export async function isKeyUsable(provider: string, apiKey: string, ownerSub?: string | null): Promise<boolean> {
+export async function isKeyUsable(provider: string, apiKey: string, ownerUid?: string | null): Promise<boolean> {
   await loadEntries();
-  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
   if (!entry) return true;
   if (entry.status === 'disabled') return false;
   return entry.cooldownUntil <= Date.now();
@@ -661,11 +668,11 @@ export async function recordKeySuccess(
   provider: string,
   apiKey: string,
   opts: { alreadyReserved?: boolean } = {},
-  ownerSub?: string | null,
+  ownerUid?: string | null,
 ): Promise<KeyStateView> {
   await loadEntries();
   const now = Date.now();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   rollDayBucket(entry, now);
   entry.totalRequests++;
   // A20 (L103): a use reserved by reserveDailyUse before the send is
@@ -674,7 +681,7 @@ export async function recordKeySuccess(
   // OpenRouter (org/account-wide budgets).
   if (!opts.alreadyReserved) {
     entry.usesToday++;
-    bumpProviderDayCount(provider, now, ownerSub);
+    bumpProviderDayCount(provider, now, ownerUid);
   }
   entry.lastSuccessAt = now;
   entry.lastUsedAt = now;
@@ -717,11 +724,11 @@ export async function recordKeyFailure(
   provider: string,
   apiKey: string,
   opts: RecordKeyFailureOptions = {},
-  ownerSub?: string | null,
+  ownerUid?: string | null,
 ): Promise<KeyStateView> {
   await loadEntries();
   const now = Date.now();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   const wasDisabled = entry.status === 'disabled';
   entry.lastUsedAt = now;
   entry.consecutiveFailures++;
@@ -767,11 +774,11 @@ export async function recordKeyCooldown(
   apiKey: string,
   durationSec: number,
   errorMsg?: string,
-  ownerSub?: string | null,
+  ownerUid?: string | null,
 ): Promise<KeyStateView> {
   await loadEntries();
   const now = Date.now();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   entry.lastUsedAt = now;
   entry.consecutiveFailures++;
   entry.cooldownUntil = now + Math.max(0, durationSec) * 1000;
@@ -782,9 +789,9 @@ export async function recordKeyCooldown(
 }
 
 /** Attach a Gemini project id to a key (Phase 5 fills it in). */
-export async function setProjectId(provider: string, apiKey: string, projectId: string | undefined, ownerSub?: string | null): Promise<KeyStateView> {
+export async function setProjectId(provider: string, apiKey: string, projectId: string | undefined, ownerUid?: string | null): Promise<KeyStateView> {
   await loadEntries();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   if (projectId) entry.projectId = projectId;
   else delete entry.projectId;
   await saveEntries();
@@ -792,9 +799,9 @@ export async function setProjectId(provider: string, apiKey: string, projectId: 
 }
 
 /** Attach a normalized Gmail/account group label to a key. */
-export async function setKeyGroup(provider: string, apiKey: string, group: string | undefined, ownerSub?: string | null): Promise<KeyStateView> {
+export async function setKeyGroup(provider: string, apiKey: string, group: string | undefined, ownerUid?: string | null): Promise<KeyStateView> {
   await loadEntries();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   const norm = normalizeKeyGroup(group);
   if (norm.ok && norm.group) entry.group = norm.group;
   else delete entry.group;
@@ -823,30 +830,30 @@ export function projectUnitKey(entry: { projectId?: string; fingerprint: string 
 }
 
 /** Stored project label for one key value, or undefined when unlabeled. */
-export async function getProjectId(provider: string, apiKey: string, ownerSub?: string | null): Promise<string | undefined> {
+export async function getProjectId(provider: string, apiKey: string, ownerUid?: string | null): Promise<string | undefined> {
   await loadEntries();
-  return entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub))?.projectId;
+  return entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid))?.projectId;
 }
 
 /** Stored Gmail/account group label for one key value, or undefined. */
-export async function getKeyGroup(provider: string, apiKey: string, ownerSub?: string | null): Promise<string | undefined> {
+export async function getKeyGroup(provider: string, apiKey: string, ownerUid?: string | null): Promise<string | undefined> {
   await loadEntries();
-  return entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub))?.group;
+  return entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid))?.group;
 }
 
 /** Total uses today (current Pacific day) across every key in the same
  * project unit as this key. A key never recorded contributes 0. */
-export async function projectUsesToday(provider: string, apiKey: string, ownerSub?: string | null): Promise<number> {
+export async function projectUsesToday(provider: string, apiKey: string, ownerUid?: string | null): Promise<number> {
   await loadEntries();
-  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
   if (!entry) return 0;
   const today = pacificDayString();
   const unit = projectUnitKey(entry);
-  const owner = normalizeOwnerSub(ownerSub);
+  const owner = normalizeOwnerUid(ownerUid);
   let total = 0;
   for (const e of entries.values()) {
     if (e.provider !== provider) continue;
-    if (normalizeOwnerSub(e.ownerSub) !== owner) continue;
+    if (normalizeOwnerUid(e.ownerUid) !== owner) continue;
     if (projectUnitKey(e) !== unit) continue;
     if (e.dayBucket === today) total += e.usesToday;
   }
@@ -855,11 +862,11 @@ export async function projectUsesToday(provider: string, apiKey: string, ownerSu
 
 /** True when the key's PROJECT is at/over its provider's daily budget.
  * Gemini only — see the note above. A stale dayBucket never counts. */
-export async function isProjectOverDailyBudget(provider: string, apiKey: string, ownerSub?: string | null): Promise<boolean> {
+export async function isProjectOverDailyBudget(provider: string, apiKey: string, ownerUid?: string | null): Promise<boolean> {
   if ((provider || '').toLowerCase() !== 'gemini') return false;
   const budget = dailyBudgetFor(provider);
   if (budget === undefined) return false;
-  return (await projectUsesToday(provider, apiKey, ownerSub)) >= budget;
+  return (await projectUsesToday(provider, apiKey, ownerUid)) >= budget;
 }
 
 // ---------------------------------------------------------------------------
@@ -882,9 +889,9 @@ function liveLease(entry: KeyStateEntry, now: number): KeyLease | null {
 
 /** Acquire a lease on a key (or refresh it when already held by the same
  * holder). Returns false when a live lease is held by another holder. */
-export async function leaseKey(provider: string, apiKey: string, holder: string, ttlMs: number = KEY_LEASE_TTL_MS, ownerSub?: string | null): Promise<boolean> {
+export async function leaseKey(provider: string, apiKey: string, holder: string, ttlMs: number = KEY_LEASE_TTL_MS, ownerUid?: string | null): Promise<boolean> {
   await loadEntries();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   const now = Date.now();
   const live = liveLease(entry, now);
   if (live && live.holder !== holder) return false;
@@ -895,9 +902,9 @@ export async function leaseKey(provider: string, apiKey: string, holder: string,
 
 /** Release a lease. Only the holder may release it; another holder's
  * release is a no-op, as is releasing a key with no lease. */
-export async function releaseKey(provider: string, apiKey: string, holder: string, ownerSub?: string | null): Promise<void> {
+export async function releaseKey(provider: string, apiKey: string, holder: string, ownerUid?: string | null): Promise<void> {
   await loadEntries();
-  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
   if (!entry || !entry.lease) return;
   if (entry.lease.holder !== holder) return;
   delete entry.lease;
@@ -905,27 +912,27 @@ export async function releaseKey(provider: string, apiKey: string, holder: strin
 }
 
 /** The live lease on a key, or null when unleased / expired. */
-export async function getKeyLease(provider: string, apiKey: string, ownerSub?: string | null): Promise<KeyLease | null> {
+export async function getKeyLease(provider: string, apiKey: string, ownerUid?: string | null): Promise<KeyLease | null> {
   await loadEntries();
-  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
   if (!entry) return null;
   return liveLease(entry, Date.now());
 }
 
 /** Manually disable a key (e.g. known-dead key). Selection must skip it
  * until enableKey() is called; a later success does NOT re-enable it. */
-export async function disableKey(provider: string, apiKey: string, reason: string, ownerSub?: string | null): Promise<KeyStateView> {
+export async function disableKey(provider: string, apiKey: string, reason: string, ownerUid?: string | null): Promise<KeyStateView> {
   await loadEntries();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   entry.status = 'disabled';
   entry.disabledReason = reason;
   await saveEntries();
   return toView(entry);
 }
 
-export async function enableKey(provider: string, apiKey: string, ownerSub?: string | null): Promise<KeyStateView> {
+export async function enableKey(provider: string, apiKey: string, ownerUid?: string | null): Promise<KeyStateView> {
   await loadEntries();
-  const entry = getOrCreate(provider, apiKey, ownerSub);
+  const entry = getOrCreate(provider, apiKey, ownerUid);
   entry.status = 'live';
   entry.disabledReason = null;
   entry.cooldownUntil = 0;
@@ -943,9 +950,9 @@ export async function enableKey(provider: string, apiKey: string, ownerSub?: str
  * only when a disabled key was actually re-enabled. A normal turn success
  * (recordKeySuccess) deliberately does NOT call this — it must never
  * resurrect a key the user/system disabled. */
-export async function reenableIfDisabled(provider: string, apiKey: string, ownerSub?: string | null): Promise<boolean> {
+export async function reenableIfDisabled(provider: string, apiKey: string, ownerUid?: string | null): Promise<boolean> {
   await loadEntries();
-  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerSub));
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
   if (!entry || entry.status !== 'disabled') return false;
   entry.status = 'live';
   entry.disabledReason = null;

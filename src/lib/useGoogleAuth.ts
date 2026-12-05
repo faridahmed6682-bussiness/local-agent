@@ -1,13 +1,15 @@
 // Google sign-in — shared session hook (user order 2026-12-06 ~00:02:
-// "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো").
+// "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো"; Firebase Auth
+// replacement ordered 2026-12-06 ~00:44, replacing the GIS implementation
+// pushed as aab54e2).
 //
-// Google Identity Services ID-token flow: the client loads the GIS script,
-// receives a one-time ID token (JWT) from Google in the browser and POSTs
-// it ONCE to /api/google/signin for server-side verification. The ID token
-// is NEVER stored — not in localStorage, not in state — and the client
-// holds only the profile the session endpoints return, exactly like the
-// GitHub button holds only { connected, login, avatarUrl, source } from
-// GET /api/github/connection.
+// Firebase Authentication flow: the client signs in with Google via
+// signInWithPopup, gets a fresh Firebase ID token and sends it as the
+// Bearer token to the server's /api/google/* endpoints, which verify it
+// server-side. The ID token is NEVER stored — not in localStorage, not
+// in state — and the client holds only the profile the session endpoints
+// return, exactly like the GitHub button holds only { connected, login,
+// avatarUrl, source } from GET /api/github/connection.
 //
 // One hook, one session fetch: the drawer account row, SecretsModal and the
 // Dashboard Keys tab all read the same identity from here (App creates the
@@ -19,11 +21,18 @@
 // derived or hardcoded in the client — and is carried through so a future
 // admin panel can reuse it. No admin panel is built here.
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+} from 'firebase/auth';
+import { getFirebaseAuth, isFirebaseConfigured } from './firebaseClient';
 
 export interface GoogleUserProfile {
-  /** Stable Google account id (the ID-token `sub` claim). */
-  sub?: string;
+  /** Stable Firebase Auth user id (the Firebase `uid`) — NOT a Google `sub`. */
+  uid: string;
   name?: string;
   email?: string;
   picture?: string;
@@ -36,51 +45,15 @@ export interface GoogleAuthState {
   user: GoogleUserProfile | null;
   /** True while the first session probe is in flight. */
   loading: boolean;
-  /** True once /api/google/config has answered that sign-in is set up. */
+  /** True once the Firebase client config (VITE_FIREBASE_* env vars)
+      is present. False when the env vars are absent. */
   configured: boolean;
-  /** True while a sign-in attempt is running (GIS prompt open). */
+  /** True while a sign-in attempt is running (Firebase popup open). */
   signingIn: boolean;
   error: string | null;
   signIn: () => Promise<void>;
   signOut: () => Promise<void>;
   refresh: () => Promise<void>;
-}
-
-const GIS_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
-
-// Minimal local declarations for the GIS global — there is no
-// @types/google-one-tap in package.json and a hand-rolled declaration
-// keeps the dependency list untouched.
-interface GisCredentialResponse {
-  credential?: string;
-}
-
-interface GisPromptNotification {
-  isNotDisplayed: () => boolean;
-  isSkippedMoment: () => boolean;
-  getNotDisplayedReason: () => string;
-  getSkippedReason: () => string;
-}
-
-interface GisId {
-  initialize: (config: {
-    client_id: string;
-    callback: (response: GisCredentialResponse) => void;
-    nonce?: string;
-    auto_select?: boolean;
-  }) => void;
-  prompt: (listener?: (notification: GisPromptNotification) => void) => void;
-  cancel: () => void;
-}
-
-declare global {
-  interface Window {
-    google?: {
-      accounts?: {
-        id?: GisId;
-      };
-    };
-  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -92,16 +65,19 @@ function asString(value: unknown): string | undefined {
 }
 
 /** The session profile, narrowed from an unknown JSON payload. The role
-    defaults to 'user' — only an explicit 'admin' from the server counts. */
+    defaults to 'user' — only an explicit 'admin' from the server counts.
+    The id is read from `uid` (Firebase Auth); a legacy `sub` is accepted
+    as a fallback and mapped onto `uid` so a server still returning it
+    does not silently sign the user out. */
 function asGoogleUserProfile(value: unknown): GoogleUserProfile | null {
   if (!isRecord(value)) return null;
   const name = asString(value.name);
   const email = asString(value.email);
   const picture = asString(value.picture);
-  const sub = asString(value.sub);
-  if (!name && !email && !sub) return null;
+  const uid = asString(value.uid) ?? asString(value.sub);
+  if (!uid && !name && !email) return null;
   return {
-    ...(sub ? { sub } : {}),
+    uid: uid ?? '',
     ...(name ? { name } : {}),
     ...(email ? { email } : {}),
     ...(picture ? { picture } : {}),
@@ -119,189 +95,175 @@ async function parseJsonSafe(res: Response): Promise<unknown> {
   }
 }
 
-// GIS script loader — promise-cached, loads at most once per page even
-// when several components ask for it. A dynamic loader (not a <script>
-// tag in index.html) so the extra request only happens for sign-in.
-let gisLoadPromise: Promise<GisId> | null = null;
+/** GET /api/google/connection with the Firebase ID token as the Bearer
+    token when one is available. Returns the server profile when the
+    session is connected, null otherwise. */
+async function fetchConnection(idToken?: string): Promise<GoogleUserProfile | null> {
+  const res = await fetch(
+    '/api/google/connection',
+    idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : undefined,
+  );
+  const data = await parseJsonSafe(res);
+  if (isRecord(data) && data.connected === true) {
+    return asGoogleUserProfile(data);
+  }
+  return null;
+}
 
-function loadGis(): Promise<GisId> {
-  if (gisLoadPromise) return gisLoadPromise;
-  gisLoadPromise = new Promise<GisId>((resolve, reject) => {
-    const existing = window.google?.accounts?.id;
-    if (existing) {
-      resolve(existing);
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = GIS_SCRIPT_SRC;
-    script.async = true;
-    script.defer = true;
-    script.onload = () => {
-      const loaded = window.google?.accounts?.id;
-      if (loaded) resolve(loaded);
-      else reject(new Error('Google sign-in script loaded but google.accounts.id is missing'));
-    };
-    script.onerror = () => {
-      // A failed load must be retryable (e.g. a transient network
-      // failure) — clear the cached promise so the next attempt reloads.
-      gisLoadPromise = null;
-      reject(new Error('Google sign-in script failed to load — check the network connection and try again'));
-    };
-    document.head.appendChild(script);
-  });
-  return gisLoadPromise;
+/** Friendly message for a Firebase Auth popup failure. The raw error
+    code is never shown to the user. */
+function popupErrorMessage(err: unknown): string {
+  const code = isRecord(err) ? asString(err.code) : undefined;
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Google sign-in was closed before finishing — try again.';
+    case 'auth/popup-blocked':
+      return 'The Google sign-in popup was blocked — allow popups for this site and try again.';
+    case 'auth/unauthorized-domain':
+      return 'This site is not authorised for Google sign-in in Firebase yet — add its domain under Firebase Authentication → Settings → Authorised domains.';
+    case 'auth/network-request-failed':
+      return 'Google sign-in failed — check the network connection and try again.';
+    default:
+      return err instanceof Error ? err.message : 'Google sign-in failed.';
+  }
 }
 
 export function useGoogleAuth(): GoogleAuthState {
   const [user, setUser] = useState<GoogleUserProfile | null>(null);
   const [loading, setLoading] = useState(true);
-  const [configured, setConfigured] = useState(false);
+  const [configured, setConfigured] = useState(isFirebaseConfigured);
   const [signingIn, setSigningIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The credential callback resolves this ref: signIn() awaits the GIS
-  // prompt result instead of returning as soon as the prompt opens.
-  const signInSettleRef = useRef<((result: { ok: true; profile: GoogleUserProfile } | { ok: false; error: string }) => void) | null>(null);
 
+  // Re-reads the Firebase ID token and re-fetches the server connection.
+  // Best-effort, mirroring GitHubConnectButton.refresh(): a failed probe
+  // clears the session (signed out on first load).
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      const res = await fetch('/api/google/connection');
-      const data = await parseJsonSafe(res);
-      if (isRecord(data) && data.connected === true) {
-        const profile = asGoogleUserProfile(data);
-        setUser(profile);
-      } else {
-        setUser(null);
+      const auth = getFirebaseAuth();
+      const fbUser = auth?.currentUser ?? null;
+      let idToken: string | undefined;
+      if (fbUser) {
+        try {
+          idToken = await fbUser.getIdToken();
+        } catch {
+          idToken = undefined;
+        }
       }
+      setUser(await fetchConnection(idToken));
     } catch {
-      // Best-effort probe, mirroring GitHubConnectButton.refresh():
-      // a failed probe leaves the previous state (signed out on first load).
       setUser(null);
     }
   }, []);
 
-  const refreshConfig = useCallback(async (): Promise<void> => {
-    try {
-      const res = await fetch('/api/google/config');
-      const data = await parseJsonSafe(res);
-      setConfigured(isRecord(data) && data.configured === true);
-    } catch {
-      setConfigured(false);
-    }
-  }, []);
-
   useEffect(() => {
+    setConfigured(isFirebaseConfigured);
+    const auth = getFirebaseAuth();
+    if (!auth) {
+      // Not configured — no Firebase session can exist; the sign-in
+      // button shows the setup notice instead.
+      setUser(null);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
-    (async () => {
-      await Promise.all([refresh(), refreshConfig()]);
-      if (!cancelled) setLoading(false);
-    })().catch(() => {
-      if (!cancelled) setLoading(false);
+    let settled = false;
+    const settle = () => {
+      if (!settled) {
+        settled = true;
+        if (!cancelled) setLoading(false);
+      }
+    };
+    // Firebase restores the session itself (IndexedDB persistence), so a
+    // returning user arrives here already signed in — probe the server
+    // connection with a fresh ID token to confirm the site session.
+    const unsubscribe = onAuthStateChanged(auth, () => {
+      void refresh().finally(settle);
     });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
-  }, [refresh, refreshConfig]);
+  }, [refresh]);
 
   const signIn = useCallback(async (): Promise<void> => {
     if (signingIn) return;
     setError(null);
     setSigningIn(true);
     try {
-      // 1. The Client ID is public by design but is served from the
-      // server (never hardcoded) — same pattern as /api/github/oauth/config.
-      const configRes = await fetch('/api/google/config');
-      const configData = await parseJsonSafe(configRes);
-      const clientId = isRecord(configData) ? asString(configData.clientId) : undefined;
-      const isConfigured = isRecord(configData) && configData.configured === true;
-      setConfigured(isConfigured);
-      if (!isConfigured || !clientId) {
-        throw new Error('Google sign-in is not set up on this server yet — the one-time Google Cloud Console step (OAuth client ID) is still pending.');
+      const auth = getFirebaseAuth();
+      if (!auth) {
+        throw new Error('Google sign-in is not set up yet — the Firebase web config (VITE_FIREBASE_* env vars) is missing on this server.');
       }
-      // 2. A server-minted single-use nonce, bound to this browser:
-      // the ID token is only accepted when its nonce matches, so a
-      // captured token cannot be replayed.
-      const nonceRes = await fetch('/api/google/nonce', { method: 'POST' });
-      const nonceData = await parseJsonSafe(nonceRes);
-      const nonce = isRecord(nonceData) ? asString(nonceData.nonce) : undefined;
-      if (!nonceRes.ok || !nonce) {
-        throw new Error('Could not start Google sign-in — the server did not issue a sign-in nonce.');
-      }
-      // 3. GIS prompt (user gesture — this call runs inside the click
-      // handler). The credential callback below exchanges the token.
-      const gis = await loadGis();
-      const result = await new Promise<{ ok: true; profile: GoogleUserProfile } | { ok: false; error: string }>((resolve) => {
-        signInSettleRef.current = resolve;
-        gis.initialize({
-          client_id: clientId,
-          nonce,
-          auto_select: false,
-          callback: (response) => {
-            const credential = response.credential;
-            if (!credential) {
-              signInSettleRef.current?.({ ok: false, error: 'Google did not return a sign-in credential.' });
-              signInSettleRef.current = null;
-              return;
-            }
-            // The ID token is POSTed once for the server exchange and
-            // never stored anywhere on the client.
-            fetch('/api/google/signin', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ credential }),
-            })
-              .then(async (res) => {
-                const data = await parseJsonSafe(res);
-                if (!res.ok) {
-                  const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Google sign-in failed on the server.';
-                  throw new Error(message);
-                }
-                const profile = asGoogleUserProfile(data);
-                if (!profile) throw new Error('Google sign-in succeeded but the server returned no profile.');
-                return profile;
-              })
-              .then((profile) => {
-                signInSettleRef.current?.({ ok: true, profile });
-                signInSettleRef.current = null;
-              })
-              .catch((err: unknown) => {
-                signInSettleRef.current?.({ ok: false, error: err instanceof Error ? err.message : 'Google sign-in failed.' });
-                signInSettleRef.current = null;
-              });
-          },
-        });
-        gis.prompt((notification) => {
-          if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
-            const reason = notification.isNotDisplayed()
-              ? notification.getNotDisplayedReason()
-              : notification.getSkippedReason();
-            signInSettleRef.current?.({ ok: false, error: `Google sign-in prompt could not be shown (${reason || 'dismissed'}). Try again, or check that third-party cookies are allowed for this site.` });
-            signInSettleRef.current = null;
-          }
-        });
+      // Firebase popup (user gesture — this call runs inside the click
+      // handler). The ID token is POSTed once for the server exchange
+      // and never stored anywhere on the client.
+      const result = await signInWithPopup(auth, new GoogleAuthProvider());
+      const idToken = await result.user.getIdToken();
+      const res = await fetch('/api/google/signin', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
       });
-      if (!result.ok) throw new Error(result.error);
-      setUser(result.profile);
-      void refreshConfig();
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Google sign-in failed on the server.';
+        throw new Error(message);
+      }
+      const profile = asGoogleUserProfile(data);
+      if (!profile) throw new Error('Google sign-in succeeded but the server returned no profile.');
+      setUser(profile);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      // A Firebase popup error carries a machine code — map it to a
+      // readable message; a server error already carries its message.
+      const code = isRecord(err) ? asString(err.code) : undefined;
+      setError(code && code.startsWith('auth/') ? popupErrorMessage(err) : err instanceof Error ? err.message : 'Google sign-in failed.');
     } finally {
       setSigningIn(false);
-      signInSettleRef.current = null;
     }
-  }, [signingIn, refreshConfig]);
+  }, [signingIn]);
 
   // Sign-out mirrors GitHubConnectButton.disconnect(): on failure, stay
   // signed in and show the error — a failed disconnect must not claim a
-  // sign-out. Nothing is cleared from localStorage for the session
-  // itself (nothing was stored); the per-account key list is server-side.
+  // sign-out. The server session is revoked FIRST (with the current ID
+  // token as Bearer) so a failed revoke leaves the Firebase session
+  // untouched; only then is the Firebase session signed out. Nothing is
+  // cleared from localStorage for the session itself (nothing was
+  // stored); the per-account key list is server-side.
   const signOut = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      const res = await fetch('/api/google/disconnect', { method: 'POST' });
+      const auth = getFirebaseAuth();
+      const fbUser = auth?.currentUser ?? null;
+      if (!fbUser) {
+        setUser(null);
+        return;
+      }
+      let idToken: string | undefined;
+      try {
+        idToken = await fbUser.getIdToken();
+      } catch {
+        idToken = undefined;
+      }
+      const res = await fetch(
+        '/api/google/disconnect',
+        {
+          method: 'POST',
+          ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
+        },
+      );
       const data = await parseJsonSafe(res).catch(() => null);
       if (!res.ok) {
         const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to sign out of Google';
         throw new Error(message);
+      }
+      // The server session is gone, so the site session is over even if
+      // the local Firebase sign-out below throws — clear the local user
+      // and surface that error instead of claiming to still be signed in.
+      try {
+        if (auth) await firebaseSignOut(auth);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to sign out of Google');
       }
       setUser(null);
     } catch (err: unknown) {

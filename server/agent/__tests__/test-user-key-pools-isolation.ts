@@ -1,23 +1,23 @@
 // Per-user key pool ISOLATION tests — cross-account invisibility,
-// tampered ownerSub, no-sub fail-closed, independent health state.
+// tampered ownerUid, no-uid fail-closed, independent health state.
 //
 // Run: npx tsx server/agent/__tests__/test-user-key-pools-isolation.ts
 // Exit 0 on pass, non-zero on failure.
 //
-// Two accounts (SUB_A / SUB_B) share one FakeFirestore (same as
+// Two accounts (UID_A / UID_B) share one FakeFirestore (same as
 // test-user-key-pools.ts) but use different cloud handles — the module
-// only serves the handle's sub, and every doc is checked against
-// ownerSub. A key value held by BOTH accounts must decrypt for both,
+// only serves the handle's uid, and every doc is checked against
+// ownerUid. A key value held by BOTH accounts must decrypt for both,
 // and disabling it for one must leave the other usable (namespaced
-// keyState — same value, two subs, two entries).
+// keyState — same value, two uids, two entries).
 
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const SUB_A = '111111111111111111111';
-const SUB_B = '222222222222222222222';
-const UID = 'test-agent-uid';
+// Fake Firebase uids (test fixtures only — not real account ids).
+const UID_A = 'firebase-uid-aaa-00000000000000000001';
+const UID_B = 'firebase-uid-bbb-00000000000000000002';
 const SHARED_VALUE = 'AIzaSyA-shared-value-both-accounts-1234567890';
 
 // Test-only encryption key (64 hex chars) — not a real secret.
@@ -82,9 +82,9 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
   }
 }
 
-function useHandle(sub: string | null): void {
+function useHandle(uid: string | null): void {
   pools.setUserKeyPoolsCloudHandleForTests(
-    sub === null ? null : ({ db: fakeDb as never, uid: UID, sub } as never),
+    uid === null ? null : ({ db: fakeDb as never, uid } as never),
   );
 }
 
@@ -99,39 +99,49 @@ try {
 async function main(): Promise<void> {
   try {
     await check('setup: A adds a key; B sees nothing', async () => {
-      useHandle(SUB_A);
-      await pools.addKeysToPool(SUB_A, 'gemini', [{ key: 'AIzaSyA-only-account-a-1234567890' }]);
-      useHandle(SUB_B);
-      assert.deepEqual(await pools.listMaskedPool(SUB_B, 'gemini'), []);
-      assert.deepEqual(await pools.readPoolKeysForCall(SUB_B, 'gemini'), []);
-      assert.equal(await pools.readPool(SUB_B, 'gemini'), null);
+      useHandle(UID_A);
+      await pools.addKeysToPool(UID_A, 'gemini', [{ key: 'AIzaSyA-only-account-a-1234567890' }]);
+      useHandle(UID_B);
+      assert.deepEqual(await pools.listMaskedPool(UID_B, 'gemini'), []);
+      assert.deepEqual(await pools.readPoolKeysForCall(UID_B, 'gemini'), []);
+      assert.equal(await pools.readPool(UID_B, 'gemini'), null);
       // B cannot delete A's key either.
-      useHandle(SUB_A);
-      const aRows = await pools.readPoolKeysForCall(SUB_A, 'gemini');
+      useHandle(UID_A);
+      const aRows = await pools.readPoolKeysForCall(UID_A, 'gemini');
       assert.equal(aRows.length, 1);
-      useHandle(SUB_B);
-      assert.equal(await pools.deletePoolKey(SUB_B, 'gemini', aRows[0].id), false);
-      useHandle(SUB_A);
-      assert.equal((await pools.readPoolKeysForCall(SUB_A, 'gemini')).length, 1);
+      useHandle(UID_B);
+      assert.equal(await pools.deletePoolKey(UID_B, 'gemini', aRows[0].id), false);
+      useHandle(UID_A);
+      assert.equal((await pools.readPoolKeysForCall(UID_A, 'gemini')).length, 1);
     });
 
-    await check('tampered ownerSub: A doc re-stamped with B reads as not-found for A', async () => {
-      const docPath = `nexus_users/${UID}/keyPools/${SUB_A}/providers/gemini`;
+    await check('wrong-uid call through another account\'s handle fails closed', async () => {
+      useHandle(UID_A);
+      assert.equal(await pools.readPool(UID_B, 'gemini'), null);
+      assert.deepEqual(await pools.listMaskedPool(UID_B, 'gemini'), []);
+      assert.deepEqual(await pools.readPoolKeysForCall(UID_B, 'gemini'), []);
+      await assert.rejects(() => pools.addKeysToPool(UID_B, 'gemini', [{ key: 'AIzaSyA-only-account-a-1234567890' }]));
+      useHandle(UID_B);
+      assert.equal(await pools.readPool(UID_A, 'gemini'), null);
+    });
+
+    await check('tampered ownerUid: A doc re-stamped with B reads as not-found for A', async () => {
+      const docPath = `nexus_users/${UID_A}/keyPools/gemini`;
       const doc = fakeDb.store.get(docPath);
       assert.ok(doc, 'A gemini doc exists');
-      fakeDb.store.set(docPath, { ...doc, ownerSub: SUB_B });
-      useHandle(SUB_A);
-      assert.equal(await pools.readPool(SUB_A, 'gemini'), null);
-      assert.deepEqual(await pools.readPoolKeysForCall(SUB_A, 'gemini'), []);
+      fakeDb.store.set(docPath, { ...doc, ownerUid: UID_B });
+      useHandle(UID_A);
+      assert.equal(await pools.readPool(UID_A, 'gemini'), null);
+      assert.deepEqual(await pools.readPoolKeysForCall(UID_A, 'gemini'), []);
       // And B must not gain A's keys through the tampered stamp either
-      // (the doc path is under A's sub, and B reads only B's path).
-      useHandle(SUB_B);
-      assert.deepEqual(await pools.readPoolKeysForCall(SUB_B, 'gemini'), []);
+      // (the doc path is under A's uid, and B reads only B's path).
+      useHandle(UID_B);
+      assert.deepEqual(await pools.readPoolKeysForCall(UID_B, 'gemini'), []);
       // Restore the stamp for later checks.
-      fakeDb.store.set(docPath, { ...doc, ownerSub: SUB_A });
+      fakeDb.store.set(docPath, { ...doc, ownerUid: UID_A });
     });
 
-    await check('no sub: every pool op fails closed', async () => {
+    await check('no uid: every pool op fails closed', async () => {
       useHandle(null);
       assert.equal(await pools.readPool(null as never, 'gemini'), null);
       assert.deepEqual(await pools.listMaskedPool(null as never, 'gemini'), []);
@@ -143,28 +153,28 @@ async function main(): Promise<void> {
     });
 
     await check('shared value: both accounts decrypt it independently', async () => {
-      useHandle(SUB_A);
-      await pools.addKeysToPool(SUB_A, 'gemini', [{ key: SHARED_VALUE }]);
-      useHandle(SUB_B);
-      await pools.addKeysToPool(SUB_B, 'gemini', [{ key: SHARED_VALUE }]);
-      assert.equal((await pools.readPoolKeysForCall(SUB_B, 'gemini')).length, 1);
-      useHandle(SUB_A);
-      const aRows = await pools.readPoolKeysForCall(SUB_A, 'gemini');
+      useHandle(UID_A);
+      await pools.addKeysToPool(UID_A, 'gemini', [{ key: SHARED_VALUE }]);
+      useHandle(UID_B);
+      await pools.addKeysToPool(UID_B, 'gemini', [{ key: SHARED_VALUE }]);
+      assert.equal((await pools.readPoolKeysForCall(UID_B, 'gemini')).length, 1);
+      useHandle(UID_A);
+      const aRows = await pools.readPoolKeysForCall(UID_A, 'gemini');
       assert.ok(aRows.some((r) => r.apiKey === SHARED_VALUE));
     });
 
     await check('keyState: disabling the shared value for A leaves B usable', async () => {
       keyState.resetKeyStateCacheForTests();
-      await keyState.disableKey('gemini', SHARED_VALUE, 'test: A disabled', SUB_A);
-      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, SUB_A), false);
-      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, SUB_B), true);
+      await keyState.disableKey('gemini', SHARED_VALUE, 'test: A disabled', UID_A);
+      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, UID_A), false);
+      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, UID_B), true);
       assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE), true);
       // A success for B must not touch A's entry.
-      await keyState.recordKeySuccess('gemini', SHARED_VALUE, {}, SUB_B);
-      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, SUB_A), false);
-      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, SUB_B), true);
-      await keyState.enableKey('gemini', SHARED_VALUE, SUB_A);
-      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, SUB_A), true);
+      await keyState.recordKeySuccess('gemini', SHARED_VALUE, {}, UID_B);
+      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, UID_A), false);
+      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, UID_B), true);
+      await keyState.enableKey('gemini', SHARED_VALUE, UID_A);
+      assert.equal(await keyState.isKeyUsable('gemini', SHARED_VALUE, UID_A), true);
     });
 
     await check('legacy claiming: claims only the caller pairing\'s unstamped keys', () => {
@@ -174,14 +184,30 @@ async function main(): Promise<void> {
           { provider: 'gemini', apiKey: 'AIzaSyA-legacy-b-1234567890', addedBy: 'pairing-b' },
           { provider: 'gemini', apiKey: 'AIzaSyA-legacy-a2-1234567890' },
         ],
-        SUB_A,
+        UID_A,
         'legacy',
       );
       assert.equal(result.claimedCount, 2);
-      const claimed = result.claimed as Array<{ apiKey: string; addedBy?: string | null; googleSub?: string | null }>;
-      assert.ok(claimed.every((k) => k.googleSub === SUB_A || k.addedBy === 'pairing-b'));
+      const claimed = result.claimed as Array<{ apiKey: string; addedBy?: string | null; googleUid?: string | null }>;
+      assert.ok(claimed.every((k) => k.googleUid === UID_A || k.addedBy === 'pairing-b'));
       const bKey = claimed.find((k) => k.apiKey.includes('legacy-b'));
-      assert.equal(bKey?.googleSub, undefined);
+      assert.equal(bKey?.googleUid, undefined);
+    });
+
+    await check('legacy claiming: a bucket already claimed by A is claimed by exactly one account', () => {
+      const first = pools.claimLegacyKeysForGoogleSub(
+        [
+          { provider: 'gemini', apiKey: 'AIzaSyA-legacy-a-1234567890', addedBy: 'legacy' },
+          { provider: 'gemini', apiKey: 'AIzaSyA-legacy-a2-1234567890' },
+        ],
+        UID_A,
+        'legacy',
+      );
+      assert.equal(first.claimedCount, 2);
+      // B claiming the same (now A-stamped) bucket claims nothing.
+      const second = pools.claimLegacyKeysForGoogleSub(first.claimed, UID_B, 'legacy');
+      assert.equal(second.claimedCount, 0);
+      assert.ok(second.claimed.every((k) => (k as { googleUid?: string | null }).googleUid === UID_A));
     });
   } finally {
     pools.setUserKeyPoolsCloudHandleForTests(null);

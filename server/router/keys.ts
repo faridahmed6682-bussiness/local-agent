@@ -67,10 +67,10 @@ export interface RouterKey {
    * before this stamp existed have no value — they belong to the owner.
    * Only the adder (or the owner) may delete the key. */
   addedBy?: string | null;
-  /** Google sign-in (2026-12-06): the verified Google `sub` that owns
+  /** Google sign-in (2026-12-06): the Firebase Auth `uid` that owns
    * this key. Set on per-user Firestore pool keys (source 'pool') and on
    * JSON-pool keys claimed by a signed-in account; env keys never carry
-   * it. A stamped key is visible only to that sub — never to a signed-out
+   * it. A stamped key is visible only to that account — never to a signed-out
    * caller and never to another account. */
   googleSub?: string | null;
 }
@@ -139,9 +139,9 @@ interface SecretsPoolEntry {
   /** Pairing that saved this secrets-pool key (S18-H7 stamp, same as
    * KeyConfig.addedBy) — null/undefined predates stamps (legacy owner). */
   addedBy?: string | null;
-  /** Google sign-in (2026-12-06): the verified Google `sub` that owns
+  /** Google sign-in (2026-12-06): the Firebase Auth `uid` that owns
    * this key (claimed on first sign-in, or stamped on save while signed
-   * in). A stamped key is visible only to that sub. */
+   * in). A stamped key is visible only to that account. */
   googleSub?: string | null;
 }
 
@@ -372,9 +372,9 @@ async function saveDashboardKeys(): Promise<void> {
  * Optional Gmail/account group label is normalized and persisted identically.
  * S18-H7: the adding pairing is stamped (addedBy) — only the adder (or
  * the legacy owner) may delete the key.
- * Google sign-in (2026-12-06): when a verified Google `sub` is passed,
+ * Google sign-in (2026-12-06): when a verified Firebase uid is passed,
  * the key goes into that account's Firestore pool
- * (nexus_users/{uid}/keyPools/{sub}/providers/{provider}) instead of the
+ * (nexus_users/{uid}/keyPools/{provider}) instead of the
  * shared JSON file, and the returned id is `pool-<provider>-<keyId>` —
  * so a signed-in user's Keys-tab adds land in their own pool, and a
  * signed-out add keeps the old JSON path exactly as before. */
@@ -436,9 +436,9 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
  * delete it. Returns 'ok' on deletion, 'not-found' when there is no such
  * dashboard key, and 'forbidden' when the key belongs to another pairing.
  * Google sign-in (2026-12-06): a `pool-<provider>-<keyId>` id deletes
- * from the caller's own Firestore pool (only with a verified sub — a
+ * from the caller's own Firestore pool (only with a verified uid — a
  * signed-out caller can never delete a pool key); a JSON-pool key stamped
- * with a googleSub can only be deleted by that same sub. */
+ * with a googleSub can only be deleted by that same account. */
 export async function removeRouterKey(id: string, callerOwnerKey?: string | null, googleSub?: string | null): Promise<'ok' | 'not-found' | 'forbidden'> {
   await loadKeys();
   if (id.startsWith('pool-')) {
@@ -535,9 +535,9 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     });
   }
   // Google sign-in (2026-12-06): the signed-in account's own Firestore
-  // pool (nexus_users/{uid}/keyPools/{sub}/providers/{provider}).
+  // pool (nexus_users/{uid}/keyPools/{provider}).
   // Decrypted in memory only, for this call path — values never leave
-  // the server. Without a verified sub there is no pool to read (fail
+  // the server. Without a verified uid there is no pool to read (fail
   // closed); env + JSON pools above are unaffected.
   if (opts?.googleSub) {
     for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider).catch(() => [])) {
@@ -650,8 +650,8 @@ function interleaveByGroup(
 export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null, googleSub?: string | null, keyValue?: string): Promise<void> {
   await loadKeys();
   // Owner namespace for the persisted health state: the key's own
-  // Google sub when known (dashboard/secrets stamp, or the pool id's
-  // caller sub), else the shared namespace — a 401 on one account's key
+  // Firebase uid when known (dashboard/secrets stamp, or the pool id's
+  // caller uid), else the shared namespace — a 401 on one account's key
   // must never disable the same value for another account.
   const ownerSubFor = (k: { googleSub?: string | null } | undefined): string | undefined =>
     k?.googleSub ?? (keyId.startsWith('pool-') ? googleSub ?? undefined : undefined);
@@ -810,7 +810,7 @@ export function isRouterKeyVisibleTo(
   googleSub?: string | null,
 ): boolean {
   if (entry.source === 'env' || entry.id === 'env-freellmapi' || entry.id.startsWith('env-')) return true;
-  // Google sign-in (2026-12-06): a key stamped with a Google `sub`
+  // Google sign-in (2026-12-06): a key stamped with a Firebase uid
   // belongs to that account alone — fail closed: a signed-out caller or
   // a different account never sees it, whatever the pairing stamp says.
   if (entry.googleSub) return googleSub != null && entry.googleSub === googleSub;
@@ -896,7 +896,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   }
   // Google sign-in (2026-12-06): the signed-in account's Firestore pool
   // rows (masked — values are decrypted in memory only to overlay the
-  // persisted health state, and never returned). Without a verified sub
+  // persisted health state, and never returned). Without a verified uid
   // there is no pool to list.
   if (googleSub) {
     for (const provider of USER_KEY_PROVIDERS) {

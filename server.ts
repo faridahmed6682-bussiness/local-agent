@@ -32,7 +32,7 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
-import { isGoogleSignInConfigured, getGoogleSignInClientId, newGoogleSignInNonce, signInWithGoogleCredential, getGoogleConnection, disconnectGoogleIdentity, getGoogleIdentity } from './server/agent/googleSignIn.ts';
+import { isGoogleSignInConfigured, signInWithFirebaseIdToken, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys } from './server/agent/userKeyPools.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
@@ -2263,21 +2263,23 @@ async function startServer() {
     }
   }));
 
-  // Google sign-in (2026-12-06): the verified Google `sub` for this
-  // request's browser slot, or null when signed out. Resolved
-  // server-side from the pairing cookie via the stored identity — never
-  // from the request body/query (a caller-supplied sub would be a hole).
+  // Google sign-in (2026-12-06, Firebase Auth): the Firebase Auth
+  // `uid` for this request's browser slot, or null when signed out.
+  // Resolved server-side from the pairing cookie via the stored
+  // identity — never from the request body/query (a caller-supplied uid
+  // would be a hole). (The `googleSub` name is historical — the value
+  // is the Firebase uid now, never a Google `sub`.)
   async function googleSubForRequest(req: Request): Promise<string | null> {
     try {
       const identity = await getGoogleIdentity(resolvePairingId(req));
-      return identity ? identity.sub : null;
+      return identity ? identity.uid : null;
     } catch {
       return null;
     }
   }
 
   /** Secrets-pool visibility: env keys are server-wide; a key stamped
-   * with a Google `sub` belongs to that account alone (fail closed —
+   * with a Firebase uid belongs to that account alone (fail closed —
    * signed-out callers and other accounts never see it); otherwise the
    * S18-H7 pairing rule applies. */
   function isSecretsKeyVisibleTo(k: KeyConfig, owner: string, googleSub: string | null): boolean {
@@ -2293,8 +2295,9 @@ async function startServer() {
       // S18-H7: a pairing sees only its own secrets-panel keys + the
       // server-wide env keys. Keys added before ownership stamps existed
       // (addedBy null) belong to the legacy owner.
-      // Google sign-in (2026-12-06): a key stamped with a Google `sub`
-      // is visible only to that account (see isSecretsKeyVisibleTo).
+      // Google sign-in (2026-12-06, Firebase Auth): a key stamped with
+      // a Firebase uid is visible only to that account (see
+      // isSecretsKeyVisibleTo).
       const owner = ownerKeyForPairing(resolvePairingId(req));
       const googleSub = await googleSubForRequest(req);
       const keys = (await loadSecrets(googleSub ?? undefined)).filter((k) => isSecretsKeyVisibleTo(k, owner, googleSub));
@@ -3885,33 +3888,33 @@ service cloud.firestore {
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
 
-  // ---- Google sign-in (GIS ID-token flow) ------------------------------
+  // ---- Google sign-in (Firebase Auth ID-token flow) --------------
   // User order (2026-12-06 ~00:02): "রেন্ডার থেকে কি সরাও আর গুগল সাইন
-  // ইন সিস্টেম করো". No callback route: the browser POSTs the GIS ID
-  // token, the server verifies it (googleSignIn.ts) and stores only the
-  // verified profile. The Client ID is public by design and served via
-  // GET /api/google/config — never hardcoded. Admins: the connection
-  // response carries role 'admin' | 'user' (isAdmin in googleSignIn.ts).
+  // ইন সিস্টেম করো". Reversed from GIS to Firebase Auth 2026-12-06
+  // ~00:44 — no GIS, no nonce, no google-auth-library, no
+  // GOOGLE_SIGNIN_CLIENT_ID. No callback route: the browser signs in
+  // with Firebase Auth (Google provider) and POSTs the Firebase ID
+  // token; the server verifies it with the Admin SDK (googleSignIn.ts)
+  // and stores only the verified profile. GET /api/google/config
+  // reports server-side readiness (Admin SDK available) — there is no
+  // public Client ID to serve anymore. Admins: the connection response
+  // carries role 'admin' | 'user' (isAdmin in googleSignIn.ts).
   app.get('/api/google/config', (_req, res) => {
     const configured = isGoogleSignInConfigured();
-    res.json({ configured, clientId: configured ? getGoogleSignInClientId() : null });
+    res.json({ configured, clientId: null });
   });
-  app.post('/api/google/nonce', toAsyncHandler(async (req, res) => {
-    try {
-      const nonce = await newGoogleSignInNonce(resolvePairingId(req));
-      res.json({ nonce });
-    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
-  }));
   app.post('/api/google/signin', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
-      const credential = strVal(body.credential);
-      const nonce = strVal(body.nonce);
-      if (!credential || !nonce) {
-        return res.status(400).json({ success: false, error: 'A Google credential and a fresh sign-in nonce are required — fetch /api/google/nonce and sign in again.' });
+      // The Firebase ID token. `credential` is accepted as an alias —
+      // the GIS client posted its ID token under that name, and the
+      // value is verified identically either way.
+      const idToken = strVal(body.idToken) || strVal(body.credential);
+      if (!idToken) {
+        return res.status(400).json({ success: false, error: 'A Firebase ID token is required — sign in with Google and try again.' });
       }
-      const identity = await signInWithGoogleCredential(credential, nonce, resolvePairingId(req));
-      res.json({ success: true, sub: identity.sub, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
+      const identity = await signInWithFirebaseIdToken(idToken, resolvePairingId(req));
+      res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
     } catch (err: unknown) { res.status(400).json({ success: false, error: errMsg(err) }); }
   }));
   app.get('/api/google/connection', toAsyncHandler(async (req, res) => {
@@ -3919,7 +3922,7 @@ service cloud.firestore {
   }));
   app.post('/api/google/disconnect', toAsyncHandler(async (req, res) => {
     try {
-      const result = await disconnectGoogleIdentity(resolvePairingId(req));
+      const result = await disconnectFirebaseIdentity(resolvePairingId(req));
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect Google.' });
       res.json({ success: true });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }

@@ -154,20 +154,24 @@ export function getLocalKeys(): KeyConfig[] {
 // ---- Per-account key pool (Google sign-in, 2026-12-06) ------------------
 // Signed in, the SecretsModal pool is the SIGNED-IN ACCOUNT's pool, not
 // the shared browser pool: same KeyConfig rows, same server sync
-// (POST /api/secrets — the server scopes it by the verified Google
+// (POST /api/secrets — the server scopes it by the verified Firebase
 // identity), but the browser mirror lives under a per-account key so two
 // accounts on one browser never see each other's keys. The signed-out
 // path (STORAGE_KEY above) is untouched and stays the signed-out pool.
-// The account id is the stable Google `sub` when the session carries it,
+// The account id is the Firebase Auth `uid` when the session carries it,
 // else the lowercased email — the value only ever names a localStorage
 // key, never an identity decision (the server decides the account).
+// Note: the Firebase `uid` is NOT the Google `sub` the GIS version used,
+// so a mirror written under a `sub` id is orphaned by this switch — the
+// server pool is authoritative and the one-time import offer in
+// SecretsModal still copies this browser's local pool in.
 export function accountStorageKey(accountId: string): string {
   return `${STORAGE_KEY}:google:${accountId}`;
 }
 
-export function accountIdForUser(user: { sub?: string; email?: string } | null | undefined): string | null {
+export function accountIdForUser(user: { uid?: string; email?: string } | null | undefined): string | null {
   if (!user) return null;
-  const id = (user.sub || user.email || '').trim().toLowerCase();
+  const id = (user.uid || user.email || '').trim().toLowerCase();
   return id || null;
 }
 

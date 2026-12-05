@@ -595,7 +595,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // both send. A failed send refunds the reservation below; a
       // success is recorded with alreadyReserved so the use is counted
       // exactly once.
-      // Health state is namespaced by the key's own Google sub
+      // Health state is namespaced by the key's own account uid
       // (key.googleSub) — an env key stays in the shared namespace.
       const reserved = await reserveDailyUse(provider, key.key, key.googleSub ?? undefined);
       if (!reserved) {

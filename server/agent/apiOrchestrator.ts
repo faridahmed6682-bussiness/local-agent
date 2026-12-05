@@ -116,9 +116,9 @@ export interface KeyConfig {
    * that saved it, or null for the legacy/default owner. Keys saved
    * before this stamp existed have no value — they belong to the owner. */
   addedBy?: string | null;
-  /** Google sign-in (2026-12-06): the verified Google `sub` that owns
+  /** Google sign-in (2026-12-06): the Firebase Auth `uid` that owns
    * this key (per-user Firestore pool keys, or JSON-pool keys claimed /
-   * stamped while signed in). A stamped key is visible only to that sub. */
+   * stamped while signed in). A stamped key is visible only to that account. */
   googleSub?: string | null;
 }
 
@@ -1054,7 +1054,7 @@ function pruneKeyStatesSoon(): void {
 }
 
 // Load stored secrets from disk if exists
-// Google sign-in (2026-12-06): with a verified Google `sub`, the
+// Google sign-in (2026-12-06): with a verified Firebase uid, the
 // caller's own Firestore pool keys are appended (decrypted in memory
 // only) after the env + JSON pools; without one the pool is env + JSON
 // exactly as before. Env keys STAY functional in this phase (the Render
@@ -1288,8 +1288,8 @@ export function mergeSecretsSave(
   // A key is the caller's own when it is stamped with their pairing, or
   // (for the legacy owner) when it predates stamps (addedBy null) or is
   // stamped 'legacy'. Anything else belongs to another pairing.
-  // Google sign-in (2026-12-06): a key stamped with a Google `sub`
-  // belongs to that account alone — a different sub (or a signed-out
+  // Google sign-in (2026-12-06): a key stamped with a Firebase uid
+  // belongs to that account alone — a different uid (or a signed-out
   // caller) can never modify it, whatever the pairing stamp says.
   const isCallersOwn = (owner: string | null, googleSub?: string | null): boolean => {
     if (googleSub) return callerGoogleSub != null && googleSub === callerGoogleSub;
@@ -1318,7 +1318,7 @@ export function mergeSecretsSave(
     const entry: KeyConfig = {
       ...p,
       addedBy: callerOwnerKey,
-      // Google sign-in: a signed-in save stamps the caller's sub — and
+      // Google sign-in: a signed-in save stamps the caller's uid — and
       // claims an unstamped key this pairing owns (legacy claiming on
       // first sign-in: exactly this one account, never every account).
       ...(callerGoogleSub ? { googleSub: callerGoogleSub } : {}),
@@ -7692,11 +7692,12 @@ export async function handleOrchestratedChat(
   const turnOwnerKey = (req.resumeFromRestart && req.resumeCheckpoint?.ownerKey)
     ? req.resumeCheckpoint.ownerKey
     : ownerKeyForPairing(req.pairingId ?? null);
-  // Google sign-in (2026-12-06): the acting account's verified `sub`,
-  // resolved server-side from this browser's pairing slot — never from
-  // the chat body. Null when signed out (env + JSON pools only).
+  // Google sign-in (2026-12-06, Firebase Auth): the acting account's
+  // Firebase `uid`, resolved server-side from this browser's pairing
+  // slot — never from the chat body. Null when signed out (env + JSON
+  // pools only).
   const turnGoogleSub = await getGoogleIdentity(req.pairingId ?? null)
-    .then((identity) => identity?.sub ?? null)
+    .then((identity) => identity?.uid ?? null)
     .catch(() => null);
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
@@ -8188,7 +8189,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         // env keys) — the embedded router must not burn another
         // pairing's dashboard/secrets keys for a greeting.
         ownerKey: ownerKeyForPairing(req.pairingId ?? null),
-        // Google sign-in (2026-12-06): the acting account's pool keys.
+        // Google sign-in (2026-12-06, Firebase Auth): the acting
+        // account's pool keys — turnGoogleSub carries the Firebase
+        // `uid` (the name is historical, never a Google `sub`).
         googleSub: turnGoogleSub ?? undefined,
       });
       // FIX (2026-11-27): an empty direct answer used to be sent as `done`

@@ -1,30 +1,30 @@
-// Per-user provider-key pools — Google sign-in (2026-12-06, user order
-// "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো").
+// Per-user provider-key pools — Firebase Auth Google sign-in
+// (2026-12-06, user order "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন
+// সিস্টেম করো"). This REPLACES the GIS design (aab54e2): the pools are
+// now keyed by the Firebase Auth `uid` from the verified ID token —
+// NOT by the Google `sub`, which is a different value for the same
+// person and is no longer used anywhere.
 //
-// Location (redesigned 2026-12-06 ~00:15 from ACTUAL Firebase console
-// facts — project nexus-ai-9df20, read-only browser check fe51bf0c):
-// the pools live as a SUBCOLLECTION under the existing
-// `nexus_users/{uid}` tree — NOT the new top-level `siteUsers/{sub}`
-// collection slice 3 first recommended. The console shows exactly two
-// root collections (`nexus_users`, `nexus_users_by_email`) and the live
-// rules already make `nexus_users/{uid}` owner-only, so a new top-level
-// collection would have needed new rules for no benefit.
+// Location: one pool doc per provider, directly under the user's own
+// `nexus_users/{uid}` tree (the same tree the app shares; the console
+// shows exactly two root collections, `nexus_users` and
+// `nexus_users_by_email`, and the live rules already make
+// `nexus_users/{uid}` owner-only):
 //
-//   nexus_users/{uid}/keyPools/{googleSub}/providers/{provider}
-//   nexus_users/{uid}/keyPools/{googleSub}/settings/preferences
+//   nexus_users/{uid}/keyPools/{provider}        (doc id exactly gemini / groq / openrouter)
+//   nexus_users/{uid}/settings/preferences
 //
-// What `{uid}` is (verified in code, durableMemory.ts getCloudUid() /
-// uidFromEnv): the single AGENT_FIRESTORE_UID env value — the owner's
-// Firebase Auth uid in nexus-ai-9df20, copied once from the app. It is
-// NOT the Google `sub` (a different value for the same person), and the
-// server has no per-Google-account Firebase uid in the GIS design (no
-// Firebase Auth session). So `{uid}` is only the shared root — the
-// per-account separation is the `{googleSub}` doc id under it, plus the
-// `ownerSub` field checked server-side on every read/write. The
-// `nexus_users/{uid}` doc itself is NEVER written, and neither is the
-// intermediate `keyPools/{googleSub}` doc — only the `providers/*` and
-// `settings/preferences` docs beneath it, same convention as the rest of
-// the tree (identity/shared, githubTokens/{pairingId}, ...).
+// What `{uid}` is: the acting user's Firebase Auth uid in project
+// nexus-ai-9df20, taken ONLY from the verified Firebase ID token
+// (googleSignIn.ts verifyFirebaseIdToken / getGoogleIdentity). It is
+// both the Firestore root and the per-account key — there is no
+// separate shared root anymore (the GIS design keyed the root by the
+// single AGENT_FIRESTORE_UID env value and the account by Google sub).
+// The `nexus_users/{uid}` doc itself is NEVER written. GIS-era pool
+// docs (nexus_users/{uid}/keyPools/{googleSub}/providers/{provider},
+// ownerSub-stamped) are NOT read by this code — they are orphaned, not
+// migrated; the user re-adds his keys via the Keys page UI (bulk
+// upload), which is the agreed migration route.
 //
 // Rules note: the server uses the Admin SDK, which BYPASSES security
 // rules entirely — per-user isolation is enforced in server code here,
@@ -40,11 +40,11 @@
 // ALREADY the admins in those rules (email-based, equal power), and the
 // server-side isAdmin() in googleSignIn.ts mirrors that list.
 //
-// Every doc carries `ownerSub`, checked on EVERY read/write; a doc whose
-// ownerSub does not match the caller is treated as not-found, never
-// returned. Every helper takes the `sub` only from the verified token
-// (googleSignIn.ts googleSubForPairing) — never from the client
-// body/query/path. A helper that took a caller-supplied sub would be a
+// Every doc carries `ownerUid`, checked on EVERY read/write; a doc
+// whose ownerUid does not match the caller is treated as not-found,
+// never returned. Every helper takes the `uid` only from the verified
+// token (googleSignIn.ts googleUidForPairing) — never from the client
+// body/query/path. A helper that took a caller-supplied uid would be a
 // hole.
 //
 // Key values are AES-256-GCM encrypted at rest (the githubAuth.ts
@@ -66,7 +66,7 @@ import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import type { Firestore } from 'firebase-admin/firestore';
-import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
+import { getFirestoreDb } from './durableMemory.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEY_FILE = path.join(DATA_DIR, 'key-pool-enc-key');
@@ -114,7 +114,7 @@ export interface UserPoolKeyEntry {
 }
 
 export interface UserKeyPoolDoc {
-  ownerSub: string;
+  ownerUid: string;
   provider: UserKeyProvider;
   schemaVersion: 1;
   updatedAtMs: number;
@@ -146,7 +146,7 @@ export interface PoolKeyForCall {
 }
 
 export interface UserKeyPreferences {
-  ownerSub: string;
+  ownerUid: string;
   schemaVersion: 1;
   updatedAtMs: number;
   defaultModel?: string;
@@ -158,58 +158,56 @@ export interface UserKeyPreferences {
 // ---------------------------------------------------------------------------
 interface CloudHandle {
   db: Firestore;
-  /** The nexus_users/{uid} root — AGENT_FIRESTORE_UID (durableMemory). */
+  /** The acting user — their Firebase Auth uid, verified from the ID
+   * token. It is BOTH the nexus_users/{uid} root AND the per-account
+   * key: there is no separate shared root anymore (the GIS design keyed
+   * the root by AGENT_FIRESTORE_UID and the account by Google sub). */
   uid: string;
-  /** The acting Google account (verified sub) this handle serves. */
-  sub: string;
 }
 
 let cloudOverride: CloudHandle | null = null;
 /** Test-only cloud override: when set, the pool reads/writes below use
  * this handle instead of the env-gated Admin SDK. Production never
- * sets it. The `sub` on the handle is the test's acting user. */
+ * sets it. The `uid` on the handle is the test's acting user. */
 export function setUserKeyPoolsCloudHandleForTests(handle: CloudHandle | null): void {
   cloudOverride = handle;
 }
 
-function getCloudHandle(sub: string): CloudHandle | null {
+function getCloudHandle(uid: string): CloudHandle | null {
   if (cloudOverride) {
     // The override is a test double for ONE acting user: it only serves
-    // the sub it was created for, so a test that swaps users must swap
-    // the handle too — a wrong-sub read through the override is a test
+    // the uid it was created for, so a test that swaps users must swap
+    // the handle too — a wrong-uid read through the override is a test
     // bug, refused here rather than silently served.
-    if (cloudOverride.sub !== sub) return null;
+    if (cloudOverride.uid !== uid) return null;
     return cloudOverride;
   }
   const db = getFirestoreDb();
-  const uid = getCloudUid();
   if (!db || !uid) return null;
-  return { db, uid, sub };
+  return { db, uid };
 }
 
 /** True when the Firestore pool store is reachable for this user.
  * False = fail closed (no keys), never a fallback. */
-export function isUserKeyPoolsAvailable(sub: string | null | undefined): boolean {
-  if (!sub) return false;
-  return getCloudHandle(sub) !== null;
+export function isUserKeyPoolsAvailable(uid: string | null | undefined): boolean {
+  if (!uid) return false;
+  return getCloudHandle(uid) !== null;
 }
 
-function poolDocRef(db: Firestore, uid: string, sub: string, provider: UserKeyProvider) {
+function poolDocRef(db: Firestore, uid: string, provider: UserKeyProvider) {
   return db
     .collection('nexus_users').doc(uid)
-    .collection('keyPools').doc(sub)
-    .collection('providers').doc(provider);
+    .collection('keyPools').doc(provider);
 }
 
-function prefsDocRef(db: Firestore, uid: string, sub: string) {
+function prefsDocRef(db: Firestore, uid: string) {
   return db
     .collection('nexus_users').doc(uid)
-    .collection('keyPools').doc(sub)
     .collection('settings').doc('preferences');
 }
 
-function cleanSub(sub: string | null | undefined): string | null {
-  const s = (sub || '').trim();
+function cleanUid(uid: string | null | undefined): string | null {
+  const s = (uid || '').trim();
   return s ? s : null;
 }
 
@@ -340,7 +338,7 @@ function isPoolDoc(value: unknown): value is UserKeyPoolDoc {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.ownerSub === 'string' &&
+    typeof v.ownerUid === 'string' &&
     (v.provider === 'gemini' || v.provider === 'groq' || v.provider === 'openrouter') &&
     Array.isArray(v.keys) &&
     v.keys.every(isPoolKeyEntry)
@@ -362,23 +360,23 @@ function toMasked(entry: UserPoolKeyEntry, provider: UserKeyProvider): MaskedPoo
 }
 
 // ---------------------------------------------------------------------------
-// Pool read / write — every path asserts ownerSub === sub, fail closed.
+// Pool read / write — every path asserts ownerUid === uid, fail closed.
 // ---------------------------------------------------------------------------
 
 /** Read one provider's pool doc for this user, or null when absent,
- * unavailable, or owned by someone else (tampered ownerSub reads as
+ * unavailable, or owned by someone else (tampered ownerUid reads as
  * not-found, never returned). Never throws. */
-export async function readPool(sub: string | null | undefined, provider: UserKeyProvider): Promise<UserKeyPoolDoc | null> {
-  const clean = cleanSub(sub);
+export async function readPool(uid: string | null | undefined, provider: UserKeyProvider): Promise<UserKeyPoolDoc | null> {
+  const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return null;
   const handle = getCloudHandle(clean);
   if (!handle) return null;
   try {
-    const snap = await poolDocRef(handle.db, handle.uid, clean, provider).get();
+    const snap = await poolDocRef(handle.db, handle.uid, provider).get();
     if (!snap.exists) return null;
     const data: unknown = snap.data();
     if (!isPoolDoc(data)) return null;
-    if (data.ownerSub !== clean) return null;
+    if (data.ownerUid !== clean) return null;
     return data;
   } catch (err) {
     console.error('[user-key-pools] Failed to read key pool:', err);
@@ -386,11 +384,11 @@ export async function readPool(sub: string | null | undefined, provider: UserKey
   }
 }
 
-async function writePool(sub: string, provider: UserKeyProvider, doc: UserKeyPoolDoc): Promise<void> {
-  const handle = getCloudHandle(sub);
+async function writePool(uid: string, provider: UserKeyProvider, doc: UserKeyPoolDoc): Promise<void> {
+  const handle = getCloudHandle(uid);
   if (!handle) throw new Error('Key pools are unavailable — cloud storage is not configured.');
-  const stamped: UserKeyPoolDoc = { ...doc, ownerSub: sub, provider, schemaVersion: 1, updatedAtMs: Date.now() };
-  await poolDocRef(handle.db, handle.uid, sub, provider).set(stamped, { merge: true });
+  const stamped: UserKeyPoolDoc = { ...doc, ownerUid: uid, provider, schemaVersion: 1, updatedAtMs: Date.now() };
+  await poolDocRef(handle.db, handle.uid, provider).set(stamped, { merge: true });
 }
 
 export interface AddPoolKeysInput {
@@ -411,15 +409,15 @@ export interface AddPoolKeysResult {
  * is unavailable — the route turns that into a 500, never a silent
  * "saved" that did not persist. */
 export async function addKeysToPool(
-  sub: string | null | undefined,
+  uid: string | null | undefined,
   provider: UserKeyProvider,
   raws: AddPoolKeysInput[],
 ): Promise<AddPoolKeysResult> {
-  const clean = cleanSub(sub);
+  const clean = cleanUid(uid);
   if (!clean) throw new Error('A signed-in Google account is required to add keys to a pool.');
   if (!isUserKeyProvider(provider)) throw new Error('Unknown provider for key pool.');
   const existing = (await readPool(clean, provider)) ?? {
-    ownerSub: clean,
+    ownerUid: clean,
     provider,
     schemaVersion: 1 as const,
     updatedAtMs: Date.now(),
@@ -485,13 +483,13 @@ export async function addKeysToPool(
 
 /** Delete one key from this user's pool. False when the pool/key does
  * not exist (or belongs to someone else — indistinguishable by design).
- * Only the owner sub can delete: the ref is built from the token sub. */
+ * Only the owner uid can delete: the ref is built from the token uid. */
 export async function deletePoolKey(
-  sub: string | null | undefined,
+  uid: string | null | undefined,
   provider: UserKeyProvider,
   keyId: string,
 ): Promise<boolean> {
-  const clean = cleanSub(sub);
+  const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return false;
   const doc = await readPool(clean, provider);
   if (!doc) return false;
@@ -502,16 +500,16 @@ export async function deletePoolKey(
 }
 
 /** Masked rows for the Keys tab — never a value, never ciphertext. */
-export async function listMaskedPool(sub: string | null | undefined, provider: UserKeyProvider): Promise<MaskedPoolKey[]> {
-  const doc = await readPool(sub, provider);
+export async function listMaskedPool(uid: string | null | undefined, provider: UserKeyProvider): Promise<MaskedPoolKey[]> {
+  const doc = await readPool(uid, provider);
   if (!doc) return [];
   return doc.keys.map((k) => toMasked(k, provider));
 }
 
-export async function listMaskedPools(sub: string | null | undefined): Promise<MaskedPoolKey[]> {
+export async function listMaskedPools(uid: string | null | undefined): Promise<MaskedPoolKey[]> {
   const out: MaskedPoolKey[] = [];
   for (const provider of USER_KEY_PROVIDERS) {
-    out.push(...(await listMaskedPool(sub, provider)));
+    out.push(...(await listMaskedPool(uid, provider)));
   }
   return out;
 }
@@ -519,8 +517,8 @@ export async function listMaskedPools(sub: string | null | undefined): Promise<M
 /** Decrypt this user's keys for the LLM call path ONLY. Returns [] when
  * the cloud store is unavailable (fail closed) or the pool is empty.
  * A key that cannot be decrypted is skipped (logged without values). */
-export async function readPoolKeysForCall(sub: string | null | undefined, provider: UserKeyProvider): Promise<PoolKeyForCall[]> {
-  const doc = await readPool(sub, provider);
+export async function readPoolKeysForCall(uid: string | null | undefined, provider: UserKeyProvider): Promise<PoolKeyForCall[]> {
+  const doc = await readPool(uid, provider);
   if (!doc) return [];
   const keys = await getDecryptionKeys();
   const out: PoolKeyForCall[] = [];
@@ -543,15 +541,15 @@ export async function readPoolKeysForCall(sub: string | null | undefined, provid
   return out;
 }
 
-/** Mark a pool key disabled (401) or re-enable it. Only the owner sub
- * can do this — the ref is built from the token sub. */
+/** Mark a pool key disabled (401) or re-enable it. Only the owner uid
+ * can do this — the ref is built from the token uid. */
 export async function setPoolKeyDisabled(
-  sub: string | null | undefined,
+  uid: string | null | undefined,
   provider: UserKeyProvider,
   keyId: string,
   disabled: boolean,
 ): Promise<boolean> {
-  const clean = cleanSub(sub);
+  const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return false;
   const doc = await readPool(clean, provider);
   if (!doc) return false;
@@ -567,20 +565,20 @@ export async function setPoolKeyDisabled(
 // Preferences (per-user model prefs)
 // ---------------------------------------------------------------------------
 
-export async function readPreferences(sub: string | null | undefined): Promise<UserKeyPreferences | null> {
-  const clean = cleanSub(sub);
+export async function readPreferences(uid: string | null | undefined): Promise<UserKeyPreferences | null> {
+  const clean = cleanUid(uid);
   if (!clean) return null;
   const handle = getCloudHandle(clean);
   if (!handle) return null;
   try {
-    const snap = await prefsDocRef(handle.db, handle.uid, clean).get();
+    const snap = await prefsDocRef(handle.db, handle.uid).get();
     if (!snap.exists) return null;
     const data: unknown = snap.data();
     if (!data || typeof data !== 'object') return null;
     const v = data as Record<string, unknown>;
-    if (v.ownerSub !== clean) return null;
+    if (v.ownerUid !== clean) return null;
     return {
-      ownerSub: clean,
+      ownerUid: clean,
       schemaVersion: 1,
       updatedAtMs: typeof v.updatedAtMs === 'number' ? v.updatedAtMs : Date.now(),
       ...(typeof v.defaultModel === 'string' ? { defaultModel: v.defaultModel } : {}),
@@ -595,15 +593,15 @@ export async function readPreferences(sub: string | null | undefined): Promise<U
 }
 
 export async function writePreferences(
-  sub: string | null | undefined,
+  uid: string | null | undefined,
   prefs: { defaultModel?: string; chainOverrides?: Record<string, string> },
 ): Promise<void> {
-  const clean = cleanSub(sub);
+  const clean = cleanUid(uid);
   if (!clean) throw new Error('A signed-in Google account is required to save preferences.');
   const handle = getCloudHandle(clean);
   if (!handle) throw new Error('Key pools are unavailable — cloud storage is not configured.');
-  await prefsDocRef(handle.db, handle.uid, clean).set({
-    ownerSub: clean,
+  await prefsDocRef(handle.db, handle.uid).set({
+    ownerUid: clean,
     schemaVersion: 1,
     updatedAtMs: Date.now(),
     ...(prefs.defaultModel !== undefined ? { defaultModel: prefs.defaultModel } : {}),
@@ -621,8 +619,8 @@ export async function writePreferences(
  * restore checks this before sending anything, and the server rejects
  * restore-flagged POSTs without an identity (see server.ts
  * POST /api/secrets). */
-export function canRestoreServerKeys(googleSub: string | null | undefined): boolean {
-  return cleanSub(googleSub) !== null;
+export function canRestoreServerKeys(uid: string | null | undefined): boolean {
+  return cleanUid(uid) !== null;
 }
 
 export interface LegacyKeyStamp {
@@ -634,7 +632,7 @@ export interface LegacyKeyStamp {
  * Legacy claiming (pure helper — the file writes live in the JSON-pool
  * code): unstamped keys belong to the legacy owner. On first Google
  * sign-in, the keys this browser's owner added are claimed by exactly
- * that one account (stamped with its `sub`); keys owned by anyone else
+ * that one account (stamped with its `uid`); keys owned by anyone else
  * are left untouched and never become visible to the new account. The
  * `ownerKey` is the caller's pairing owner ('legacy' for the legacy
  * owner); a key is claimable when its pairing stamp matches the caller
@@ -642,10 +640,10 @@ export interface LegacyKeyStamp {
  */
 export function claimLegacyKeysForGoogleSub<T extends LegacyKeyStamp>(
   keys: T[],
-  sub: string,
+  uid: string,
   ownerKey: string,
 ): { claimed: T[]; claimedCount: number } {
-  const clean = cleanSub(sub);
+  const clean = cleanUid(uid);
   if (!clean) return { claimed: keys, claimedCount: 0 };
   let claimedCount = 0;
   const claimed = keys.map((k) => {

@@ -1,6 +1,7 @@
-// GOOGLE-SIGNIN-MENU-UI — static assertions for the Google sign-in +
-// per-login key pools client change (user order 2026-12-06 ~00:02:
-// "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো").
+// GOOGLE-SIGNIN-MENU-UI — static assertions for the Firebase Auth
+// Google sign-in + per-login key pools client change (user order
+// 2026-12-06 ~00:02: "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো",
+// Firebase Auth implementation ordered 2026-12-06 ~00:44).
 //
 // Run: npx tsx server/agent/__tests__/test-google-signin-menu-ui.ts
 // Exit 0 on pass, non-zero on failure. No server, no browser, no network:
@@ -17,6 +18,7 @@ const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const read = (rel: string): string => readFileSync(path.join(WORKTREE, rel), 'utf8');
 
 const hookSrc = read('src/lib/useGoogleAuth.ts');
+const firebaseClientSrc = read('src/lib/firebaseClient.ts');
 const buttonSrc = read('src/components/GoogleSignInButton.tsx');
 const sidebarSrc = read('src/components/SidebarDrawer.tsx');
 const appSrc = read('src/App.tsx');
@@ -44,20 +46,30 @@ function mustNotContain(src: string, needle: string, what: string): void {
   assert.ok(!src.includes(needle), `${what} — must not contain ${JSON.stringify(needle)}`);
 }
 
-// --- Hook: GIS ID-token flow against the server contract -----------------
-check('hook: loads the GIS script dynamically (no index.html script tag)', () => {
-  mustContain(hookSrc, 'https://accounts.google.com/gsi/client', 'GIS script URL');
+// --- Hook: Firebase Auth (Google provider) against the server contract ---
+check('hook: uses the Firebase Auth web SDK, no GIS script', () => {
+  mustContain(hookSrc, 'firebase/auth', 'Firebase Auth SDK import');
+  mustContain(hookSrc, 'GoogleAuthProvider', 'Google provider');
+  mustContain(hookSrc, 'signInWithPopup', 'popup sign-in');
+  mustContain(hookSrc, 'onAuthStateChanged', 'auth-state listener');
+  mustContain(hookSrc, 'isFirebaseConfigured', 'configured comes from the Firebase client config');
+  mustContain(firebaseClientSrc, 'VITE_FIREBASE_API_KEY', 'client config comes from VITE_FIREBASE_* env vars');
+  mustNotContain(hookSrc, 'https://accounts.google.com/gsi/client', 'no GIS script URL in the hook');
   mustNotContain(read('index.html'), 'accounts.google.com/gsi/client', 'index.html must not carry the GIS tag');
+  mustNotContain(hookSrc, 'GOOGLE_SIGNIN_CLIENT_ID', 'no GIS client id in the hook');
 });
-check('hook: fetches the config + nonce + signin + connection + disconnect endpoints', () => {
-  mustContain(hookSrc, "fetch('/api/google/config')", 'config fetch');
-  mustContain(hookSrc, "fetch('/api/google/nonce'", 'nonce fetch');
+check('hook: calls the signin + connection + disconnect endpoints (no nonce, no config fetch)', () => {
   mustContain(hookSrc, "fetch('/api/google/signin'", 'signin POST');
-  mustContain(hookSrc, "fetch('/api/google/connection')", 'connection probe');
-  mustContain(hookSrc, "fetch('/api/google/disconnect'", 'disconnect POST');
+  mustContain(hookSrc, "'/api/google/connection'", 'connection probe');
+  mustContain(hookSrc, "'/api/google/disconnect'", 'disconnect POST');
+  mustNotContain(hookSrc, '/api/google/nonce', 'no nonce endpoint in the Firebase flow');
+  mustNotContain(hookSrc, '/api/google/config', 'no server config fetch — the client config is VITE_FIREBASE_* env vars');
 });
-check('hook: the ID token is POSTed once and NEVER stored', () => {
-  mustContain(hookSrc, 'body: JSON.stringify({ credential })', 'credential POSTed once for the exchange');
+check('hook: the Firebase ID token rides as a Bearer header and is NEVER stored', () => {
+  mustContain(hookSrc, 'getIdToken', 'Firebase ID token minted from the signed-in user');
+  mustContain(hookSrc, 'Authorization: `Bearer ${idToken}`', 'ID token sent as a Bearer header');
+  mustNotContain(hookSrc, 'JSON.stringify({ idToken', 'ID token never sent in a JSON body');
+  mustNotContain(hookSrc, 'body: JSON.stringify({ credential })', 'no GIS credential POST');
   mustNotContain(hookSrc, 'localStorage.setItem', 'no localStorage write anywhere in the auth hook');
   mustNotContain(hookSrc, 'localStorage.getItem', 'no localStorage read anywhere in the auth hook');
   mustNotContain(hookSrc, 'sessionStorage', 'no sessionStorage use anywhere in the auth hook');
@@ -69,6 +81,11 @@ check('hook: exposes the session profile + role (admin/user) from the server onl
   mustContain(hookSrc, 'signIn', 'signIn exposed');
   mustContain(hookSrc, 'signOut', 'signOut exposed');
   mustContain(hookSrc, 'refresh', 'refresh exposed');
+});
+check('hook: exposes the full auth state interface', () => {
+  for (const field of ['user', 'loading', 'configured', 'signingIn', 'error'] as const) {
+    assert.ok(hookSrc.includes(field), `GoogleAuthState must expose ${field}`);
+  }
 });
 check('hook: no admin email is hardcoded in the client', () => {
   for (const [name, src] of [['hook', hookSrc], ['button', buttonSrc], ['drawer', sidebarSrc], ['app', appSrc], ['secrets', secretsSrc], ['dashboard', dashboardSrc]] as const) {

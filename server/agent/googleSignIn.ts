@@ -1,25 +1,36 @@
-// Google sign-in — Google Identity Services (GIS) ID-token flow.
+// Google sign-in — Firebase Authentication (Google provider).
 //
 // User order (2026-12-06 ~00:02, main chat): "রেন্ডার থেকে কি সরাও আর
 // গুগল সাইন ইন সিস্টেম করো" — remove the keys from Render and build the
 // Google sign-in system. Safe order stands: build + prove sign-in FIRST,
 // remove the Render env keys only after it is live.
 //
-// This is NOT Firebase Auth sign-in and NOT the Gmail/Calendar/Drive
-// OAuth client (GOOGLE_OAUTH_CLIENT_ID in server/agent/googleApis.ts).
-// The browser gets an ID token (JWT) from Google, POSTs it to
-// POST /api/google/signin, and the server verifies it against Google's
-// public keys with google-auth-library (JWKS RS256, iss/aud/exp) plus a
-// server-minted single-use nonce (replay/CSRF protection — the GIS
-// equivalent of the GitHub OAuth `state` in githubAuth.ts).
+// This REPLACES the Google Identity Services (GIS) implementation that
+// shipped as aab54e2 (reversed 2026-12-06 ~00:44: the user chose
+// Firebase sign-in instead — "GIS dropped"). There is no GIS code left
+// in this file: no JWKS verification, no nonce mint/consume, no
+// `google-auth-library`, no GOOGLE_SIGNIN_CLIENT_ID. The browser signs
+// in with Firebase Auth (Google provider, Firebase client SDK), gets a
+// Firebase ID token, POSTs it to POST /api/google/signin, and the server
+// verifies it with the Admin SDK — `admin.auth().verifyIdToken()` —
+// which checks signature, issuer, audience (the Firebase project) and
+// expiry. No client secret, no code exchange, no callback redirect.
 //
-// No client secret is needed for verification, there is no code exchange
-// and no callback redirect. The ID token expires in 1 hour and carries no
-// refresh token, so NOTHING long-lived is stored or encrypted: the stored
-// record is only the verified profile ({ sub, email, name, picture,
+// The Admin SDK is NOT initialised here: durableMemory.ts already
+// initialises the one Admin app per process (env-gated on
+// FIREBASE_SERVICE_ACCOUNT_JSON + AGENT_FIRESTORE_UID). This module
+// reuses that app via getApp()/getAuth() — never a second app. When the
+// SDK is unavailable (no service account), sign-in is unconfigured and
+// every verification throws; nothing falls back to an unverified
+// identity.
+//
+// The ID token expires in 1 hour and carries no refresh token, so
+// NOTHING long-lived is stored or encrypted: the stored record is only
+// the verified profile ({ uid, email, name, picture, email_verified,
 // role, verifiedAtMs }) — plaintext, like the GitHub connection meta.
-// The stable per-account key for the key pools is the verified Google
-// `sub` (never the email — emails can change); see
+// The stable per-account key for the key pools is the Firebase `uid`
+// (never the email — emails can change, and never the Google `sub` —
+// the Firebase uid is a different value for the same person); see
 // server/agent/userKeyPools.ts. The pairing id is only the browser slot
 // selector (same as GitHub), never the identity.
 //
@@ -30,16 +41,15 @@
 // The sign-in identity record carries role 'admin' | 'user', and
 // GET /api/google/connection returns it so the client can read it. No
 // admin panel is built here (the user said the panel comes later).
-import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
+import { getApp, getApps } from 'firebase-admin/app';
+import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
 import type { Firestore } from 'firebase-admin/firestore';
-import { OAuth2Client } from 'google-auth-library';
-import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
+import { getFirestoreDb, getCloudUid } from './durableMemory.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const IDENTITY_FILE = path.join(DATA_DIR, 'google-identity.json');
-const NONCES_FILE = path.join(DATA_DIR, 'google-signin-nonces.json');
 
 // ---------------------------------------------------------------------------
 // Admins — THE single place the admin email list lives. Do not duplicate
@@ -71,19 +81,29 @@ export function roleForEmail(email: string | null | undefined): GoogleUserRole {
 }
 
 // ---------------------------------------------------------------------------
-// Config
+// Admin SDK handle — reused from durableMemory.ts, never re-initialised
 // ---------------------------------------------------------------------------
 
-/** The GIS web OAuth Client ID (public by design — it is embedded in
- * the GIS button). NEW env var: GOOGLE_OAUTH_CLIENT_ID is already taken
- * by server/agent/googleApis.ts (Gmail/Calendar/Drive refresh-token
- * flow) and must NOT be reused here. */
-export function getGoogleSignInClientId(): string {
-  return (process.env.GOOGLE_SIGNIN_CLIENT_ID || '').trim();
+/** The Firebase Admin Auth instance from the already-initialised app
+ * (durableMemory.ts owns the one init per process), or null when the
+ * Admin SDK is unavailable. Never throws. Calling getFirestoreDb()
+ * first triggers durableMemory's lazy once-guarded init; without it
+ * getApps() would stay empty even with the env vars set. */
+function getAdminAuth(): Auth | null {
+  getFirestoreDb();
+  try {
+    if (getApps().length === 0) return null;
+    return getAuth(getApp());
+  } catch {
+    return null;
+  }
 }
 
+/** True when the Firebase Admin SDK is available — i.e. sign-in can be
+ * verified on this server. (The GIS Client ID is gone: there is no
+ * client id to report anymore; GET /api/google/config reports this.) */
 export function isGoogleSignInConfigured(): boolean {
-  return Boolean(getGoogleSignInClientId());
+  return getAdminAuth() !== null;
 }
 
 // ---------------------------------------------------------------------------
@@ -91,20 +111,36 @@ export function isGoogleSignInConfigured(): boolean {
 // ---------------------------------------------------------------------------
 
 export interface GoogleIdentity {
-  /** Stable Google account id — the per-account key-pool key. */
-  sub: string;
+  /** Stable Firebase Auth uid — the per-account key-pool key. This is
+   * NOT the Google `sub`: the Firebase uid is a different value for
+   * the same person, and it is also the nexus_users/{uid} doc id for
+   * that user's key pools. */
+  uid: string;
   email: string;
   name?: string;
   picture?: string;
-  emailVerified?: boolean;
+  email_verified?: boolean;
   /** 'admin' for the two main admins, 'user' otherwise (isAdmin). */
   role: GoogleUserRole;
   verifiedAtMs: number;
+  /** Alias of verifiedAtMs (same value) — the timestamp field under
+   * its shorter spelling. */
+  verifiedAt?: number;
 }
 
 export type GoogleConnection =
-  | { connected: true; sub: string; email: string; name?: string; picture?: string; role: GoogleUserRole; verifiedAtMs: number }
+  | { connected: true; uid: string; email: string; name?: string; picture?: string; role: GoogleUserRole; verifiedAtMs: number }
   | { connected: false; error?: string };
+
+/** The verified profile from a Firebase ID token — the input to
+ * storeFirebaseIdentity and the output of verifyFirebaseIdToken. */
+export interface FirebaseIdentityProfile {
+  uid: string;
+  email: string;
+  email_verified: boolean;
+  name?: string;
+  picture?: string;
+}
 
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
 export function normalizePairingId(value: string | null | undefined): string | null {
@@ -119,7 +155,7 @@ function isGoogleIdentity(value: unknown): value is GoogleIdentity {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.sub === 'string' && !!v.sub &&
+    typeof v.uid === 'string' && !!v.uid &&
     typeof v.email === 'string' && !!v.email &&
     (v.role === 'admin' || v.role === 'user' || v.role === undefined) &&
     typeof v.verifiedAtMs === 'number'
@@ -130,7 +166,7 @@ function withRole(identity: GoogleIdentity): GoogleIdentity {
   // The role is always derived from the email by the single isAdmin()
   // check — a stored record predating roles, or one with a stale role,
   // is corrected on read, never trusted as written.
-  return { ...identity, role: roleForEmail(identity.email) };
+  return { ...identity, role: roleForEmail(identity.email), verifiedAt: identity.verifiedAtMs };
 }
 
 // ---------------------------------------------------------------------------
@@ -184,14 +220,18 @@ async function writeIdentityToFirestore(identity: GoogleIdentity, pairingId: str
   const handle = getCloudHandle();
   if (!handle) throw new Error('Cloud storage is not configured.');
   await identityDocRef(handle.db, handle.uid, pairingId).set({
-    sub: identity.sub,
+    uid: identity.uid,
     email: identity.email,
     ...(identity.name ? { name: identity.name } : {}),
     ...(identity.picture ? { picture: identity.picture } : {}),
-    ...(identity.emailVerified !== undefined ? { emailVerified: identity.emailVerified } : {}),
+    ...(identity.email_verified !== undefined ? { email_verified: identity.email_verified } : {}),
     role: identity.role,
     verifiedAtMs: identity.verifiedAtMs,
-    schemaVersion: 1,
+    // schemaVersion 2: the Firebase-Auth shape (uid). Version 1 was
+    // the GIS shape (sub) — a v1 doc fails isGoogleIdentity (no uid)
+    // and reads as absent, so a stale GIS record can never be mistaken
+    // for a Firebase identity.
+    schemaVersion: 2,
     updatedAtMs: Date.now(),
   });
 }
@@ -212,7 +252,7 @@ async function deleteIdentityFromFirestore(pairingId: string | null): Promise<bo
 // Store / read / delete (Firestore first, local file fallback)
 // ---------------------------------------------------------------------------
 
-export async function storeGoogleIdentity(identity: GoogleIdentity, pairingId?: string | null): Promise<GoogleIdentity> {
+async function persistIdentity(identity: GoogleIdentity, pairingId?: string | null): Promise<GoogleIdentity> {
   const pairing = normalizePairingId(pairingId ?? null);
   const stored = withRole(identity);
   if (getCloudHandle()) {
@@ -229,7 +269,7 @@ export async function storeGoogleIdentity(identity: GoogleIdentity, pairingId?: 
   return stored;
 }
 
-export async function readGoogleIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
+async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
   const pairing = normalizePairingId(pairingId ?? null);
   const cloud = await readIdentityFromFirestore(pairing);
   if (cloud) return cloud;
@@ -243,21 +283,41 @@ export async function readGoogleIdentity(pairingId?: string | null): Promise<Goo
   }
 }
 
-/** Boundary for the key-pool code (Slice 1): the verified identity for
- * this browser's pairing slot, or null when signed out. */
+/** Store a verified Firebase profile for this pairing slot (with its
+ * admin-derived role). The profile comes only from
+ * verifyFirebaseIdToken — never from the client body directly. */
+export async function storeFirebaseIdentity(
+  pairingId: string | null | undefined,
+  profile: FirebaseIdentityProfile,
+): Promise<GoogleIdentity> {
+  const identity: GoogleIdentity = {
+    uid: profile.uid,
+    email: profile.email,
+    ...(profile.name ? { name: profile.name } : {}),
+    ...(profile.picture ? { picture: profile.picture } : {}),
+    ...(profile.email_verified !== undefined ? { email_verified: profile.email_verified } : {}),
+    role: roleForEmail(profile.email),
+    verifiedAtMs: Date.now(),
+  };
+  return persistIdentity(identity, pairingId ?? null);
+}
+
+/** Boundary for the key-pool code: the verified identity for this
+ * browser's pairing slot, or null when signed out. The identity
+ * carries the Firebase `uid` (NOT the Google `sub`). */
 export async function getGoogleIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
-  return readGoogleIdentity(pairingId ?? null);
+  return readStoredIdentity(pairingId ?? null);
 }
 
-/** The verified Google `sub` for this browser's pairing slot, or null
- * when signed out. Pool helpers take the sub only from here — never
- * from the client body/query. */
-export async function googleSubForPairing(pairingId?: string | null): Promise<string | null> {
-  const identity = await readGoogleIdentity(pairingId ?? null);
-  return identity ? identity.sub : null;
+/** The verified Firebase `uid` for this browser's pairing slot, or
+ * null when signed out. Pool helpers take the uid only from here —
+ * never from the client body/query. */
+export async function googleUidForPairing(pairingId?: string | null): Promise<string | null> {
+  const identity = await readStoredIdentity(pairingId ?? null);
+  return identity ? identity.uid : null;
 }
 
-export async function deleteGoogleIdentity(pairingId?: string | null): Promise<boolean> {
+async function deleteStoredIdentity(pairingId?: string | null): Promise<boolean> {
   const pairing = normalizePairingId(pairingId ?? null);
   const cloudOk = await deleteIdentityFromFirestore(pairing);
   if (!cloudOk) return false;
@@ -270,11 +330,11 @@ export async function deleteGoogleIdentity(pairingId?: string | null): Promise<b
 }
 
 export async function getGoogleConnection(pairingId?: string | null): Promise<GoogleConnection> {
-  const identity = await readGoogleIdentity(pairingId ?? null);
+  const identity = await readStoredIdentity(pairingId ?? null);
   if (!identity) return { connected: false };
   return {
     connected: true,
-    sub: identity.sub,
+    uid: identity.uid,
     email: identity.email,
     ...(identity.name ? { name: identity.name } : {}),
     ...(identity.picture ? { picture: identity.picture } : {}),
@@ -284,12 +344,13 @@ export async function getGoogleConnection(pairingId?: string | null): Promise<Go
 }
 
 /** Disconnect: delete the stored identity record. There is no token to
- * revoke for a GIS ID-token flow (the ID token is short-lived and no
- * refresh token exists) — "disconnect" is deleting the record, so the
- * next connection probe reports signed out. The user's key pool is NOT
- * deleted (it is theirs for the next sign-in). */
-export async function disconnectGoogleIdentity(pairingId?: string | null): Promise<{ success: boolean; error?: string }> {
-  const deleted = await deleteGoogleIdentity(pairingId ?? null);
+ * revoke server-side for a Firebase ID-token flow (the ID token is
+ * short-lived; the client signs out of Firebase Auth itself) —
+ * "disconnect" is deleting the record, so the next connection probe
+ * reports signed out. The user's key pool is NOT deleted (it is theirs
+ * for the next sign-in). */
+export async function disconnectFirebaseIdentity(pairingId?: string | null): Promise<{ success: boolean; error?: string }> {
+  const deleted = await deleteStoredIdentity(pairingId ?? null);
   if (!deleted) {
     return { success: false, error: 'Could not delete the stored Google sign-in — the cloud store was unreachable and the sign-in is still stored. Try again.' };
   }
@@ -297,235 +358,82 @@ export async function disconnectGoogleIdentity(pairingId?: string | null): Promi
 }
 
 // ---------------------------------------------------------------------------
-// Single-use nonce (the GIS equivalent of the GitHub OAuth `state`)
-// ---------------------------------------------------------------------------
-// A crypto-random, 10-minute, single-use value bound to the pairing that
-// minted it. The client fetches one from POST /api/google/nonce, passes
-// it to GIS initialize(), and Google embeds it in the ID token; the
-// server consumes it on sign-in and requires payload.nonce to match.
-// Without it, a captured ID token could be replayed within its 1-hour
-// life. Persisted in data/google-signin-nonces.json (0600, serialized
-// queue — the githubAuth states pattern) so a restart between mint and
-// sign-in does not invalidate it.
-
-interface NonceRecord {
-  expiry: number;
-  pairingId: string | null;
-}
-
-const nonces = new Map<string, NonceRecord>();
-let noncesLoadPromise: Promise<void> | null = null;
-
-async function loadNonces(): Promise<void> {
-  if (!noncesLoadPromise) {
-    noncesLoadPromise = (async () => {
-      try {
-        const raw = await fs.readFile(NONCES_FILE, 'utf-8');
-        const parsed: unknown = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          const now = Date.now();
-          for (const [nonce, rec] of Object.entries(parsed as Record<string, unknown>)) {
-            if (rec && typeof rec === 'object' && !Array.isArray(rec)) {
-              const r = rec as Record<string, unknown>;
-              if (typeof r.expiry === 'number' && r.expiry > now) {
-                nonces.set(nonce, {
-                  expiry: r.expiry,
-                  pairingId: typeof r.pairingId === 'string' ? r.pairingId : null,
-                });
-              }
-            }
-          }
-        }
-      } catch {
-        // No persisted nonces yet (or corrupt — start empty; a corrupt
-        // file only costs a fresh sign-in click).
-      }
-    })();
-  }
-  await noncesLoadPromise;
-}
-
-function pruneNonces(): void {
-  const now = Date.now();
-  for (const [nonce, rec] of nonces) {
-    if (rec.expiry <= now) nonces.delete(nonce);
-  }
-}
-
-let persistNoncesQueue: Promise<void> = Promise.resolve();
-async function persistNonces(): Promise<void> {
-  const run = persistNoncesQueue.then(async () => {
-    try {
-      await fs.mkdir(DATA_DIR, { recursive: true });
-      const obj: Record<string, NonceRecord> = {};
-      const now = Date.now();
-      for (const [nonce, rec] of nonces) {
-        if (rec.expiry > now) obj[nonce] = rec;
-      }
-      const tmp = `${NONCES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-      await fs.writeFile(tmp, JSON.stringify(obj), { encoding: 'utf-8', mode: 0o600 });
-      await fs.rename(tmp, NONCES_FILE);
-      await fs.chmod(NONCES_FILE, 0o600).catch(() => {});
-    } catch (e) {
-      console.error('[google-signin] Failed to persist sign-in nonces:', e);
-    }
-  });
-  persistNoncesQueue = run.catch(() => undefined);
-  await run;
-}
-
-export async function newGoogleSignInNonce(pairingId?: string | null): Promise<string> {
-  await loadNonces();
-  pruneNonces();
-  const nonce = crypto.randomBytes(24).toString('hex');
-  nonces.set(nonce, { expiry: Date.now() + 10 * 60 * 1000, pairingId: normalizePairingId(pairingId ?? null) });
-  await persistNonces();
-  return nonce;
-}
-
-/** Consume a nonce and return the pairing it was bound to. `{ ok: false }`
- * when unknown, expired, or already consumed — the sign-in must refuse
- * those outright instead of falling back to the pairing cookie. */
-export async function consumeGoogleSignInNonce(
-  nonce: string,
-): Promise<{ ok: true; pairingId: string | null } | { ok: false }> {
-  await loadNonces();
-  pruneNonces();
-  const rec = nonces.get(nonce);
-  nonces.delete(nonce);
-  await persistNonces();
-  if (!rec || rec.expiry <= Date.now()) return { ok: false };
-  return { ok: true, pairingId: rec.pairingId };
-}
-
-/** Test-only: drop the in-memory nonce cache so the next call re-reads
- * the file from disk. Never call in production code. */
-export function resetGoogleSignInNoncesForTests(): void {
-  nonces.clear();
-  noncesLoadPromise = null;
-}
-
-// ---------------------------------------------------------------------------
-// ID-token verification
+// Firebase ID-token verification (Admin SDK)
 // ---------------------------------------------------------------------------
 
-export interface GoogleIdTokenPayload {
-  sub: string;
+/** Minimal verified-token claims the override / default verifier must
+ * supply. The default verifier maps the Admin SDK's DecodedIdToken
+ * onto this shape. */
+export interface FirebaseIdTokenClaims {
+  uid: string;
   email: string;
+  email_verified?: boolean;
   name?: string;
   picture?: string;
-  email_verified?: boolean;
-  nonce?: string;
-  iss: string;
-  aud: string | string[];
-  exp?: number;
 }
 
-type IdTokenVerifier = (credential: string) => Promise<GoogleIdTokenPayload>;
+type IdTokenVerifier = (idToken: string) => Promise<FirebaseIdTokenClaims>;
 
 let verifierOverride: IdTokenVerifier | null = null;
-/** Test-only: replace the Google verification with a stub (no live
- * Google needed). Production never sets it. */
-export function setGoogleIdTokenVerifierForTests(fn: IdTokenVerifier | null): void {
+/** Test-only: replace Firebase verification with a stub (no live
+ * Firebase needed). Production never sets it. */
+export function setFirebaseIdTokenVerifierForTests(fn: IdTokenVerifier | null): void {
   verifierOverride = fn;
 }
 
-async function defaultVerifyIdToken(credential: string): Promise<GoogleIdTokenPayload> {
-  const clientId = getGoogleSignInClientId();
-  const client = new OAuth2Client();
-  const ticket = await client.verifyIdToken({ idToken: credential, audience: clientId });
-  const payload = ticket.getPayload();
-  if (!payload) throw new Error('Google ID token has no payload.');
+async function defaultVerifyIdToken(idToken: string): Promise<FirebaseIdTokenClaims> {
+  const auth = getAdminAuth();
+  if (!auth) {
+    throw new Error('Google sign-in is not configured — Firebase Admin SDK is unavailable on the server.');
+  }
+  const decoded: DecodedIdToken = await auth.verifyIdToken(idToken);
   return {
-    sub: payload.sub,
-    email: payload.email ?? '',
-    ...(payload.name ? { name: payload.name } : {}),
-    ...(payload.picture ? { picture: payload.picture } : {}),
-    ...(payload.email_verified !== undefined ? { email_verified: payload.email_verified } : {}),
-    ...(payload.nonce ? { nonce: payload.nonce } : {}),
-    iss: payload.iss,
-    aud: payload.aud,
-    ...(payload.exp !== undefined ? { exp: payload.exp } : {}),
+    uid: decoded.uid,
+    email: typeof decoded.email === 'string' ? decoded.email : '',
+    ...(decoded.email_verified !== undefined ? { email_verified: decoded.email_verified } : {}),
+    ...(typeof decoded.name === 'string' ? { name: decoded.name } : {}),
+    ...(typeof decoded.picture === 'string' ? { picture: decoded.picture } : {}),
   };
 }
 
 /**
- * Verify a GIS ID token: JWKS RS256 signature + iss/aud/exp via
- * google-auth-library, then the explicit checks below (which also cover
- * the stubbed verifier in tests). Throws on any failure — the route
- * turns that into a 400/401, never a signed-in session.
+ * Verify a Firebase ID token with the Admin SDK
+ * (`admin.auth().verifyIdToken`): signature, issuer, audience (the
+ * Firebase project) and expiry are all checked by the SDK — an
+ * invalid, expired or wrong-audience token throws there. The explicit
+ * checks below cover the stubbed verifier in tests too. Throws on any
+ * failure — the route turns that into a 400/401, never a signed-in
+ * session.
  *
- * - `iss` must be accounts.google.com (either form).
- * - `aud` must equal the configured GOOGLE_SIGNIN_CLIENT_ID.
- * - `exp` must be in the future.
- * - When `expectedNonce` is given, the token's `nonce` must equal it
- *   exactly (the nonce was already consumed single-use by the caller).
- * - `sub` and `email` must be present — the pool key and the admin
+ * - `uid` and `email` must be present — the pool key and the admin
  *   check both depend on them.
  */
-export async function verifyGoogleIdToken(
-  credential: string,
-  opts?: { expectedNonce?: string | null },
-): Promise<GoogleIdTokenPayload> {
-  if (!isGoogleSignInConfigured()) {
-    throw new Error('Google sign-in is not configured — set GOOGLE_SIGNIN_CLIENT_ID on the server.');
+export async function verifyFirebaseIdToken(idToken: string): Promise<FirebaseIdentityProfile> {
+  if (!idToken || typeof idToken !== 'string') {
+    throw new Error('No Firebase ID token was provided.');
   }
-  if (!credential || typeof credential !== 'string') {
-    throw new Error('No Google credential was provided.');
-  }
-  const clientId = getGoogleSignInClientId();
-  const payload = await (verifierOverride ?? defaultVerifyIdToken)(credential);
-  if (!payload || typeof payload !== 'object') throw new Error('Google ID token could not be verified.');
-  if (!payload.sub) throw new Error('Google ID token has no subject (sub).');
-  if (!payload.email) throw new Error('Google ID token has no email.');
-  if (payload.iss !== 'https://accounts.google.com' && payload.iss !== 'accounts.google.com') {
-    throw new Error('Google ID token issuer is not Google.');
-  }
-  const aud = payload.aud;
-  const audOk = typeof aud === 'string' ? aud === clientId : Array.isArray(aud) && aud.includes(clientId);
-  if (!audOk) throw new Error('Google ID token was issued for a different app (audience mismatch).');
-  if (typeof payload.exp === 'number' && payload.exp * 1000 <= Date.now()) {
-    throw new Error('Google ID token has expired — sign in again.');
-  }
-  if (opts?.expectedNonce !== undefined && opts.expectedNonce !== null) {
-    if (payload.nonce !== opts.expectedNonce) {
-      throw new Error('Google ID token nonce does not match the sign-in request — sign in again.');
-    }
-  }
-  return payload;
+  const claims = await (verifierOverride ?? defaultVerifyIdToken)(idToken);
+  if (!claims || typeof claims !== 'object') throw new Error('Firebase ID token could not be verified.');
+  if (!claims.uid) throw new Error('Firebase ID token has no uid.');
+  if (!claims.email) throw new Error('Firebase ID token has no email.');
+  return {
+    uid: claims.uid,
+    email: claims.email,
+    email_verified: claims.email_verified === true,
+    ...(claims.name ? { name: claims.name } : {}),
+    ...(claims.picture ? { picture: claims.picture } : {}),
+  };
 }
 
 /**
- * Full sign-in: consume the single-use nonce (bound to this pairing),
- * verify the ID token against it, and store the verified identity
- * (with its admin-derived role) for this pairing slot. Throws on any
- * failure — nothing is stored for a failed sign-in.
+ * Full sign-in: verify the Firebase ID token and store the verified
+ * identity (with its admin-derived role) for this pairing slot. Throws
+ * on any failure — nothing is stored for a failed sign-in.
  */
-export async function signInWithGoogleCredential(
-  credential: string,
-  nonce: string,
+export async function signInWithFirebaseIdToken(
+  idToken: string,
   pairingId?: string | null,
 ): Promise<GoogleIdentity> {
-  const pairing = normalizePairingId(pairingId ?? null);
-  if (!nonce || typeof nonce !== 'string') {
-    throw new Error('A fresh sign-in nonce is required — request one and sign in again.');
-  }
-  const consumed = await consumeGoogleSignInNonce(nonce);
-  if (!consumed.ok) {
-    throw new Error('Sign-in nonce is invalid, expired, or already used — request a fresh sign-in.');
-  }
-  if (consumed.pairingId !== pairing) {
-    throw new Error('Sign-in nonce was minted for a different browser — request a fresh sign-in.');
-  }
-  const payload = await verifyGoogleIdToken(credential, { expectedNonce: nonce });
-  const identity: GoogleIdentity = {
-    sub: payload.sub,
-    email: payload.email,
-    ...(payload.name ? { name: payload.name } : {}),
-    ...(payload.picture ? { picture: payload.picture } : {}),
-    ...(payload.email_verified !== undefined ? { emailVerified: payload.email_verified } : {}),
-    role: roleForEmail(payload.email),
-    verifiedAtMs: Date.now(),
-  };
-  return storeGoogleIdentity(identity, pairing);
+  const profile = await verifyFirebaseIdToken(idToken);
+  return storeFirebaseIdentity(pairingId ?? null, profile);
 }

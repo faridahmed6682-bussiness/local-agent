@@ -70,7 +70,7 @@ export interface RouterChatRequest {
    */
   ownerKey?: string;
   /**
-   * Google sign-in (2026-12-06): the acting account's verified `sub`.
+   * Google sign-in (2026-12-06): the acting account's Firebase Auth `uid`.
    * When threaded, listRouterKeys also selects the caller's own
    * Firestore pool keys; health state is namespaced by it. Absent for
    * callers with no Google identity (the /v1 HTTP mount — that pool

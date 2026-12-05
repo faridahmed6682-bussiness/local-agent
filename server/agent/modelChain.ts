@@ -725,8 +725,8 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
 // spend another pairing's dashboard/secrets key.
 function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | undefined, unfiltered = false, googleSub?: string | null, entryGoogleSub?: string | null): boolean {
   if (unfiltered) return true;
-  // Google sign-in (2026-12-06): a key stamped with a Google `sub`
-  // belongs to that account alone — fail closed without a matching sub.
+  // Google sign-in (2026-12-06): a key stamped with a Firebase uid
+  // belongs to that account alone — fail closed without a matching uid.
   if (entryGoogleSub) return googleSub != null && entryGoogleSub === googleSub;
   if (ownerKey === undefined) return false;
   if (addedBy === null || addedBy === 'legacy') return ownerKey === 'legacy' || isOwnerPairing(ownerKey);

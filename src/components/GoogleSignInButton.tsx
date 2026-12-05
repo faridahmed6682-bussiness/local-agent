@@ -1,12 +1,14 @@
 // Google sign-in button — the drawer account row + the compact account
 // line used in SecretsModal / Dashboard (user order 2026-12-06 ~00:02:
-// "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো").
+// "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো"; Firebase Auth
+// replacement ordered 2026-12-06 ~00:44).
 //
-// Custom Bengali button (not the stock GIS button): the drawer is dark
+// Custom Bengali button (not the stock FirebaseUI button): the drawer is dark
 // (#0b1329), 272px wide at 360px, Bengali UI — the stock button cannot
 // match it and cannot render Bengali text. The auth state itself lives in
 // the shared useGoogleAuth hook (App owns the one instance); this
 // component is presentational only — it never fetches the session itself.
+// Sign-in is the Firebase Auth popup flow (hook's signIn).
 //
 // Signed out: one full-width row — Google "G" mark + "Google দিয়ে সাইন ইন".
 // Signed in: avatar + truncated name/email + a small "Admin" label when
@@ -137,7 +139,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
         <button
           onClick={() => { void signIn(); }}
           disabled={signingIn}
-          title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up on this server yet'}
+          title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up yet — Firebase config is missing on this server'}
           className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 rounded-lg text-xs font-semibold transition-colors flex-shrink-0"
         >
           {signingIn ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <GoogleIcon className="w-3.5 h-3.5" />}
@@ -152,7 +154,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
       <button
         onClick={() => { void signIn(); }}
         disabled={signingIn}
-        title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up on this server yet'}
+        title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up yet — Firebase config is missing on this server'}
         className="w-full min-h-[40px] py-2 px-3 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
       >
         {signingIn ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleIcon className="w-4 h-4" />}
@@ -160,7 +162,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
       </button>
       {!configured && (
         <p className="text-[10px] text-amber-300/90 mt-1.5 px-1 leading-relaxed">
-          Google sign-in এখনো সার্ভারে চালু হয়নি — একবারের Google Cloud সেটআপ বাকি আছে।
+          Google sign-in এখনো চালু হয়নি — Firebase সেটআপ (VITE_FIREBASE_* env) বাকি আছে।
         </p>
       )}
       {shownError && (

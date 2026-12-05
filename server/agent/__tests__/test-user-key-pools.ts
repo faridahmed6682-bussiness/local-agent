@@ -4,13 +4,12 @@
 // Run: npx tsx server/agent/__tests__/test-user-key-pools.ts
 // Exit 0 on pass, non-zero on failure.
 //
-// Layout pinned (2026-12-06 redesign): pools live under the existing
-// nexus_users/{uid} tree —
-//   nexus_users/{uid}/keyPools/{googleSub}/providers/{provider}
-//   nexus_users/{uid}/keyPools/{googleSub}/settings/preferences
-// ({uid} is the single AGENT_FIRESTORE_UID root; the {googleSub} doc id
-// + the ownerSub field separate accounts. The nexus_users/{uid} doc and
-// the intermediate keyPools/{googleSub} doc are never written.)
+// Layout pinned (2026-12-06 Firebase Auth redesign): pools live under
+// the Firebase uid —
+//   nexus_users/{uid}/keyPools/{provider}
+//   (doc id exactly `gemini` / `groq` / `openrouter`)
+// and the stored `ownerUid` must equal the parent id AND the token uid.
+// The nexus_users/{uid} doc itself is never written.
 //
 // No live Firestore: a FakeFirestore stands in for the Admin SDK handle.
 // No key VALUE is ever asserted in a masked row; encryption round-trip
@@ -18,8 +17,8 @@
 
 import assert from 'node:assert';
 
-const SUB = '111111111111111111111';
-const UID = 'test-agent-uid';
+// Fake Firebase uid (test fixture only — not a real account id).
+const UID = 'firebase-uid-test-00000000000000000001';
 
 // Test-only encryption key (64 hex chars) — not a real secret.
 process.env.KEY_POOL_ENCRYPTION_KEY = 'aa'.repeat(32);
@@ -82,7 +81,7 @@ const {
   canRestoreServerKeys,
 } = await import('../userKeyPools.ts');
 
-setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID, sub: SUB } as never);
+setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
 
 const failures: string[] = [];
 let checks = 0;
@@ -103,107 +102,108 @@ function storeKeys(): string[] {
 async function main(): Promise<void> {
   try {
     await check('handle: available when a cloud handle is set', () => {
-      assert.equal(isUserKeyPoolsAvailable(SUB), true);
-      assert.equal(canRestoreServerKeys(SUB), true);
+      assert.equal(isUserKeyPoolsAvailable(UID), true);
+      assert.equal(canRestoreServerKeys(UID), true);
       assert.equal(canRestoreServerKeys(null), false);
       assert.equal(canRestoreServerKeys(undefined), false);
     });
 
-    await check('add: valid gemini + groq keys land in nexus_users/{uid}/keyPools/{sub}/providers/{provider}', async () => {
-      const added = await addKeysToPool(SUB, 'gemini', [{ key: 'AIzaSyA-test-gemini-key-1234567890', name: 'main' }]);
+    await check('add: valid gemini + groq keys land in nexus_users/{uid}/keyPools/{provider}', async () => {
+      const added = await addKeysToPool(UID, 'gemini', [{ key: 'AIzaSyA-test-gemini-key-1234567890', name: 'main' }]);
       assert.equal(added.added.length, 1);
       assert.equal(added.added[0].provider, 'gemini');
       assert.ok(added.added[0].id.startsWith('key-'));
-      await addKeysToPool(SUB, 'groq', [{ key: 'gsk_test-groq-key-1234567890' }]);
+      await addKeysToPool(UID, 'groq', [{ key: 'gsk_test-groq-key-1234567890' }]);
       const keys = storeKeys();
-      assert.ok(keys.includes(`nexus_users/${UID}/keyPools/${SUB}/providers/gemini`), 'gemini provider doc path');
-      assert.ok(keys.includes(`nexus_users/${UID}/keyPools/${SUB}/providers/groq`), 'groq provider doc path');
-      // The shared root doc and the intermediate sub doc are never written.
+      assert.ok(keys.includes(`nexus_users/${UID}/keyPools/gemini`), 'gemini provider doc path');
+      assert.ok(keys.includes(`nexus_users/${UID}/keyPools/groq`), 'groq provider doc path');
+      // Every doc lives under this account's keyPools collection; the
+      // shared root doc is never written.
       assert.ok(!keys.includes(`nexus_users/${UID}`), 'root doc must not be written');
-      assert.ok(!keys.includes(`nexus_users/${UID}/keyPools/${SUB}`), 'intermediate sub doc must not be written');
+      assert.ok(keys.every((k) => k.startsWith(`nexus_users/${UID}/keyPools/`)), 'no doc outside the account keyPools tree');
     });
 
-    await check('read: ownerSub is stamped and checked on read', async () => {
-      const pool = await readPool(SUB, 'gemini');
+    await check('read: ownerUid is stamped and checked on read', async () => {
+      const pool = await readPool(UID, 'gemini');
       assert.ok(pool !== null);
-      assert.equal(pool.ownerSub, SUB);
+      assert.equal(pool.ownerUid, UID);
       assert.equal(pool.keys.length, 1);
     });
 
     await check('masked list: hint only, never the value or ciphertext', async () => {
-      const masked = await listMaskedPool(SUB, 'gemini');
+      const masked = await listMaskedPool(UID, 'gemini');
       assert.equal(masked.length, 1);
       assert.equal(masked[0].hint, 'AIza');
       assert.equal('apiKey' in masked[0], false);
       const serialized = JSON.stringify(masked);
       assert.ok(!serialized.includes('AIzaSyA-test-gemini-key'), 'value must not leak into the masked row');
-      const pools = await listMaskedPools(SUB);
+      const pools = await listMaskedPools(UID);
       assert.ok(pools.some((m) => m.provider === 'gemini'));
       assert.ok(pools.some((m) => m.provider === 'groq'));
     });
 
     await check('call path: values decrypt back for the LLM call only', async () => {
-      const rows = await readPoolKeysForCall(SUB, 'gemini');
+      const rows = await readPoolKeysForCall(UID, 'gemini');
       assert.equal(rows.length, 1);
       assert.equal(rows[0].apiKey, 'AIzaSyA-test-gemini-key-1234567890');
       assert.equal(rows[0].provider, 'gemini');
     });
 
     await check('add: invalid format is rejected, duplicate is deduped', async () => {
-      const bad = await addKeysToPool(SUB, 'gemini', [{ key: 'not-a-real-key' }]);
+      const bad = await addKeysToPool(UID, 'gemini', [{ key: 'not-a-real-key' }]);
       assert.equal(bad.added.length, 0);
       assert.equal(bad.rejected.length, 1);
-      const before = (await readPool(SUB, 'gemini'))?.keys.length ?? 0;
-      const dup = await addKeysToPool(SUB, 'gemini', [{ key: 'AIzaSyA-test-gemini-key-1234567890' }]);
+      const before = (await readPool(UID, 'gemini'))?.keys.length ?? 0;
+      const dup = await addKeysToPool(UID, 'gemini', [{ key: 'AIzaSyA-test-gemini-key-1234567890' }]);
       assert.equal(dup.added.length, 0);
-      const after = (await readPool(SUB, 'gemini'))?.keys.length ?? 0;
+      const after = (await readPool(UID, 'gemini'))?.keys.length ?? 0;
       assert.equal(after, before);
     });
 
     await check('add: same value under a different provider is a separate entry', async () => {
       const openRouterKey = 'sk-or-v1-test-openrouter-key-1234567890';
-      const added = await addKeysToPool(SUB, 'openrouter', [{ key: openRouterKey }]);
+      const added = await addKeysToPool(UID, 'openrouter', [{ key: openRouterKey }]);
       assert.equal(added.added.length, 1);
-      const rows = await readPoolKeysForCall(SUB, 'openrouter');
+      const rows = await readPoolKeysForCall(UID, 'openrouter');
       assert.equal(rows[0].apiKey, openRouterKey);
     });
 
     await check('delete: removes the key; deleting again is a no-op', async () => {
-      const rows = await readPoolKeysForCall(SUB, 'groq');
+      const rows = await readPoolKeysForCall(UID, 'groq');
       assert.equal(rows.length, 1);
-      assert.equal(await deletePoolKey(SUB, 'groq', rows[0].id), true);
-      assert.equal((await readPoolKeysForCall(SUB, 'groq')).length, 0);
-      assert.equal(await deletePoolKey(SUB, 'groq', rows[0].id), false);
+      assert.equal(await deletePoolKey(UID, 'groq', rows[0].id), true);
+      assert.equal((await readPoolKeysForCall(UID, 'groq')).length, 0);
+      assert.equal(await deletePoolKey(UID, 'groq', rows[0].id), false);
     });
 
-    await check('prefs: write then read back under keyPools/{sub}/settings/preferences', async () => {
-      await writePreferences(SUB, { defaultModel: 'gemini-3.8-flash' });
-      const prefs = await readPreferences(SUB);
+    await check('prefs: write then read back under the account keyPools tree', async () => {
+      await writePreferences(UID, { defaultModel: 'gemini-3.8-flash' });
+      const prefs = await readPreferences(UID);
       assert.equal(prefs?.defaultModel, 'gemini-3.8-flash');
-      assert.ok(storeKeys().includes(`nexus_users/${UID}/keyPools/${SUB}/settings/preferences`));
+      assert.ok(storeKeys().some((k) => k.startsWith(`nexus_users/${UID}/keyPools/`) && k.includes('preferences')), 'prefs doc lives under the account keyPools tree');
     });
 
-    await check('tampered ownerSub: a doc stamped with another owner reads as not-found', async () => {
-      const path = `nexus_users/${UID}/keyPools/${SUB}/providers/groq`;
+    await check('tampered ownerUid: a doc stamped with another owner reads as not-found', async () => {
+      const path = `nexus_users/${UID}/keyPools/groq`;
       const existing = fakeDb.store.get(path);
       if (existing) {
-        fakeDb.store.set(path, { ...existing, ownerSub: '999999999999999999999' });
+        fakeDb.store.set(path, { ...existing, ownerUid: 'firebase-uid-other-99999999999999999999' });
       } else {
         // No groq doc (deleted above) — seed a tampered one directly.
-        fakeDb.store.set(path, { ownerSub: '999999999999999999999', keys: [] });
+        fakeDb.store.set(path, { ownerUid: 'firebase-uid-other-99999999999999999999', keys: [] });
       }
-      assert.equal(await readPool(SUB, 'groq'), null);
-      assert.equal((await readPoolKeysForCall(SUB, 'groq')).length, 0);
+      assert.equal(await readPool(UID, 'groq'), null);
+      assert.equal((await readPoolKeysForCall(UID, 'groq')).length, 0);
     });
 
     await check('fail-closed: no cloud handle means no keys, add throws', async () => {
       setUserKeyPoolsCloudHandleForTests(null);
-      assert.equal(isUserKeyPoolsAvailable(SUB), false);
-      assert.equal(await readPool(SUB, 'gemini'), null);
-      assert.deepEqual(await listMaskedPool(SUB, 'gemini'), []);
-      assert.deepEqual(await readPoolKeysForCall(SUB, 'gemini'), []);
-      await assert.rejects(() => addKeysToPool(SUB, 'gemini', [{ key: 'AIzaSyA-test-gemini-key-1234567890' }]));
-      setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID, sub: SUB } as never);
+      assert.equal(isUserKeyPoolsAvailable(UID), false);
+      assert.equal(await readPool(UID, 'gemini'), null);
+      assert.deepEqual(await listMaskedPool(UID, 'gemini'), []);
+      assert.deepEqual(await readPoolKeysForCall(UID, 'gemini'), []);
+      await assert.rejects(() => addKeysToPool(UID, 'gemini', [{ key: 'AIzaSyA-test-gemini-key-1234567890' }]));
+      setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
     });
   } finally {
     setUserKeyPoolsCloudHandleForTests(null);
