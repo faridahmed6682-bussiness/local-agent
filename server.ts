@@ -4005,11 +4005,22 @@ service cloud.firestore {
     } catch (err: unknown) { res.status(400).json({ success: false, error: errMsg(err) }); }
   }));
   app.get('/api/google/connection', toAsyncHandler(async (req, res) => {
-    try { res.json(await getGoogleConnection(resolvePairingId(req))); } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+    try {
+      // F2a: a caller with no pairing id must never read the legacy
+      // identity — the legacy slot is not this browser's identity, so a
+      // cookie-less probe reports signed out instead of leaking it.
+      const pairingId = resolvePairingId(req);
+      if (!pairingId) return res.json({ connected: false });
+      res.json(await getGoogleConnection(pairingId));
+    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
   app.post('/api/google/disconnect', toAsyncHandler(async (req, res) => {
     try {
-      const result = await disconnectFirebaseIdentity(resolvePairingId(req));
+      // F2a: a caller with no pairing id must never delete the legacy
+      // identity record — disconnect touches only the caller's own slot.
+      const pairingId = resolvePairingId(req);
+      if (!pairingId) return res.status(401).json({ error: 'Sign in with Google first — disconnect needs a signed-in account.' });
+      const result = await disconnectFirebaseIdentity(pairingId);
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect Google.' });
       res.json({ success: true });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
