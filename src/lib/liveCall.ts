@@ -4,12 +4,12 @@
 // as the site — Render Free included). The server owns the Gemini keys, the
 // model and the Live session; the client NEVER receives, stores or logs any
 // API key. Auth is the paired cookie the server sets on pairing. The
-// stored server-lock token is appended as ?token= ONLY as a retry after
-// the server closes a no-token upgrade with close code 4401
-// (unauthenticated) — a paired browser with a valid cookie never sends
-// the token at all (R2 voice N3; the R1 record implied the token rode on
-// every connect — it did, until this fix). WS cannot set an Authorization
-// header. The token is never logged.
+// SERVER LOCK REMOVED (2026-12-05, user order): the old `?token=` retry
+// is gone — the server never closes an upgrade with 4401 anymore and no
+// server-lock token exists, so no token is ever sent on connect (R2
+// voice N3's retry applied only while the lock existed). Auth is the
+// paired cookie the server sets on pairing. WS cannot set an
+// Authorization header.
 //
 // Message contract (mirrors server/agent/voiceLive.ts — audit A20 C3:
 // the client used to accept a DIFFERENT dialect (user_transcript /

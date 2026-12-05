@@ -7,6 +7,7 @@
 // Run: npx tsx server/agent/__tests__/test-sec-h1-close.ts (exit 0 = pass)
 // No live services: all state lives in a temp cwd; no network use.
 import assert from 'node:assert';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -176,6 +177,82 @@ await check('screenshot cookies: a malformed pairing id is never sent', () => {
 });
 await check('screenshot cookies: foreign hosts get no cookies', () => {
   assert.strictEqual(screenshotAuthCookies('https://evil.example.com/page', PAIRING_A), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// 4b. Null-token behaviour — the server lock is removed, so in production
+// the token is null; the pairing header / cookie must still ride (HIGH
+// blocker fix: verify_live_preview of a pairing-claimed session project
+// and worker screenshots of it 403'd without them). Runs in a child
+// process because this file's own process has a token (SERVER_AUTH_TOKEN
+// is set at the top for sections 3–4), so it cannot observe null-token
+// behaviour itself. The child never sets SERVER_AUTH_TOKEN and never
+// calls initServerAuth(), so getServerAuthToken() is null there.
+// ---------------------------------------------------------------------------
+await check('no-token: pairing header + cookie ride with a null token', () => {
+  const repoRootNoToken = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const helper = path.join(tmpDir, 'no-token-helper.mts');
+  const helperSrc = `// Null-token probe (server lock removed): no
+// SERVER_AUTH_TOKEN is set and initServerAuth() is never called, so
+// getServerAuthToken() is null.
+import assert from 'node:assert';
+process.env.RENDER_EXTERNAL_URL = 'https://sec-h1-test.onrender.com';
+process.env.GEMINI_API_KEYS = '';
+process.env.GROQ_API_KEYS = '';
+process.env.OPENROUTER_API_KEYS = '';
+process.env.GITHUB_TOKEN = '';
+process.env.BROWSER_WORKER_URL = '';
+process.env.BROWSER_WORKER_KEY = '';
+const { selfFetchHeaders } = await import('${repoRootNoToken}/server/agent/geminiService.ts');
+const { screenshotAuthCookies } = await import('${repoRootNoToken}/server/agent/browserWorker.ts');
+const PAIRING_A = 'aa'.repeat(16);
+// selfFetchHeaders: the pairing header rides with a null token, and no
+// Authorization is ever attached.
+assert.deepStrictEqual(
+  selfFetchHeaders('http://127.0.0.1:3000/projects/session_x/index.html', { pairingId: PAIRING_A }),
+  { 'x-nexus-pairing': PAIRING_A },
+);
+assert.deepStrictEqual(
+  selfFetchHeaders('https://sec-h1-test.onrender.com/projects/session_x/index.html', {
+    pairingId: PAIRING_A,
+    origin: 'https://sec-h1-test.onrender.com',
+  }),
+  { 'x-nexus-pairing': PAIRING_A },
+);
+assert.deepStrictEqual(
+  selfFetchHeaders('http://127.0.0.1:3000/projects/session_x/index.html', { pairingId: null }),
+  {},
+);
+assert.deepStrictEqual(
+  selfFetchHeaders('https://evil.example.com/projects/x/index.html', { pairingId: PAIRING_A }),
+  {},
+);
+assert.deepStrictEqual(
+  selfFetchHeaders('http://127.0.0.1:3000/projects/session_x/index.html', { pairingId: PAIRING_A }, true),
+  {},
+);
+// screenshotAuthCookies: the pairing cookie rides with a null token,
+// with no auth cookie alongside it.
+const cookies = screenshotAuthCookies('https://sec-h1-test.onrender.com/projects/session_x/index.html', PAIRING_A);
+assert.ok(cookies);
+assert.strictEqual(cookies.length, 1);
+assert.strictEqual(cookies[0].name, 'nexus_pair_id');
+assert.strictEqual(cookies[0].value, PAIRING_A);
+assert.strictEqual(screenshotAuthCookies('https://sec-h1-test.onrender.com/projects/session_x/index.html', null), undefined);
+assert.strictEqual(screenshotAuthCookies('https://evil.example.com/page', PAIRING_A), undefined);
+console.log(JSON.stringify({ nullTokenProbe: 'pass' }));
+`;
+  fs.writeFileSync(helper, helperSrc);
+  const childEnv = { ...process.env };
+  delete childEnv.SERVER_AUTH_TOKEN;
+  const out = execFileSync(path.join(repoRootNoToken, 'node_modules', '.bin', 'tsx'), [helper], {
+    cwd: tmpDir,
+    encoding: 'utf-8',
+    timeout: 60000,
+    env: childEnv,
+  });
+  const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { nullTokenProbe?: string };
+  assert.strictEqual(parsed.nullTokenProbe, 'pass', `null-token probe failed, output: ${out}`);
 });
 
 // ---------------------------------------------------------------------------

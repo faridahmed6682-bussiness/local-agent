@@ -581,17 +581,19 @@ export async function getScreenshot(url: string, selector?: string, viewport?: {
   return { jpegBase64, width: numField(body, 'width'), height: numField(body, 'height') };
 }
 
-/** The nexus_auth cookie for a same-origin screenshot, or undefined for
- * any other URL. The worker applies it before loading the page
+/** The auth + pairing cookies for a same-origin screenshot, or
+ * undefined for any other URL (or when there is neither a token nor a
+ * pairing id). The worker applies them before loading the page
  * (POST /api/screenshot accepts Playwright-shape cookies).
  * SEC-H1 (Phase 2): the turn's pairing id rides along as the
  * nexus_pair_id cookie — "no pairing cookie means no data access", so
  * a screenshot of the site's own /projects preview would 403 without
- * it. Only a well-formed 32-hex id is ever sent. Exported for tests
+ * it. Only a well-formed 32-hex id is ever sent. SERVER LOCK REMOVED
+ * (2026-12-05): the token is null, so the pairing cookie rides on its
+ * own, without the auth cookie. Exported for tests
  * (SEC-H1 close: the pairing cookie must ride along). */
 export function screenshotAuthCookies(url: string, pairingId?: string | null): Array<{ name: string; value: string; domain: string; path: string }> | undefined {
   const token = getServerAuthToken();
-  if (!token) return undefined;
   let host = '';
   try {
     host = new URL(url).hostname.toLowerCase();
@@ -609,13 +611,18 @@ export function screenshotAuthCookies(url: string, pairingId?: string | null): A
     })
     .filter((h) => h.length > 0);
   if (!selfHosts.includes(host)) return undefined;
-  const cookies: Array<{ name: string; value: string; domain: string; path: string }> = [
-    { name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/' },
-  ];
+  // SERVER LOCK REMOVED (2026-12-05): the token is null, so the auth
+  // cookie is attached only when a token exists — the pairing cookie
+  // rides on its own. Without it a screenshot of the site's own
+  // /projects preview would 403 at the pairing gate.
+  const cookies: Array<{ name: string; value: string; domain: string; path: string }> = [];
+  if (token) {
+    cookies.push({ name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/' });
+  }
   if (pairingId && /^[0-9a-f]{32}$/.test(pairingId)) {
     cookies.push({ name: PAIRING_COOKIE, value: pairingId, domain: host, path: '/' });
   }
-  return cookies;
+  return cookies.length > 0 ? cookies : undefined;
 }
 
 /** POST /api/job/:id/resume {cookies} — resume a paused job after the user solved a challenge.

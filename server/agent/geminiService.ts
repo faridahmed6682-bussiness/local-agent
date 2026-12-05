@@ -3612,10 +3612,12 @@ function isPathInside(dir: string, target: string): boolean {
 /** Same-origin auth headers for server-side self-fetches (C1, 2026-12-02):
  * SERVER LOCK REMOVED (2026-12-05, user order): the server token is
  * never initialised anymore, so getServerAuthToken() returns null and
- * this always returns {} — self-fetches carry no auth, and /api/* and
- * /projects are public. The header is attached ONLY for this server's
- * own URLs (127.0.0.1/localhost, or the public origin from
- * execCtx.origin / env) — never for an arbitrary model-supplied URL.
+ * no Authorization is ever attached — but the turn's x-nexus-pairing
+ * header still rides, or every verify_live_preview of a pairing-claimed
+ * session project would 403 at the /projects ownership gate. The header
+ * is attached ONLY for this server's own URLs (127.0.0.1/localhost, or
+ * the public origin from execCtx.origin / env) — never for an arbitrary
+ * model-supplied URL.
  * R4 S01 F4: `modelSupplied` MUST be true for any URL the model chose
  * (webFetch) — attaching the token there let a second pairing's agent
  * fetch the site's own /api/* as the legacy owner and read the owner's
@@ -3626,7 +3628,6 @@ function isPathInside(dir: string, target: string): boolean {
 export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, modelSupplied: boolean = false): Record<string, string> {
   if (modelSupplied) return {};
   const token = getServerAuthToken();
-  if (!token) return {};
   let host = '';
   try {
     host = new URL(url).hostname.toLowerCase();
@@ -3634,23 +3635,28 @@ export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, mo
     return {};
   }
   // SEC-H1 (Phase 2): "no pairing cookie means no data access" — the
-  // /projects mount refuses a self-fetch that carries the server token
-  // but no pairing id, so the turn's own pairing id rides along as the
-  // x-nexus-pairing header. Without it every verify_live_preview of a
-  // session project would 403. A turn with no pairing id (pre-stamp
-  // jobs only — no new legacy turn can start after the close) sends no
-  // header and the fetch fails closed, as intended.
+  // /projects mount refuses a self-fetch that carries no pairing id, so
+  // the turn's own pairing id rides along as the x-nexus-pairing header.
+  // Without it every verify_live_preview of a session project would 403.
+  // SERVER LOCK REMOVED (2026-12-05): the token is null, so no
+  // Authorization is attached — the pairing header rides on its own. A
+  // turn with no pairing id (pre-stamp jobs only — no new legacy turn
+  // can start after the close) sends no header and the fetch fails
+  // closed, as intended.
   const pairingHeader: Record<string, string> = execCtx?.pairingId
     ? { 'x-nexus-pairing': execCtx.pairingId }
     : {};
+  // The token is attached only when one exists; with the lock removed
+  // it is null and only the pairing header rides.
+  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
-    return { Authorization: `Bearer ${token}`, ...pairingHeader };
+    return { ...authHeader, ...pairingHeader };
   }
   const origins = [execCtx?.origin, process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
   for (const origin of origins) {
     if (!origin) continue;
     try {
-      if (new URL(origin).hostname.toLowerCase() === host) return { Authorization: `Bearer ${token}`, ...pairingHeader };
+      if (new URL(origin).hostname.toLowerCase() === host) return { ...authHeader, ...pairingHeader };
     } catch {
       /* bad origin env — ignore */
     }

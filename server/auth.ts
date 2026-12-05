@@ -157,7 +157,7 @@ export function requireServerAuth(req: Request, res: Response, next: NextFunctio
   const cookie = parseCookies(req)[SERVER_AUTH_COOKIE] || '';
   if (checkServerAuthToken(bearer) || checkServerAuthToken(cookie)) { next(); return; }
   res.status(401).json({
-    error: 'This server is locked — paste the per-install token once (see the lock screen, or set SERVER_AUTH_TOKEN).',
+    error: 'Server authentication is required — this middleware is unmounted since the server lock was removed (2026-12-05); do not re-mount it or resurrect the lock screen.',
     code: SERVER_AUTH_REQUIRED_CODE,
   });
 }
