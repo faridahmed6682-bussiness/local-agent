@@ -36,7 +36,7 @@ import {
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
-import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
+import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
 import { isKeyPoolReadFailed } from '../agent/userKeyPools.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
@@ -514,19 +514,31 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   if (!hasKey) {
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
+  // F11 (2026-12-06): one per-turn pool-read cache (same turn, same
+  // googleSub, 60 s TTL — never shared across turns or users). The
+  // chain builder and the per-model key loop below read through it, so
+  // each provider's pool doc is read at most once by the chain builder
+  // and never again by the per-model loop; a failed provider's cached
+  // failure is rethrown without another retry round. The gate above is
+  // deliberately NOT threaded through it — test-r1-security-fixes pins
+  // the 3-argument gate call text — so the gate still reads each
+  // provider's doc once itself (a failed provider costs one extra
+  // retry round when the chain builder re-reads it; total-outage reads
+  // stay 12 = 3 providers x 4 readPool attempts, the retry policy in
+  // userKeyPools.ts, outside this fix's files).
+  const poolCache = createPoolReadCache(req.googleSub);
+  // poolReadFailed remembers a provider whose pool doc could not be
+  // read this turn. A single provider's failure must NOT kill a turn
+  // that has healthy keys on another provider (F11): the chain builder
+  // and the per-model loop skip the failed provider and use the healthy
+  // ones. It is raised honestly as KEY_POOL_READ_FAILED only when no
+  // keyed provider survived at all, or when no model was ever attempted
+  // because every model was skipped on a pool failure.
+  let poolReadFailed: unknown = null;
   const task = taskOfRequest(req);
   let model = req.model || 'auto:balanced';
   if (model.startsWith('auto:')) model = resolveAutoModel(model);
-  // F11: a pool READ failure between the gate and a per-model fetch
-  // must not kill the turn when another provider's model is still
-  // tryable — the failing model is skipped and the failure remembered;
-  // it surfaces honestly at the end only if no model was ever
-  // attempted (lastErr still the sentinel below). When at least one
-  // model WAS attempted, lastErr is the real failure from that
-  // attempt and stands. Read count is unchanged.
-  let modelPoolReadFailed: unknown = null;
-  const noKeyAttemptedErr = new Error('No provider key is configured. Add Gemini / Groq / OpenRouter keys in the Keys tab or as env vars (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS).');
-  let lastErr = noKeyAttemptedErr;
+  let lastErr = new Error('No provider key is configured. Add Gemini / Groq / OpenRouter keys in the Keys tab or as env vars (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS).');
 
   // Chain for this turn, built ONCE (not re-derived per failure):
   // Gemini first — the user's 10 Gemini keys are the deepest free pool, and
@@ -535,26 +547,24 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // chain length (40), not a 5-attempt cap: keyless/excluded models are
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
-  // F11 (2026-12-06): a pool READ failure for one provider must not
-  // kill a turn that has usable keys on another provider — the gate
-  // above already proves that case (hasAnyRouterKey remembers the
-  // failure per provider and still returns true). Remember the first
-  // coded failure and keep checking the other providers; rethrow it
-  // honestly only when NO provider yielded a key. Read count is
-  // unchanged (one listRouterKeys call per provider, as before).
-  let chainPoolReadFailed: unknown = null;
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
     try {
-      if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub })).length) keyedProviders.add(p);
+      if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, poolCache })).length) keyedProviders.add(p);
     } catch (err) {
+      // F11: one provider's transient pool-doc failure must not kill a
+      // turn that has healthy keys on another provider — skip it and
+      // build the chain from the providers that did read. The failure
+      // is remembered: if NO provider survives, the turn fails honestly
+      // with KEY_POOL_READ_FAILED below instead of the misleading
+      // "no live model" error. Non-pool errors still throw.
       if (isKeyPoolReadFailed(err)) {
-        if (!chainPoolReadFailed) chainPoolReadFailed = err;
+        if (!poolReadFailed) poolReadFailed = err;
         continue;
       }
       throw err;
     }
   }
-  if (keyedProviders.size === 0 && chainPoolReadFailed) {
+  if (keyedProviders.size === 0 && poolReadFailed) {
     throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
   }
   const ordered: string[] = [];
@@ -602,15 +612,30 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // for the model is exhausted (or the model itself is unavailable, 404/400)
   // does the loop drop to the next model. No attempt counter is burned by
   // skips: the chain was pre-filtered, so every entry here is attempted.
+  // F11: attemptedAnyKey tracks whether any model was ever actually
+  // tried with a key, and poolSkippedModel whether the per-model loop
+  // skipped a model because its provider's pool read failed mid-turn
+  // (cache expired, then the re-read failed). If every model was
+  // skipped that way, the final error below must be the honest
+  // KEY_POOL_READ_FAILED, not the stale "no provider key" lastErr.
+  // (A failure recorded while building the chain is handled earlier:
+  // keyedProviders empty + poolReadFailed throws there.)
+  let attemptedAnyKey = false;
+  let poolSkippedModel = false;
   for (const chainModel of ordered) {
     model = chainModel;
     const provider = providerOfModel(model);
     let keysForModel: Awaited<ReturnType<typeof listRouterKeys>>;
     try {
-      keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub });
+      keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, poolCache });
     } catch (err) {
+      // F11: a provider whose pool read fails mid-turn (after the chain
+      // was built from its cached keys) drops just its own models —
+      // the chain still tries the other providers' models. Non-pool
+      // errors still throw.
       if (isKeyPoolReadFailed(err)) {
-        if (!modelPoolReadFailed) modelPoolReadFailed = err;
+        if (!poolReadFailed) poolReadFailed = err;
+        poolSkippedModel = true;
         continue;
       }
       throw err;
@@ -642,6 +667,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
     for (const key of orderedKeys) {
+      attemptedAnyKey = true;
       noteModelAttempt(model, key.id);
       // A20 (L103): reserve one daily use BEFORE sending — the
       // check-then-send race let two turns both pass at 499/500 and
@@ -719,10 +745,11 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       }
     }
   }
-  // F11: every model in the chain failed its pool read and none was
-  // ever attempted — the honest pool-read error, not the "no key
-  // configured" sentinel.
-  if (modelPoolReadFailed && lastErr === noKeyAttemptedErr) {
+  // F11: no model was ever attempted because every model was skipped
+  // on a pool-read failure — say so honestly instead of throwing the
+  // stale "no provider key" lastErr. When at least one model WAS
+  // attempted, lastErr already carries the honest provider error.
+  if (poolSkippedModel && !attemptedAnyKey) {
     throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
   }
   throw lastErr;

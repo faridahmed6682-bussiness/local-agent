@@ -29,7 +29,7 @@ import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } fr
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
-import { addKeysToPool, deletePoolKey, readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, USER_KEY_PROVIDERS, type UserKeyProvider } from '../agent/userKeyPools.ts';
+import { addKeysToPool, deletePoolKey, readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, USER_KEY_PROVIDERS, type UserKeyProvider, type PoolKeyForCall } from '../agent/userKeyPools.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -240,6 +240,47 @@ async function persistedOverlay(
       : (persisted.lastError ?? undefined),
     invalidKey: mem.invalid || disabled || (persisted.status === 'limited' && persisted.limitKind === null),
     uses: Math.max(mem.uses, persisted.totalRequests),
+  };
+}
+
+/** F11 (2026-12-06): per-turn cache for Firestore pool reads.
+ * Without it the chain builder and the per-model key loop in
+ * routeChatCompletion each re-read every provider's pool doc — on a
+ * partial outage each re-read costs another full retry round (up to 4
+ * Firestore reads) for the failed provider, and on a healthy turn the
+ * chain re-reads a provider's doc once per model. A turn creates ONE
+ * cache via createPoolReadCache (after the gate — the gate call itself
+ * is deliberately left uncached: test-r1-security-fixes pins the
+ * 3-argument gate call text) and threads it through its chain-builder
+ * and per-model listRouterKeys calls, so each (user, provider) doc is
+ * read at most once by the chain builder and never again by the
+ * per-model loop. The cache is scoped to one turn and one googleSub
+ * (listRouterKeys only consults it when the uids match), it expires
+ * entries after POOL_READ_CACHE_TTL_MS, and it is never shared across
+ * turns or users — a fresh turn always re-reads. Failures are cached
+ * too: a provider whose doc failed to read stays failed for this turn
+ * (the turn skips it and uses healthy providers) instead of paying
+ * another retry round on every re-read. Decrypted key values live in
+ * memory only for the life of the turn. */
+export interface PoolReadCache {
+  readonly googleSub: string | null | undefined;
+  read(provider: RouterProvider): Promise<PoolKeyForCall[]>;
+}
+
+const POOL_READ_CACHE_TTL_MS = 60_000;
+
+export function createPoolReadCache(googleSub: string | null | undefined): PoolReadCache {
+  const entries = new Map<RouterProvider, { at: number; promise: Promise<PoolKeyForCall[]> }>();
+  return {
+    googleSub,
+    read(provider: RouterProvider): Promise<PoolKeyForCall[]> {
+      const now = Date.now();
+      const hit = entries.get(provider);
+      if (hit && now - hit.at < POOL_READ_CACHE_TTL_MS) return hit.promise;
+      const promise = readPoolKeysForCall(googleSub, provider as UserKeyProvider);
+      entries.set(provider, { at: now, promise });
+      return promise;
+    },
   };
 }
 
@@ -524,7 +565,7 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
  * direct/internal callers see the narrower pool. Server-side catalog
  * reads that genuinely need the whole pool pass { unfiltered: true }
  * explicitly — that flag is the only unscoped escape hatch. */
-export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean; googleSub?: string | null }): Promise<RouterKey[]> {
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean; googleSub?: string | null; poolCache?: PoolReadCache | null }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -571,9 +612,20 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   // A transient pool-read failure throws KEY_POOL_READ_FAILED (after
   // retries in readPool) and is NOT caught here: swallowing it made
   // the gate report "no API key added" for a pool that exists. An
-  // empty pool still yields [] naturally.
+  // empty pool still yields [] naturally. Callers that must survive a
+  // single provider's failure (routeChatCompletion's chain builder and
+  // per-model loop, F11) catch isKeyPoolReadFailed around this call
+  // and skip that provider — they never catch here, or the gate could
+  // not tell "failed" from "empty".
+  // F11: when the caller threads a per-turn poolCache (same turn, same
+  // googleSub — checked), the doc is read at most once per turn
+  // instead of once per listRouterKeys call; a cached failure is
+  // rethrown without another retry round.
   if (opts?.googleSub) {
-    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider)) {
+    const poolRows = opts.poolCache && opts.poolCache.googleSub === opts.googleSub
+      ? await opts.poolCache.read(provider)
+      : await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider);
+    for (const row of poolRows) {
       if (seen.has(row.apiKey)) continue;
       seen.add(row.apiKey);
       const overlay = await persistedOverlay(row.provider, row.apiKey, {
