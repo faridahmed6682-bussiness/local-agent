@@ -68,6 +68,7 @@ import {
   pendingQuestionOwner,
   cancelTurn,
   cancelJobTurn,
+  resumeInterruptedChatTurns,
   getLastTurnFiles,
   loadSecrets, 
   saveSecrets, 
@@ -84,6 +85,13 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
+import {
+  getTurnRecordForSession,
+  getActiveTurnForSession,
+  attachTurnSubscriber,
+  streamPersistedTurnSnapshot,
+  listActiveTurnsForOwner,
+} from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
@@ -1077,21 +1085,63 @@ async function startServer() {
 
   // Stop the running turn (Stop button / Browser-tab "Take over"). The
   // agent loops check the flag at every round boundary and stop issuing
-  // tool calls; the client also aborts its fetch, which the chat handler
-  // treats as a cancel the same way.
+  // tool calls; explicit Stop/cancel is the ONLY way a client ends a turn early
+  // (SSE disconnect/page reload never cancels the server turn).
   app.post('/api/gemini/cancel', (req, res) => {
-    const sessionId = bodyRecord(req).sessionId;
+    const body = bodyRecord(req);
+    const sessionId = body.sessionId;
     if (!sessionId || typeof sessionId !== 'string') {
       return res.status(400).json({ success: false, error: 'sessionId is required' });
     }
+    const turnId = strVal(body.turnId);
     // S18-H1: a pairing may only stop its own turn — cancelling another
     // pairing's session would kill their in-flight work.
     if (!ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
       return res.status(403).json({ success: false, error: 'This chat belongs to another browser.' });
     }
-    cancelTurn(sessionId);
+    cancelTurn(sessionId, turnId || undefined);
     res.json({ success: true });
   });
+
+  // Refresh-resilient turn status & live SSE re-attach endpoints:
+  // clients query /api/gemini/turns/:sessionId on mount/session select and
+  // re-attach via /api/gemini/turns/:sessionId/stream if status === 'running'.
+  app.get('/api/gemini/turns/:sessionId', toAsyncHandler(async (req, res) => {
+    const sessionId = strVal(req.params.sessionId);
+    if (!sessionId) {
+      return res.status(400).json({ exists: false, error: 'sessionId is required' });
+    }
+    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+    if (!ensureSessionAccess(sessionId, ownerKey)) {
+      return res.status(403).json({ exists: false, error: 'This chat belongs to another browser.' });
+    }
+    const record = await getTurnRecordForSession(sessionId, ownerKey);
+    if (!record) {
+      return res.status(404).json({ exists: false });
+    }
+    return res.json({ exists: true, ...record });
+  }));
+
+  app.get('/api/gemini/turns/:sessionId/stream', toAsyncHandler(async (req, res) => {
+    const sessionId = strVal(req.params.sessionId);
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId is required' });
+    }
+    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+    if (!ensureSessionAccess(sessionId, ownerKey)) {
+      return res.status(403).json({ error: 'This chat belongs to another browser.' });
+    }
+    const activeTurn = getActiveTurnForSession(sessionId);
+    if (activeTurn && ownerMatches(activeTurn.record.ownerKey, ownerKey)) {
+      attachTurnSubscriber(activeTurn, res, { replayState: true });
+      return;
+    }
+    const record = await getTurnRecordForSession(sessionId, ownerKey);
+    if (!record) {
+      return res.status(404).json({ error: 'No active or saved turn for this session.' });
+    }
+    streamPersistedTurnSnapshot(record, res);
+  }));
 
   // R4 S03-M5: every live route first makes sure the durable
   // live-session owner map has been hydrated from Firestore (once per
@@ -3953,7 +4003,14 @@ service cloud.firestore {
     const job = await createJob(prompt, sessionId, resolvePairingId(req));
     res.status(202).json(job);
   }));
-  app.get('/api/jobs', toAsyncHandler(async (req, res) => { res.json({ jobs: await listJobs(resolvePairingId(req)) }); }));
+  app.get('/api/jobs', toAsyncHandler(async (req, res) => {
+    const pairingId = resolvePairingId(req);
+    const ownerKey = ownerKeyForPairing(pairingId);
+    res.json({
+      jobs: await listJobs(pairingId),
+      activeTurns: listActiveTurnsForOwner(ownerKey),
+    });
+  }));
   app.get('/api/jobs/:id', toAsyncHandler(async (req, res) => {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
@@ -5097,6 +5154,9 @@ service cloud.firestore {
   }
   wireNexusScheduler();
   startJobWorker(runJobTurn);
+  void resumeInterruptedChatTurns().catch((e: unknown) => {
+    console.error('[turnState] Failed to resume interrupted turns:', e);
+  });
 
   // R4 S03-H1/H2/M5: hydrate the durable registries (cookie-store
   // claims, session owners, pairings, live-session owners) from

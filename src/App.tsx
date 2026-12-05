@@ -40,8 +40,10 @@ import {
   ChevronRight
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { chatWithAI, KeyMetadata } from './lib/gemini';
+import { chatWithAI, fetchTurnStatus, attachToRunningTurn, KeyMetadata } from './lib/gemini';
 import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
+
+const UNSENT_DRAFT_KEY = 'nexus_unsent_prompt_draft';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from './lib/utils';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -244,7 +246,13 @@ function thrownName(err: unknown): string | undefined {
 
 export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState<string>(() => {
+    try {
+      return localStorage.getItem(UNSENT_DRAFT_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   // Voice calling Slice A — spoken replies.
   // `speaking` is the shared player's live state (useSpeaking subscribes
   // to the module store). `speakingMessageIndex` marks which bubble's
@@ -399,6 +407,12 @@ export default function App() {
   // into Stop while a turn runs, and the Browser tab's "Take over" aborts
   // through the same controller (see stopCurrentTurn).
   const chatAbortRef = useRef<AbortController | null>(null);
+  const currentTurnIdRef = useRef<string | null>(null);
+  const pendingAckDraftRef = useRef<string | null>(null);
+  const turnAckedRef = useRef(false);
+  const userStoppedRef = useRef(false);
+  const detachOnlyAbortRef = useRef(false);
+  const isPageUnloadingRef = useRef(false);
   // Live browser tabs (agent tools + Browser tab share up to 4 live pages).
   const [liveBrowserTabs, setLiveBrowserTabs] = useState<Array<{ id: string; url?: string; createdOnSecondary?: boolean }>>([]);
   const [activeLiveBrowserTabId, setActiveLiveBrowserTabId] = useState<string | null>(null);
@@ -463,6 +477,31 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const markUnloading = () => {
+      isPageUnloadingRef.current = true;
+    };
+    window.addEventListener('beforeunload', markUnloading);
+    window.addEventListener('pagehide', markUnloading);
+    return () => {
+      window.removeEventListener('beforeunload', markUnloading);
+      window.removeEventListener('pagehide', markUnloading);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (pendingAckDraftRef.current !== null && !input) return;
+    try {
+      if (input) {
+        localStorage.setItem(UNSENT_DRAFT_KEY, input);
+      } else {
+        localStorage.removeItem(UNSENT_DRAFT_KEY);
+      }
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [input]);
+
   // Load latest chat session from IndexedDB on startup
   useEffect(() => {
     getAllSessions().then(sessions => {
@@ -473,6 +512,7 @@ export default function App() {
       if (sessions.length > 0) {
         const latest = sessions[0];
         setCurrentSessionId(latest.id);
+        currentSessionIdRef.current = latest.id;
         const latestMessages = toChatMessages(latest.messages);
         setCurrentSessionTitle(latest.title || 'Live Canvas');
         setMessages(latestMessages);
@@ -484,6 +524,7 @@ export default function App() {
           setCurrentSessionHtml(html);
         }
         setPreviewUrl(`${window.location.origin}/projects/${latest.id}/index.html`);
+        void syncAndAttachSessionTurn(latest.id);
       } else {
         // CLI-M6: no session yet — no preview URL (never the shared
         // /projects/index.html).
@@ -634,6 +675,8 @@ export default function App() {
   };
 
   const stopCurrentTurn = () => {
+    userStoppedRef.current = true;
+    detachOnlyAbortRef.current = false;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
     // CLI-M2: Stop settles the strip immediately (the turn's finally
@@ -643,7 +686,10 @@ export default function App() {
       fetch('/api/gemini/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: currentSessionId }),
+        body: JSON.stringify({
+          sessionId: currentSessionId,
+          ...(currentTurnIdRef.current ? { turnId: currentTurnIdRef.current } : {}),
+        }),
       }).catch(() => {});
     }
     const job = runningJobRef.current;
@@ -843,6 +889,428 @@ export default function App() {
     }
   };
 
+  const upsertActionStep = (step: ActionStep) => {
+    const current = actionStepsRef.current;
+    const idx = current.findIndex(s => s.id === step.id);
+    const next = idx >= 0
+      ? current.map((s, i) => (i === idx ? { ...s, ...step } : s))
+      : [...current, step];
+    actionStepsRef.current = next;
+    setActionSteps(next);
+  };
+
+  const recordModifiedFile = (filePath: string) => {
+    const clean = filePath.replace(/^\/+/, '').trim();
+    if (!clean) return;
+    if (!modifiedFilesRef.current.includes(clean)) {
+      const next = [...modifiedFilesRef.current, clean];
+      modifiedFilesRef.current = next;
+      setModifiedFiles(next);
+    }
+  };
+
+  const normalizeSettledSteps = (steps: ActionStep[] | undefined, succeeded: boolean): ActionStep[] =>
+    (steps ?? []).map((s) =>
+      s.status === 'running'
+        ? { ...s, status: succeeded ? 'done' : 'error', isError: !succeeded }
+        : s,
+    );
+
+  const createTurnStreamHandlers = (sessionId: string) => ({
+    onUpdateText: (text: string, imageUrl?: string) => {
+      lastStreamedTextRef.current = text;
+      setMessages(prev => {
+        const last = prev.at(-1);
+        let updated: ChatMessage[];
+        if (last?.role === 'model' && !last.isFinished) {
+          updated = [...prev.slice(0, -1), {
+            ...last,
+            parts: [{ text }],
+            imageUrl: imageUrl || last.imageUrl,
+            actionSteps: actionStepsRef.current,
+            modifiedFiles: modifiedFilesRef.current,
+          }];
+        } else {
+          updated = [...prev, {
+            role: 'model',
+            parts: [{ text }],
+            imageUrl,
+            actionSteps: actionStepsRef.current,
+            modifiedFiles: modifiedFilesRef.current,
+            isFinished: false,
+          }];
+        }
+        if (sessionId) {
+          getSession(sessionId).then(sess => {
+            if (sess) {
+              void saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
+            }
+          }).catch(() => {});
+        }
+        return updated;
+      });
+    },
+    onAction: (action: string) => {
+      setActionLog(action);
+      setActivityLogs(prev => [...prev, action]);
+    },
+    onRotateKey: (_keyId: string, cooldownSec: number) => {
+      setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${String(cooldownSec)}s cooldown).`);
+    },
+    onPreviewReady: handlePreviewReady,
+    onKeyInfo: (keyInfo: KeyMetadata) => {
+      setCurrentActiveKeyInfo(keyInfo);
+      setMessages(prev => {
+        const last = prev.at(-1);
+        if (last && last.role === 'model') {
+          return [...prev.slice(0, -1), { ...last, keyInfo }];
+        }
+        return prev;
+      });
+    },
+    onActionStep: (step: ActionStep) => {
+      upsertActionStep(step);
+    },
+    onFileModified: ({ filePath }: { filePath: string }) => {
+      recordModifiedFile(filePath);
+    },
+    onAskQuestion: (questionPayload: PendingQuestionPrompt) => {
+      setPendingQuestion(questionPayload);
+      setQuestionSubmitError(null);
+    },
+  });
+
+  const handleTurnStreamError = (err: unknown) => {
+    turnFailedRef.current = true;
+    const errName = thrownName(err);
+    const errMsg = thrownMessage(err);
+    if (errName === 'AbortError' || /aborted|AbortError/i.test(errMsg)) {
+      if (isPageUnloadingRef.current || detachOnlyAbortRef.current) {
+        return;
+      }
+      if (!turnAckedRef.current && pendingAckDraftRef.current && !userStoppedRef.current) {
+        const draft = pendingAckDraftRef.current;
+        pendingAckDraftRef.current = null;
+        setInput(cur => cur || draft);
+      }
+      setMessages(prev => {
+        const last = prev.at(-1);
+        if (last?.role === 'model') return prev;
+        return [...prev, { role: 'model', parts: [{ text: '⏹ Turn stopped.' }], isFinished: true }];
+      });
+      return;
+    }
+
+    if (!turnAckedRef.current && pendingAckDraftRef.current) {
+      const draft = pendingAckDraftRef.current;
+      pendingAckDraftRef.current = null;
+      setInput(cur => cur || draft);
+    }
+
+    const isExhausted = isRecord(err) && err.isExhausted === true;
+    const isRateLimit = !isExhausted && (errMsg.includes('429') || /rate limit|free-models-per-day|quota/i.test(errMsg));
+    const isAuthFailure = !isExhausted && (isRecord(err) && err.isAuthError === true) && !isRateLimit;
+
+    let replyText: string;
+    if (isExhausted) {
+      replyText = errMsg || "⚠️ সব API চেষ্টা ব্যর্থ হয়েছে — চেকপয়েন্ট সংরক্ষিত আছে।";
+      setError(replyText);
+    } else if (isRateLimit) {
+      replyText = errMsg || "ফ্রি মডেলের দৈনিক লিমিট (Rate Limit) পূর্ণ হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন অথবা 🔑 মেনুতে নতুন API কী যুক্ত করুন।";
+      setError(replyText);
+      setCooldown(30);
+    } else if (isAuthFailure || errMsg.includes('কার্যকর API Key') || errMsg.includes('UNAUTHENTICATED')) {
+      replyText = errMsg || "বৈধ API Key প্রয়োজন। অনুগ্রহ করে 🔑 API Keys মেনুতে আপনার Google AI Studio বা OpenRouter API Key যুক্ত করুন।";
+      setError(replyText);
+      setShowSecretsModal(true);
+    } else {
+      replyText = errMsg || "একটি সাময়িক সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
+      setError(replyText);
+    }
+    setMessages(prev => [...prev, {
+      role: 'model',
+      parts: [{ text: replyText }],
+      isError: true,
+      isFinished: true,
+    }]);
+  };
+
+  const finalizeTurnUI = (sessionId: string) => {
+    const wasDetachedOrUnloading = detachOnlyAbortRef.current || isPageUnloadingRef.current;
+    chatAbortRef.current = null;
+    currentTurnIdRef.current = null;
+    isSendingRef.current = false;
+    pendingAckDraftRef.current = null;
+    detachOnlyAbortRef.current = false;
+    setIsLoading(false);
+    setPendingQuestion(null);
+    setActionLog(null);
+
+    if (wasDetachedOrUnloading) {
+      return;
+    }
+
+    settleTeamStatuses(turnFailedRef.current);
+    void refreshRunningJob();
+    const succeeded = !turnFailedRef.current;
+    const settledSteps = normalizeSettledSteps(actionStepsRef.current, succeeded);
+    actionStepsRef.current = settledSteps;
+    setActionSteps(settledSteps);
+    const finalFiles = modifiedFilesRef.current;
+    const finalDuration = executionDurationRef.current || 1;
+    setMessages(prev => {
+      const last = prev.at(-1);
+      if (last && last.role === 'model') {
+        return [
+          ...prev.slice(0, -1),
+          {
+            ...last,
+            actionSteps: settledSteps,
+            modifiedFiles: finalFiles,
+            runDuration: finalDuration,
+            isFinished: true,
+          },
+        ];
+      }
+      return prev;
+    });
+    if (sessionId && sessionId === currentSessionIdRef.current) {
+      setMessages(finalMsgs => {
+        const extractedHtml = extractHtmlFromChatMessages(finalMsgs);
+        if (extractedHtml) {
+          setCurrentSessionHtml(extractedHtml);
+        }
+        getSession(sessionId).then(sess => {
+          if (sess) {
+            void saveSession({
+              ...sess,
+              messages: finalMsgs,
+              generatedHtml: extractedHtml || sess.generatedHtml,
+              updatedAt: Date.now(),
+            });
+          }
+        }).catch(() => {});
+        return finalMsgs;
+      });
+    }
+  };
+
+  async function syncAndAttachSessionTurn(sessionId: string, expectedSelectSeq?: number): Promise<void> {
+    const snapshot = await fetchTurnStatus(sessionId);
+    if (!snapshot) return;
+    if (expectedSelectSeq !== undefined && expectedSelectSeq !== sessionSelectSeqRef.current) return;
+    if (currentSessionIdRef.current && currentSessionIdRef.current !== sessionId) return;
+    if (isSendingRef.current) return;
+
+    if (snapshot.status !== 'running') {
+      const isSuccess = snapshot.status === 'done';
+      const settledSteps = normalizeSettledSteps(snapshot.actionSteps, isSuccess);
+      const files = (snapshot.doneFiles && snapshot.doneFiles.length > 0)
+        ? snapshot.doneFiles
+        : (snapshot.modifiedFiles ?? []);
+      actionStepsRef.current = settledSteps;
+      setActionSteps(settledSteps);
+      modifiedFilesRef.current = files;
+      setModifiedFiles(files);
+      if (snapshot.activityLogs) setActivityLogs(snapshot.activityLogs);
+      if (snapshot.teamStatuses) {
+        setTeamStatuses(snapshot.teamStatuses.map(t => ({
+          role: t.agent as AgentStatus['role'],
+          status: (t.status === 'working' ? (isSuccess ? 'done' : 'failed') : t.status) as AgentStatus['status'],
+          detail: t.detail,
+        })));
+      }
+      if (snapshot.usage) setLastUsage(asTurnUsage(snapshot.usage));
+      if (snapshot.keyInfo) setCurrentActiveKeyInfo(snapshot.keyInfo);
+      if (snapshot.previewUrl) handlePreviewReady(snapshot.previewUrl, undefined, sessionId);
+      setPendingQuestion(null);
+      setActionLog(null);
+      setIsLoading(false);
+      if ((snapshot.status === 'exhausted' || snapshot.status === 'error') && snapshot.finalError) {
+        setError(snapshot.finalError);
+      }
+
+      setMessages(prev => {
+        let updated = [...prev];
+        if (updated.length === 0 && snapshot.prompt) {
+          updated.push({ role: 'user', parts: [{ text: snapshot.prompt }] });
+        }
+        const last = updated.at(-1);
+        if (snapshot.status === 'done' && snapshot.committedText) {
+          if (last?.role === 'model' && (!last.isFinished || !last.parts[0]?.text)) {
+            updated = [...updated.slice(0, -1), {
+              ...last,
+              parts: [{ text: snapshot.committedText }],
+              imageUrl: snapshot.latestImageUrl || last.imageUrl,
+              actionSteps: settledSteps,
+              modifiedFiles: files,
+              keyInfo: snapshot.keyInfo || last.keyInfo,
+              isFinished: true,
+            }];
+          } else if (last?.role === 'user') {
+            updated = [...updated, {
+              role: 'model',
+              parts: [{ text: snapshot.committedText }],
+              imageUrl: snapshot.latestImageUrl,
+              actionSteps: settledSteps,
+              modifiedFiles: files,
+              keyInfo: snapshot.keyInfo,
+              isFinished: true,
+            }];
+          } else if (last?.role === 'model') {
+            updated = [...updated.slice(0, -1), {
+              ...last,
+              actionSteps: last.actionSteps?.length ? normalizeSettledSteps(last.actionSteps, true) : settledSteps,
+              modifiedFiles: last.modifiedFiles?.length ? last.modifiedFiles : files,
+              isFinished: true,
+            }];
+          }
+        } else if ((snapshot.status === 'exhausted' || snapshot.status === 'error') && snapshot.finalError) {
+          if (last?.role === 'model' && !last.isFinished) {
+            updated = [...updated.slice(0, -1), {
+              ...last,
+              parts: [{ text: snapshot.finalError }],
+              isError: true,
+              isFinished: true,
+              actionSteps: settledSteps,
+              modifiedFiles: files,
+            }];
+          } else if (!(last?.role === 'model' && last.isError && last.parts[0]?.text === snapshot.finalError)) {
+            updated = [...updated, {
+              role: 'model',
+              parts: [{ text: snapshot.finalError }],
+              isError: true,
+              isFinished: true,
+              actionSteps: settledSteps,
+              modifiedFiles: files,
+            }];
+          }
+        } else if (snapshot.status === 'cancelled' && last?.role === 'model' && !last.isFinished) {
+          updated = [...updated.slice(0, -1), {
+            ...last,
+            isFinished: true,
+            actionSteps: settledSteps,
+            modifiedFiles: files,
+          }];
+        }
+
+        if (sessionId === currentSessionIdRef.current) {
+          const extractedHtml = extractHtmlFromChatMessages(updated);
+          if (extractedHtml) setCurrentSessionHtml(extractedHtml);
+          getSession(sessionId).then(sess => {
+            if (sess) {
+              void saveSession({
+                ...sess,
+                messages: updated,
+                generatedHtml: extractedHtml || sess.generatedHtml,
+                updatedAt: Date.now(),
+              });
+            }
+          }).catch(() => {});
+        }
+        return updated;
+      });
+      return;
+    }
+
+    // Active running turn: hydrate live progress and re-attach SSE stream
+    isSendingRef.current = true;
+    turnAckedRef.current = true;
+    pendingAckDraftRef.current = null;
+    userStoppedRef.current = false;
+    detachOnlyAbortRef.current = false;
+    turnFailedRef.current = false;
+    currentTurnIdRef.current = snapshot.turnId;
+    lastStreamedTextRef.current = snapshot.committedText || '';
+    setIsLoading(true);
+    setError(null);
+    const files = (snapshot.doneFiles && snapshot.doneFiles.length > 0)
+      ? snapshot.doneFiles
+      : (snapshot.modifiedFiles ?? []);
+    actionStepsRef.current = snapshot.actionSteps ?? [];
+    setActionSteps(actionStepsRef.current);
+    modifiedFilesRef.current = files;
+    setModifiedFiles(files);
+    if (snapshot.activityLogs) setActivityLogs(snapshot.activityLogs);
+    setActionLog(snapshot.actionLog ?? 'Re-attached to running build...');
+    if (snapshot.keyInfo) setCurrentActiveKeyInfo(snapshot.keyInfo);
+    if (snapshot.teamStatuses) {
+      setTeamStatuses(snapshot.teamStatuses.map(t => ({
+        role: t.agent as AgentStatus['role'],
+        status: t.status as AgentStatus['status'],
+        detail: t.detail,
+      })));
+    }
+    if (snapshot.pendingQuestion) {
+      setPendingQuestion(snapshot.pendingQuestion);
+      setQuestionSubmitError(null);
+    }
+    if (snapshot.previewUrl) {
+      handlePreviewReady(snapshot.previewUrl, undefined, sessionId);
+    }
+    if (snapshot.committedText || snapshot.latestImageUrl || snapshot.prompt) {
+      setMessages(prev => {
+        const next = [...prev];
+        if (next.length === 0 && snapshot.prompt) {
+          next.push({ role: 'user', parts: [{ text: snapshot.prompt }] });
+        }
+        if (snapshot.committedText || snapshot.latestImageUrl) {
+          const last = next.at(-1);
+          if (last?.role === 'model' && !last.isFinished) {
+            next[next.length - 1] = {
+              ...last,
+              parts: [{ text: snapshot.committedText || last.parts[0]?.text || '' }],
+              imageUrl: snapshot.latestImageUrl || last.imageUrl,
+              actionSteps: actionStepsRef.current,
+              modifiedFiles: files,
+            };
+          } else if (last?.role === 'user') {
+            next.push({
+              role: 'model',
+              parts: [{ text: snapshot.committedText || '' }],
+              imageUrl: snapshot.latestImageUrl,
+              actionSteps: actionStepsRef.current,
+              modifiedFiles: files,
+              isFinished: false,
+            });
+          }
+        }
+        return next;
+      });
+    }
+
+    const attachController = new AbortController();
+    chatAbortRef.current = attachController;
+    const callbacks = createTurnStreamHandlers(sessionId);
+    try {
+      await attachToRunningTurn(
+        sessionId,
+        callbacks,
+        {
+          signal: attachController.signal,
+          onTurnStarted: (info) => {
+            currentTurnIdRef.current = info.turnId;
+          },
+          onUsage: (u: unknown) => { setLastUsage(asTurnUsage(u)); },
+          onAgentStatus: (st) => {
+            setTeamStatuses((prev) => {
+              const idx = prev.findIndex((x) => x.role === st.agent);
+              const next = { role: st.agent as AgentStatus['role'], status: st.status as AgentStatus['status'], detail: st.detail };
+              return idx >= 0 ? prev.map((x, i) => (i === idx ? next : x)) : [...prev, next];
+            });
+          },
+          onLiveBrowser: handleLiveBrowser,
+        },
+        snapshot.committedText || '',
+        snapshot.latestImageUrl,
+      );
+    } catch (err: unknown) {
+      handleTurnStreamError(err);
+    } finally {
+      finalizeTurnUI(sessionId);
+    }
+  }
+
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
@@ -867,6 +1335,18 @@ export default function App() {
     }
     if (!trimmed || cooldown > 0) { lastVoiceTurnRef.current = false; return; }
     isSendingRef.current = true;
+    turnAckedRef.current = false;
+    userStoppedRef.current = false;
+    detachOnlyAbortRef.current = false;
+    currentTurnIdRef.current = null;
+    // Keep the prompt persisted in localStorage until the server acknowledges with turn_started.
+    pendingAckDraftRef.current = textToSend;
+    try {
+      localStorage.setItem(UNSENT_DRAFT_KEY, textToSend);
+    } catch {
+      // ignore storage errors
+    }
+
     // Voice turn? Consumed here — the finally block closes over this
     // local, so a transcript typed mid-turn arms the NEXT turn only.
     const wasVoiceTurn = lastVoiceTurnRef.current;
@@ -901,6 +1381,7 @@ export default function App() {
       sessionId = newSessionId();
       const title = generateSessionTitle(textToSend);
       setCurrentSessionId(sessionId);
+      currentSessionIdRef.current = sessionId;
       setCurrentSessionTitle(title);
       saveSession({
         id: sessionId,
@@ -918,87 +1399,21 @@ export default function App() {
       }).catch(() => {});
     }
 
-    const upsertActionStep = (step: ActionStep) => {
-      const current = actionStepsRef.current;
-      const idx = current.findIndex(s => s.id === step.id);
-      const next = idx >= 0
-        ? current.map((s, i) => (i === idx ? { ...s, ...step } : s))
-        : [...current, step];
-      actionStepsRef.current = next;
-      setActionSteps(next);
-    };
-
-    const recordModifiedFile = (filePath: string) => {
-      const clean = filePath.replace(/^\/+/, '').trim();
-      if (!clean) return;
-      if (!modifiedFilesRef.current.includes(clean)) {
-        const next = [...modifiedFilesRef.current, clean];
-        modifiedFilesRef.current = next;
-        setModifiedFiles(next);
-      }
-    };
+    const callbacks = createTurnStreamHandlers(sessionId);
 
     try {
       const chatController = new AbortController();
       chatAbortRef.current = chatController;
       await chatWithAI(
         newMessages,
-        (text, imageUrl) => {
-          lastStreamedTextRef.current = text;
-          setMessages(prev => {
-            const last = prev.at(-1);
-            let updated: ChatMessage[];
-            if (last?.role === 'model') {
-              updated = [...prev.slice(0, -1), { 
-                ...last, 
-                parts: [{ text }], 
-                imageUrl: imageUrl || last.imageUrl,
-                actionSteps: actionStepsRef.current,
-                modifiedFiles: modifiedFilesRef.current,
-              }];
-            } else {
-              updated = [...prev, { 
-                role: 'model', 
-                parts: [{ text }], 
-                imageUrl,
-                actionSteps: actionStepsRef.current,
-                modifiedFiles: modifiedFilesRef.current,
-              }];
-            }
-            // Real-time update to IndexedDB
-            if (sessionId) {
-              getSession(sessionId).then(sess => {
-                if (sess) {
-                  void saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
-                }
-              }).catch(() => {});
-            }
-            return updated;
-          });
-        },
-        (action) => {
-          setActionLog(action);
-          setActivityLogs(prev => [...prev, action]);
-        },
+        callbacks.onUpdateText,
+        callbacks.onAction,
         activeMode,
-        (keyId, cooldownSec) => {
-          setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${String(cooldownSec)}s cooldown).`);
-        },
-        handlePreviewReady,
+        callbacks.onRotateKey,
+        callbacks.onPreviewReady,
         sessionId,
-        (keyInfo) => {
-          setCurrentActiveKeyInfo(keyInfo);
-          setMessages(prev => {
-            const last = prev.at(-1);
-            if (last && last.role === 'model') {
-              return [...prev.slice(0, -1), { ...last, keyInfo }];
-            }
-            return prev;
-          });
-        },
-        (step: ActionStep) => {
-          upsertActionStep(step);
-        },
+        callbacks.onKeyInfo,
+        callbacks.onActionStep,
         {
           selectedModel,
           developerPersona,
@@ -1011,6 +1426,16 @@ export default function App() {
           // STEP 13 (P1): "rebuild anyway" bypasses the build cache.
           bypassCache: options?.bypassCache,
           onCachedBuild: (info) => { setCachedBuild(info); },
+          onTurnStarted: (info) => {
+            turnAckedRef.current = true;
+            currentTurnIdRef.current = info.turnId;
+            pendingAckDraftRef.current = null;
+            try {
+              localStorage.removeItem(UNSENT_DRAFT_KEY);
+            } catch {
+              // ignore storage errors
+            }
+          },
           onUsage: (u: unknown) => { setLastUsage(asTurnUsage(u)); },
           onAgentStatus: (st) => {
             setTeamStatuses((prev) => {
@@ -1019,138 +1444,23 @@ export default function App() {
               return idx >= 0 ? prev.map((x, i) => (i === idx ? next : x)) : [...prev, next];
             });
           },
-          // Live Browser tab: stoppable stream + agent live-session events.
+          // Explicit Stop / Take over aborts this stream and invokes /api/gemini/cancel.
           signal: chatController.signal,
-          // Live browser tabs (max 4): the agent learns a tab the moment it
-          // opens/uses one — upsert by session id, activate it. A 5th tab
-          // cannot exist (the worker pool holds 4); guard anyway.
-          // handleLiveBrowser is shared with voice turns (VoiceCall's
-          // onLiveBrowser) — a spoken "open the browser" opens the tab
-          // exactly like this typed path.
           onLiveBrowser: handleLiveBrowser,
-          // Seed the turn with the tabs already open in the Browser tab so
-          // the agent can drive tabs the user opened.
           liveTabs: liveBrowserTabs,
           activeLiveTabId: activeLiveBrowserTabId ?? undefined,
         },
-        ({ filePath }) => {
-          recordModifiedFile(filePath);
-        },
-        (questionPayload) => {
-          setPendingQuestion(questionPayload);
-          setQuestionSubmitError(null);
-        }
+        callbacks.onFileModified,
+        callbacks.onAskQuestion,
       );
     } catch (err: unknown) {
-      // A failed or stopped turn never gets a spoken reply (see finally).
-      turnFailedRef.current = true;
-      // Stopped by the user (Stop button / Browser-tab Take over): not an
-      // error — no banner, no cooldown, no error bubble. If the turn was
-      // stopped before any model text streamed, leave a short note so the
-      // turn does not end in silence.
-      const errName = thrownName(err);
-      const errMsg = thrownMessage(err);
-      if (errName === 'AbortError' || /aborted|AbortError/i.test(errMsg)) {
-        setMessages(prev => {
-          const last = prev.at(-1);
-          if (last?.role === 'model') return prev;
-          return [...prev, { role: 'model', parts: [{ text: '⏹ Turn stopped.' }], isFinished: true }];
-        });
-      } else {
-      const isRateLimit = errMsg.includes('429') || /rate limit|free-models-per-day|quota/i.test(errMsg);
-      const isAuthFailure = (isRecord(err) && err.isAuthError === true) && !isRateLimit;
-
-      // One reply bubble per request: a failed request gets its OWN model
-      // bubble (isError), appended — never merged into the previous reply
-      // and never swallowed by the single error banner (live QA 2026-11-27:
-      // two failed requests collapsed into one display).
-      let replyText: string;
-      if (isRateLimit) {
-        replyText = errMsg || "ফ্রি মডেলের দৈনিক লিমিট (Rate Limit) পূর্ণ হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন অথবা 🔑 মেনুতে নতুন API কী যুক্ত করুন।";
-        setError(replyText);
-        setCooldown(30);
-      } else if (isAuthFailure || errMsg.includes('কার্যকর API Key') || errMsg.includes('UNAUTHENTICATED')) {
-        replyText = errMsg || "বৈধ API Key প্রয়োজন। অনুগ্রহ করে 🔑 API Keys মেনুতে আপনার Google AI Studio বা OpenRouter API Key যুক্ত করুন।";
-        setError(replyText);
-        setShowSecretsModal(true);
-      } else {
-        replyText = errMsg || "একটি সাময়িক সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
-        setError(replyText);
-      }
-      setMessages(prev => [...prev, {
-        role: 'model',
-        parts: [{ text: replyText }],
-        isError: true,
-        isFinished: true,
-      }]);
-      }
+      handleTurnStreamError(err);
     } finally {
-      chatAbortRef.current = null;
-      isSendingRef.current = false;
-      setIsLoading(false);
-      setPendingQuestion(null);
-      setActionLog(null);
-      // CLI-M2: turn over — settle any still-'working' team status
-      // (failed when the turn errored or was stopped).
-      settleTeamStatuses(turnFailedRef.current);
-      // A job queued by this turn may already be running — refresh now
-      // instead of waiting up to 5 s for the next poll, so the Stop
-      // button / Jobs tab never show a stale "nothing running".
-      void refreshRunningJob();
-      const finalSteps = actionStepsRef.current;
-      const finalFiles = modifiedFilesRef.current;
-      const finalDuration = executionDurationRef.current || 1;
-      // Persist real completed steps, modified files, and duration onto the model message
-      setMessages(prev => {
-        const last = prev.at(-1);
-        if (last && last.role === 'model') {
-          return [
-            ...prev.slice(0, -1),
-            {
-              ...last,
-              actionSteps: finalSteps,
-              modifiedFiles: finalFiles,
-              runDuration: finalDuration,
-              isFinished: true
-            }
-          ];
-        }
-        return prev;
-      });
-      // Final sync to IndexedDB & HTML auto-extraction check — only for
-      // the session this turn belongs to. If the user started a new chat
-      // or switched sessions mid-turn, the messages state now belongs to
-      // the new session; persisting them under the old sessionId would
-      // wipe that session's saved history.
-      if (sessionId && sessionId === currentSessionIdRef.current) {
-        setMessages(finalMsgs => {
-          const extractedHtml = extractHtmlFromChatMessages(finalMsgs);
-          if (extractedHtml) {
-            setCurrentSessionHtml(extractedHtml);
-          }
-          getSession(sessionId).then(sess => {
-            if (sess) {
-              void saveSession({ 
-                ...sess, 
-                messages: finalMsgs, 
-                generatedHtml: extractedHtml || sess.generatedHtml,
-                updatedAt: Date.now() 
-              });
-            }
-          }).catch(() => {});
-          return finalMsgs;
-        });
-      }
-      // Voice calling Slice A — auto-play the reply when this turn
-      // started by voice: the user spoke, so the reply is spoken back.
-      // Only on a clean finish (not an error bubble, not a stopped
-      // turn), only when not muted, only when the reply has anything
-      // speakable (code-only replies stay silent). The conversationId +
-      // userText let the server record the voice turn in per-chat memory
-      // (POST /api/voice/speak). Failures stay silent — the text reply
-      // is already on screen. The model reply sits right after the user
-      // message in newMessages, so its bubble index is newMessages.length.
+      const wasDetached = detachOnlyAbortRef.current || isPageUnloadingRef.current;
+      finalizeTurnUI(sessionId);
+      // Voice calling Slice A — auto-play the reply when this turn started by voice
       if (
+        !wasDetached &&
         wasVoiceTurn &&
         !voiceReplyMuted &&
         !turnFailedRef.current &&
@@ -1320,36 +1630,29 @@ export default function App() {
     // Dashboard) may not have reached the 5 s poll yet — without this the
     // UI would not know it exists and could not stop it.
     await refreshRunningJob();
-    // Stop any running turn/job FIRST: starting a new chat must never
-    // orphan work — the job would keep running server-side with no Stop
-    // button anywhere (the poll clears runningJob when the session id
-    // becomes null), and the stream would keep appending into the
-    // cleared chat. stopCurrentTurn aborts the stream and cancels the
-    // job; the poll clears runningJob only once the server confirms it.
-    if (isLoading || runningJobRef.current) stopCurrentTurn();
-    // R2 voice N1: a live call records into the OLD chat server-side
-    // while appendVoiceTurn's fresh closure reads the NEW session —
-    // end the call first (same pattern as handleSend's Send-as-Stop),
-    // so no turn can land in the wrong chat.
+    // Detach any open SSE viewer without killing background work when switching
+    // to a new chat; only explicit Stop/Take over cancels server turns.
+    if (chatAbortRef.current) {
+      detachOnlyAbortRef.current = true;
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    isSendingRef.current = false;
+    setIsLoading(false);
+    currentTurnIdRef.current = null;
     if (liveCallActive) liveCallControlRef.current?.end();
     setActionLog(null);
     setCurrentSessionId(null);
+    currentSessionIdRef.current = null;
     setCurrentSessionTitle('New Canvas');
     setCurrentSessionHtml(null);
     setCachedBuild(null);
-    // Fresh-session isolation (2026-12-02): a new chat starts with NO
-    // preview URL — the old code pointed it at the shared
-    // /projects/index.html, so the new chat's preview showed the previous
-    // session's site. The empty state shows until the first build sets a
-    // session-scoped preview URL.
     setPreviewUrl('');
     setMessages([]);
     setError(null);
     setActivityLogs([]);
     setActionSteps([]);
     setModifiedFiles([]);
-    // C-MED-4: a new chat must not inherit the old session's live tabs,
-    // pending question, usage, team status or attached image.
     setLiveBrowserTabs([]);
     setActiveLiveBrowserTabId(null);
     setPendingQuestion(null);
@@ -1364,19 +1667,17 @@ export default function App() {
     // CLI-M1: stamp this switch — a slow getSession resolving after a
     // newer switch must be ignored (checked after the await below).
     const selectSeq = ++sessionSelectSeqRef.current;
-    // Same as New Chat: never switch away while work runs — refresh the
-    // job list first (a just-queued job may not have reached the poll),
-    // then stop the turn/job so it does not keep running under the old
-    // session with no way to stop it. Re-selecting the current session
-    // is a no-op.
     if (id !== currentSessionId) {
-      await refreshRunningJob();
-      if (isLoading || runningJobRef.current) stopCurrentTurn();
-      // R2 voice N1: same split-brain as New Chat — a live call records
-      // into the OLD chat server-side while appendVoiceTurn's fresh
-      // closure reads the NEW session. End the call first (same pattern
-      // as handleSend's Send-as-Stop) so no turn can land in the wrong
-      // chat.
+      // Detach our SSE listener cleanly without cancelling the server turn;
+      // returning to that session re-attaches live progress automatically.
+      if (chatAbortRef.current) {
+        detachOnlyAbortRef.current = true;
+        chatAbortRef.current.abort();
+        chatAbortRef.current = null;
+      }
+      isSendingRef.current = false;
+      setIsLoading(false);
+      currentTurnIdRef.current = null;
       if (liveCallActive) liveCallControlRef.current?.end();
     }
     try {
@@ -1386,6 +1687,7 @@ export default function App() {
       if (selectSeq !== sessionSelectSeqRef.current) return;
       if (session) {
         setCurrentSessionId(session.id);
+        currentSessionIdRef.current = session.id;
         const sessionMessages = toChatMessages(session.messages);
         setCurrentSessionTitle(session.title || 'Live Canvas');
         setMessages(sessionMessages);
@@ -1408,9 +1710,6 @@ export default function App() {
         const sessionUrl = session.previewUrl || `/projects/${session.id}/index.html`;
         setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${String(Date.now())}`);
         setPreviewKey(k => k + 1);
-        // C-MED-4: switching sessions must not carry the old session's
-        // live tabs, pending question, usage, team status or attached
-        // image into the new one.
         setLiveBrowserTabs([]);
         setActiveLiveBrowserTabId(null);
         setPendingQuestion(null);
@@ -1418,6 +1717,7 @@ export default function App() {
         setLastUsage(null);
         setTeamStatuses([]);
         setAttachedImage(null);
+        void syncAndAttachSessionTurn(session.id, selectSeq);
       }
     } catch (err) {
       console.warn("Failed to switch session:", err);

@@ -1,0 +1,877 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { scrubKeyMaterial } from './keyScrub.ts';
+import { ownerMatches } from './sessionOwnership.ts';
+
+export type TurnStatus = 'running' | 'done' | 'exhausted' | 'error' | 'cancelled';
+
+export interface FailedApiAttempt {
+  keyId?: string;
+  keyName: string;
+  provider: string;
+  model: string;
+  reason: string;
+  statusCode?: number;
+  timestamp: number;
+}
+
+export interface TurnActionStep {
+  id: string;
+  kind: string;
+  label: string;
+  detail?: string;
+  details?: string;
+  output?: string;
+  status: 'running' | 'done' | 'error';
+  toolName?: string;
+  filePath?: string;
+  durationSec?: number;
+  isError?: boolean;
+  timestamp: number;
+}
+
+export interface TurnTeamStatus {
+  agent: string;
+  status: string;
+  detail?: string;
+}
+
+export interface TurnQuestionItem {
+  question: string;
+  options: string[];
+  is_multi_select?: boolean;
+}
+
+export interface TurnPendingQuestion {
+  questionId: string;
+  questions: TurnQuestionItem[];
+}
+
+export interface PersistedOpenAIMessageSummary {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_call_id?: string;
+}
+
+export interface TurnCheckpointSnapshot {
+  roundsCompleted: number;
+  mutatedFiles: string[];
+  didMutateFiles: boolean;
+  calledAnyTool: boolean;
+  planCompleted: boolean;
+  skillsRead: string[];
+  repairRounds: number;
+  repairOutputTokens: number;
+  turnStartedAtMs: number;
+  verificationDone: boolean;
+  continuationNudges: number;
+  reviewed: boolean;
+  geminiLastToolResults?: string;
+  geminiHasProgress?: boolean;
+  openAiTailMessages?: PersistedOpenAIMessageSummary[];
+}
+
+export interface PersistedTurnRecord {
+  turnId: string;
+  sessionId: string;
+  ownerKey: string;
+  jobId?: string;
+  mode: string;
+  prompt: string;
+  selectedModel?: string;
+  preferredProvider?: string;
+  developerPersona?: string;
+  customSystemInstruction?: string;
+  outputFormat?: 'auto' | 'markdown' | 'json';
+  multiAgent?: boolean;
+  coderEngine?: string;
+  origin?: string;
+  preferOnlyCustomKeys?: boolean;
+  stickyKeyId?: string | null;
+  status: TurnStatus;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  actionSteps: TurnActionStep[];
+  activityLogs: string[];
+  actionLog: string | null;
+  modifiedFiles: string[];
+  committedText: string;
+  latestImageUrl?: string;
+  previewUrl?: string;
+  keyInfo?: Record<string, unknown>;
+  teamStatuses: TurnTeamStatus[];
+  pendingQuestion: TurnPendingQuestion | null;
+  usage?: unknown;
+  failedApis: FailedApiAttempt[];
+  doneFiles: string[];
+  pendingFiles: string[];
+  failedFiles: string[];
+  finalError?: string;
+  isAuthError?: boolean;
+  isExhausted?: boolean;
+  terminalEvent?: Record<string, unknown>;
+  checkpoint?: TurnCheckpointSnapshot;
+}
+
+export interface SseResponseLike {
+  setHeader(name: string, value: string): unknown;
+  on(event: string, listener: () => void): unknown;
+  once(event: string, listener: () => void): unknown;
+  write(chunk: string): unknown;
+  end(): unknown;
+}
+
+interface TurnSubscriber {
+  id: string;
+  res: SseResponseLike;
+  heartbeat: ReturnType<typeof setInterval>;
+  closed: boolean;
+}
+
+export interface ActiveTurn {
+  record: PersistedTurnRecord;
+  subscribers: Set<TurnSubscriber>;
+  checkpointDirty: boolean;
+  saveTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const MAX_RECENT_TURNS = 50;
+const MAX_ACTIVITY_LOGS = 200;
+const MAX_ACTION_STEPS = 250;
+
+const activeTurnsById = new Map<string, ActiveTurn>();
+const latestTurnBySession = new Map<string, ActiveTurn>();
+const recentFinalizedBySession = new Map<string, PersistedTurnRecord>();
+const writeQueues = new Map<string, Promise<void>>();
+
+export function getCheckpointsDir(): string {
+  return process.env.NEXUS_TURN_CHECKPOINTS_DIR
+    ? path.resolve(process.env.NEXUS_TURN_CHECKPOINTS_DIR)
+    : path.resolve(process.cwd(), 'data', 'turn-checkpoints');
+}
+
+export function sanitizeCheckpointSessionId(sessionId: string): string {
+  const clean = (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  return clean || 'default';
+}
+
+function resolveCheckpointPath(sessionId: string): string {
+  const baseDir = getCheckpointsDir();
+  const safeName = `${sanitizeCheckpointSessionId(sessionId)}.json`;
+  const target = path.resolve(baseDir, safeName);
+  const baseWithSep = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+  if (!target.startsWith(baseWithSep)) {
+    throw new Error('Invalid checkpoint path');
+  }
+  return target;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null;
+}
+
+function scrubText(v: unknown, maxLen = 4000): string {
+  if (typeof v !== 'string') return '';
+  return scrubKeyMaterial(v).slice(0, maxLen);
+}
+
+function scrubOptionalText(v: unknown, maxLen = 4000): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const cleaned = scrubKeyMaterial(v);
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord {
+  return {
+    ...record,
+    prompt: scrubText(record.prompt, 8000),
+    actionLog: record.actionLog ? scrubText(record.actionLog, 1000) : null,
+    activityLogs: record.activityLogs.slice(-MAX_ACTIVITY_LOGS).map((l) => scrubText(l, 1000)),
+    actionSteps: record.actionSteps.slice(-MAX_ACTION_STEPS).map((s) => ({
+      ...s,
+      label: scrubText(s.label, 300),
+      detail: scrubOptionalText(s.detail, 1000),
+      details: scrubOptionalText(s.details, 1000),
+      output: scrubOptionalText(s.output, 2000),
+    })),
+    modifiedFiles: [...record.modifiedFiles].slice(0, 200),
+    committedText: scrubText(record.committedText, 40000),
+    failedApis: record.failedApis.slice(-50).map((f) => ({
+      ...f,
+      keyName: scrubText(f.keyName, 120),
+      reason: scrubText(f.reason, 400),
+    })),
+    doneFiles: [...record.doneFiles].slice(0, 200),
+    pendingFiles: [...record.pendingFiles].slice(0, 200),
+    failedFiles: [...record.failedFiles].slice(0, 200),
+    finalError: scrubOptionalText(record.finalError, 2000),
+    terminalEvent: record.terminalEvent
+      ? {
+          ...record.terminalEvent,
+          ...(typeof record.terminalEvent.error === 'string'
+            ? { error: scrubText(record.terminalEvent.error, 2000) }
+            : {}),
+          ...(typeof record.terminalEvent.fullText === 'string'
+            ? { fullText: scrubText(record.terminalEvent.fullText, 40000) }
+            : {}),
+        }
+      : undefined,
+    checkpoint: record.checkpoint
+      ? {
+          ...record.checkpoint,
+          geminiLastToolResults: scrubOptionalText(record.checkpoint.geminiLastToolResults, 1200),
+          openAiTailMessages: record.checkpoint.openAiTailMessages
+            ? record.checkpoint.openAiTailMessages.slice(-16).map((m) => ({
+                role: m.role,
+                content: m.content === null ? null : scrubText(m.content, 2000),
+                ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+              }))
+            : undefined,
+        }
+      : undefined,
+  };
+}
+
+function enqueueDiskWrite(sessionId: string, fn: () => Promise<void>): Promise<void> {
+  const safeId = sanitizeCheckpointSessionId(sessionId);
+  const prev = writeQueues.get(safeId) ?? Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (writeQueues.get(safeId) === next) {
+      writeQueues.delete(safeId);
+    }
+  });
+  writeQueues.set(safeId, next);
+  return next;
+}
+
+export async function saveTurnCheckpoint(record: PersistedTurnRecord): Promise<void> {
+  const safeSession = sanitizeCheckpointSessionId(record.sessionId);
+  const sanitized = sanitizeRecordForDisk({
+    ...record,
+    updatedAt: Date.now(),
+  });
+  await enqueueDiskWrite(safeSession, async () => {
+    const target = resolveCheckpointPath(safeSession);
+    const dir = path.dirname(target);
+    await fs.mkdir(dir, { recursive: true });
+    const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(sanitized, null, 2), 'utf-8');
+    await fs.rename(tmpPath, target);
+  }).catch((err) => {
+    console.warn(`[turnState] Failed to persist checkpoint for ${safeSession}:`, err);
+  });
+}
+
+export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTurnRecord | null> {
+  if (!sessionId) return null;
+  try {
+    const target = resolveCheckpointPath(sessionId);
+    const raw = await fs.readFile(target, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || typeof parsed.turnId !== 'string' || typeof parsed.sessionId !== 'string') {
+      return null;
+    }
+    return parsed as unknown as PersistedTurnRecord;
+  } catch {
+    return null;
+  }
+}
+
+export async function listInterruptedTurnCheckpoints(): Promise<PersistedTurnRecord[]> {
+  const dir = getCheckpointsDir();
+  try {
+    const files = await fs.readdir(dir);
+    const results: PersistedTurnRecord[] = [];
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const target = path.resolve(dir, file);
+      const baseWithSep = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+      if (!target.startsWith(baseWithSep)) continue;
+      try {
+        const raw = await fs.readFile(target, 'utf-8');
+        const parsed: unknown = JSON.parse(raw);
+        if (
+          isRecord(parsed) &&
+          typeof parsed.turnId === 'string' &&
+          typeof parsed.sessionId === 'string' &&
+          parsed.status === 'running'
+        ) {
+          results.push(parsed as unknown as PersistedTurnRecord);
+        }
+      } catch {
+        // Ignore corrupted individual files
+      }
+    }
+    return results.sort((a, b) => a.startedAt - b.startedAt);
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteTurnCheckpoint(sessionId: string): Promise<void> {
+  if (!sessionId) return;
+  const safe = sanitizeCheckpointSessionId(sessionId);
+  recentFinalizedBySession.delete(safe);
+  await enqueueDiskWrite(safe, async () => {
+    try {
+      await fs.unlink(resolveCheckpointPath(safe));
+    } catch {
+      // ignore ENOENT
+    }
+  });
+}
+
+export function createActiveTurn(params: {
+  sessionId: string;
+  ownerKey: string;
+  jobId?: string;
+  mode: string;
+  prompt: string;
+  selectedModel?: string;
+  preferredProvider?: string;
+  developerPersona?: string;
+  customSystemInstruction?: string;
+  outputFormat?: 'auto' | 'markdown' | 'json';
+  multiAgent?: boolean;
+  coderEngine?: string;
+  origin?: string;
+  preferOnlyCustomKeys?: boolean;
+  stickyKeyId?: string | null;
+  turnId?: string;
+  initialFailedApis?: FailedApiAttempt[];
+  initialModifiedFiles?: string[];
+  initialActionSteps?: TurnActionStep[];
+  initialActivityLogs?: string[];
+  initialCommittedText?: string;
+}): ActiveTurn {
+  const safeSession = sanitizeCheckpointSessionId(params.sessionId || 'default');
+  const now = Date.now();
+  const turnId = params.turnId || `turn_${crypto.randomUUID().replace(/-/g, '')}`;
+  const record: PersistedTurnRecord = {
+    turnId,
+    sessionId: params.sessionId || 'default',
+    ownerKey: params.ownerKey || 'legacy',
+    jobId: params.jobId,
+    mode: params.mode || 'general',
+    prompt: scrubText(params.prompt, 8000),
+    selectedModel: params.selectedModel,
+    preferredProvider: params.preferredProvider,
+    developerPersona: params.developerPersona,
+    customSystemInstruction: params.customSystemInstruction,
+    outputFormat: params.outputFormat,
+    multiAgent: params.multiAgent,
+    coderEngine: params.coderEngine,
+    origin: params.origin,
+    preferOnlyCustomKeys: params.preferOnlyCustomKeys,
+    stickyKeyId: params.stickyKeyId,
+    status: 'running',
+    startedAt: now,
+    updatedAt: now,
+    actionSteps: params.initialActionSteps ? [...params.initialActionSteps] : [],
+    activityLogs: params.initialActivityLogs ? [...params.initialActivityLogs] : [],
+    actionLog: params.initialActivityLogs?.at(-1) ?? null,
+    modifiedFiles: params.initialModifiedFiles ? [...params.initialModifiedFiles] : [],
+    committedText: params.initialCommittedText || '',
+    teamStatuses: [],
+    pendingQuestion: null,
+    failedApis: params.initialFailedApis ? [...params.initialFailedApis] : [],
+    doneFiles: params.initialModifiedFiles ? [...params.initialModifiedFiles] : [],
+    pendingFiles: [],
+    failedFiles: [],
+  };
+  const turn: ActiveTurn = {
+    record,
+    subscribers: new Set(),
+    checkpointDirty: true,
+    saveTimer: null,
+  };
+  activeTurnsById.set(turnId, turn);
+  if (params.sessionId) {
+    latestTurnBySession.set(safeSession, turn);
+  }
+  return turn;
+}
+
+export function getActiveTurnForSession(sessionId: string): ActiveTurn | null {
+  if (!sessionId) return null;
+  const safe = sanitizeCheckpointSessionId(sessionId);
+  const turn = latestTurnBySession.get(safe);
+  if (!turn || turn.record.status !== 'running') return null;
+  return turn;
+}
+
+export function getTurnById(turnId: string): ActiveTurn | null {
+  return activeTurnsById.get(turnId) ?? null;
+}
+
+export async function getTurnRecordForSession(
+  sessionId: string,
+  callerOwnerKey?: string,
+): Promise<PersistedTurnRecord | null> {
+  if (!sessionId) return null;
+  const safe = sanitizeCheckpointSessionId(sessionId);
+  const active = latestTurnBySession.get(safe);
+  if (active) {
+    if (callerOwnerKey !== undefined && !ownerMatches(active.record.ownerKey, callerOwnerKey)) {
+      return null;
+    }
+    return sanitizeRecordForDisk(active.record);
+  }
+  const recent = recentFinalizedBySession.get(safe);
+  if (recent) {
+    if (callerOwnerKey !== undefined && !ownerMatches(recent.ownerKey, callerOwnerKey)) {
+      return null;
+    }
+    return recent;
+  }
+  const disk = await loadTurnCheckpoint(sessionId);
+  if (!disk) return null;
+  if (callerOwnerKey !== undefined && !ownerMatches(disk.ownerKey, callerOwnerKey)) {
+    return null;
+  }
+  return disk;
+}
+
+function scheduleTurnSave(turn: ActiveTurn, immediate = false): void {
+  turn.checkpointDirty = true;
+  if (immediate) {
+    if (turn.saveTimer) {
+      clearTimeout(turn.saveTimer);
+      turn.saveTimer = null;
+    }
+    turn.checkpointDirty = false;
+    void saveTurnCheckpoint(turn.record);
+    return;
+  }
+  if (turn.saveTimer) return;
+  turn.saveTimer = setTimeout(() => {
+    turn.saveTimer = null;
+    if (turn.checkpointDirty) {
+      turn.checkpointDirty = false;
+      void saveTurnCheckpoint(turn.record);
+    }
+  }, 400);
+  turn.saveTimer.unref();
+}
+
+export function syncTurnCheckpointData(turn: ActiveTurn, data: TurnCheckpointSnapshot): void {
+  turn.record.checkpoint = {
+    ...data,
+    mutatedFiles: [...data.mutatedFiles],
+    skillsRead: [...data.skillsRead],
+  };
+  for (const f of data.mutatedFiles) {
+    const clean = f.replace(/^\/+/, '').trim();
+    if (clean && !turn.record.doneFiles.includes(clean)) {
+      turn.record.doneFiles.push(clean);
+    }
+  }
+  scheduleTurnSave(turn, false);
+}
+
+export function recordTurnFailedApi(turn: ActiveTurn, attempt: FailedApiAttempt): void {
+  turn.record.failedApis.push({
+    ...attempt,
+    keyName: scrubText(attempt.keyName, 120),
+    reason: scrubText(attempt.reason, 400),
+  });
+  scheduleTurnSave(turn, false);
+}
+
+export function recordTurnFailedFile(turn: ActiveTurn, filePath: string): void {
+  const clean = (filePath || '').replace(/^\/+/, '').trim();
+  if (clean && !turn.record.failedFiles.includes(clean)) {
+    turn.record.failedFiles.push(clean);
+    scheduleTurnSave(turn, false);
+  }
+}
+
+export function clearPendingQuestionFromTurn(sessionId: string | undefined, questionId?: string): void {
+  if (!sessionId) return;
+  const safe = sanitizeCheckpointSessionId(sessionId);
+  const turn = latestTurnBySession.get(safe);
+  if (!turn || !turn.record.pendingQuestion) return;
+  if (!questionId || turn.record.pendingQuestion.questionId === questionId) {
+    turn.record.pendingQuestion = null;
+    scheduleTurnSave(turn, true);
+  }
+}
+
+function writeSseChunk(res: SseResponseLike, data: Record<string, unknown>): boolean {
+  try {
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): void {
+  const rec = turn.record;
+  rec.updatedAt = Date.now();
+  let importantUpdate = false;
+
+  switch (data.type) {
+    case 'text':
+      if (typeof data.text === 'string') {
+        rec.committedText = scrubText(data.text, 40000);
+      }
+      break;
+    case 'image':
+      if (typeof data.imageUrl === 'string') {
+        rec.latestImageUrl = data.imageUrl;
+      }
+      break;
+    case 'action':
+      if (typeof data.action === 'string' && data.action) {
+        const cleanedAction = scrubText(data.action, 1000);
+        rec.actionLog = cleanedAction;
+        rec.activityLogs.push(cleanedAction);
+        if (rec.activityLogs.length > MAX_ACTIVITY_LOGS) {
+          rec.activityLogs = rec.activityLogs.slice(-MAX_ACTIVITY_LOGS);
+        }
+      }
+      break;
+    case 'action_step':
+      if (isRecord(data.step)) {
+        const s = data.step;
+        const stepId = typeof s.id === 'string' ? s.id : `step_${String(Date.now())}`;
+        const step: TurnActionStep = {
+          id: stepId,
+          kind: typeof s.kind === 'string' ? s.kind : 'command',
+          label: scrubText(typeof s.label === 'string' ? s.label : 'Step', 300),
+          detail: scrubOptionalText(s.detail, 1000),
+          details: scrubOptionalText(s.details ?? s.detail, 1000),
+          output: scrubOptionalText(s.output, 2000),
+          status: s.status === 'running' || s.status === 'error' ? s.status : 'done',
+          toolName: typeof s.toolName === 'string' ? s.toolName : undefined,
+          filePath: typeof s.filePath === 'string' ? s.filePath : undefined,
+          durationSec: typeof s.durationSec === 'number' ? s.durationSec : undefined,
+          isError: typeof s.isError === 'boolean' ? s.isError : undefined,
+          timestamp: typeof s.timestamp === 'number' ? s.timestamp : Date.now(),
+        };
+        const idx = rec.actionSteps.findIndex((x) => x.id === stepId);
+        if (idx >= 0) {
+          rec.actionSteps[idx] = { ...rec.actionSteps[idx], ...step };
+        } else {
+          rec.actionSteps.push(step);
+          if (rec.actionSteps.length > MAX_ACTION_STEPS) {
+            rec.actionSteps = rec.actionSteps.slice(-MAX_ACTION_STEPS);
+          }
+        }
+        importantUpdate = true;
+      }
+      break;
+    case 'file_modified':
+      if (typeof data.filePath === 'string' && data.filePath) {
+        const clean = data.filePath.replace(/^\/+/, '').trim();
+        if (clean) {
+          if (!rec.modifiedFiles.includes(clean)) rec.modifiedFiles.push(clean);
+          if (!rec.doneFiles.includes(clean)) rec.doneFiles.push(clean);
+          importantUpdate = true;
+        }
+      }
+      break;
+    case 'preview_ready':
+      if (typeof data.url === 'string' && data.url) {
+        rec.previewUrl = data.url;
+        importantUpdate = true;
+      }
+      break;
+    case 'key_info':
+      if (isRecord(data.keyInfo)) {
+        rec.keyInfo = { ...data.keyInfo };
+      }
+      break;
+    case 'key_active':
+      rec.keyInfo = {
+        keyId: typeof data.keyId === 'string' ? data.keyId : undefined,
+        keyName: typeof data.keyName === 'string' ? data.keyName : undefined,
+        model: typeof data.model === 'string' ? data.model : undefined,
+        provider: typeof data.provider === 'string' ? data.provider : undefined,
+        isCustomKey: typeof data.isCustomKey === 'boolean' ? data.isCustomKey : undefined,
+      };
+      break;
+    case 'agent_status':
+      if (typeof data.agent === 'string' && data.agent) {
+        const item: TurnTeamStatus = {
+          agent: data.agent,
+          status: typeof data.status === 'string' ? data.status : '',
+          detail: typeof data.detail === 'string' ? scrubText(data.detail, 300) : undefined,
+        };
+        const idx = rec.teamStatuses.findIndex((t) => t.agent === item.agent);
+        if (idx >= 0) rec.teamStatuses[idx] = item;
+        else rec.teamStatuses.push(item);
+      }
+      break;
+    case 'ask_question':
+      if (typeof data.questionId === 'string' && Array.isArray(data.questions)) {
+        rec.pendingQuestion = {
+          questionId: data.questionId,
+          questions: data.questions as TurnQuestionItem[],
+        };
+        importantUpdate = true;
+      }
+      break;
+    case 'usage':
+    case 'usage_summary':
+      if (data.usage !== undefined) {
+        rec.usage = data.usage;
+      }
+      break;
+    case 'done':
+      rec.terminalEvent = { ...data };
+      if (typeof data.fullText === 'string' && data.fullText) {
+        rec.committedText = scrubText(data.fullText, 40000);
+      }
+      importantUpdate = true;
+      break;
+    case 'error':
+      rec.terminalEvent = { ...data };
+      if (typeof data.error === 'string') {
+        rec.finalError = scrubText(data.error, 2000);
+      }
+      rec.isAuthError = Boolean(data.isAuthError);
+      rec.isExhausted = Boolean(data.isExhausted);
+      importantUpdate = true;
+      break;
+  }
+
+  for (const sub of [...turn.subscribers]) {
+    if (sub.closed) {
+      turn.subscribers.delete(sub);
+      continue;
+    }
+    const ok = writeSseChunk(sub.res, data);
+    if (!ok) {
+      sub.closed = true;
+      clearInterval(sub.heartbeat);
+      turn.subscribers.delete(sub);
+    }
+  }
+
+  scheduleTurnSave(turn, importantUpdate);
+}
+
+export function attachTurnSubscriber(
+  turn: ActiveTurn,
+  res: SseResponseLike,
+  options?: { replayState?: boolean },
+): () => void {
+  try {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+  } catch {
+    // ignore if headers already set
+  }
+
+  const subId = `sub_${crypto.randomBytes(6).toString('hex')}`;
+  const heartbeat = setInterval(() => {
+    if (sub.closed) return;
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      cleanup();
+    }
+  }, 15000);
+  heartbeat.unref();
+
+  const sub: TurnSubscriber = {
+    id: subId,
+    res,
+    heartbeat,
+    closed: false,
+  };
+
+  const cleanup = () => {
+    if (sub.closed) return;
+    sub.closed = true;
+    clearInterval(sub.heartbeat);
+    turn.subscribers.delete(sub);
+  };
+
+  if (typeof res.on === 'function') {
+    res.on('close', cleanup);
+    res.on('finish', cleanup);
+  }
+
+  turn.subscribers.add(sub);
+
+  writeSseChunk(res, {
+    type: 'turn_started',
+    turnId: turn.record.turnId,
+    sessionId: turn.record.sessionId,
+    status: turn.record.status,
+  });
+
+  if (options?.replayState) {
+    replaySnapshotToResponse(turn.record, res);
+    if (turn.record.status !== 'running') {
+      cleanup();
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+      return cleanup;
+    }
+  }
+
+  return cleanup;
+}
+
+export function replaySnapshotToResponse(rec: PersistedTurnRecord, res: SseResponseLike): void {
+  if (rec.keyInfo) {
+    writeSseChunk(res, { type: 'key_info', keyInfo: rec.keyInfo });
+  }
+  for (const st of rec.teamStatuses) {
+    writeSseChunk(res, { type: 'agent_status', agent: st.agent, status: st.status, detail: st.detail });
+  }
+  for (const step of rec.actionSteps) {
+    writeSseChunk(res, { type: 'action_step', step });
+  }
+  for (const filePath of rec.modifiedFiles) {
+    writeSseChunk(res, { type: 'file_modified', filePath, action: 'modified' });
+  }
+  for (const action of rec.activityLogs.slice(-120)) {
+    writeSseChunk(res, { type: 'action', action });
+  }
+  if (rec.committedText) {
+    writeSseChunk(res, { type: 'text', text: rec.committedText });
+  }
+  if (rec.latestImageUrl) {
+    writeSseChunk(res, { type: 'image', imageUrl: rec.latestImageUrl });
+  }
+  if (rec.previewUrl) {
+    writeSseChunk(res, { type: 'preview_ready', url: rec.previewUrl, sessionId: rec.sessionId, timestamp: rec.updatedAt });
+  }
+  if (rec.status === 'running' && rec.pendingQuestion) {
+    writeSseChunk(res, {
+      type: 'ask_question',
+      questionId: rec.pendingQuestion.questionId,
+      questions: rec.pendingQuestion.questions,
+    });
+  }
+  if (rec.status !== 'running') {
+    if (rec.usage) {
+      writeSseChunk(res, { type: 'usage_summary', usage: rec.usage });
+    }
+    if (rec.terminalEvent) {
+      writeSseChunk(res, rec.terminalEvent);
+    } else if (rec.status === 'done' || rec.status === 'cancelled') {
+      writeSseChunk(res, { type: 'done', fullText: rec.committedText || (rec.status === 'cancelled' ? '⏹ Turn stopped.' : '') });
+    } else {
+      writeSseChunk(res, {
+        type: 'error',
+        error: rec.finalError || 'Turn did not complete.',
+        isAuthError: Boolean(rec.isAuthError),
+        isExhausted: Boolean(rec.isExhausted),
+      });
+    }
+  }
+}
+
+export function streamPersistedTurnSnapshot(rec: PersistedTurnRecord, res: SseResponseLike): void {
+  try {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+  } catch {
+    // ignore
+  }
+  writeSseChunk(res, {
+    type: 'turn_started',
+    turnId: rec.turnId,
+    sessionId: rec.sessionId,
+    status: rec.status,
+  });
+  replaySnapshotToResponse(rec, res);
+  try {
+    res.end();
+  } catch {
+    // ignore
+  }
+}
+
+export async function finalizeActiveTurn(
+  turn: ActiveTurn,
+  outcome: {
+    status: Exclude<TurnStatus, 'running'>;
+    doneFiles?: string[];
+    pendingFiles?: string[];
+    failedFiles?: string[];
+    finalError?: string;
+    isAuthError?: boolean;
+    isExhausted?: boolean;
+  },
+): Promise<void> {
+  if (turn.saveTimer) {
+    clearTimeout(turn.saveTimer);
+    turn.saveTimer = null;
+  }
+  const rec = turn.record;
+  rec.status = outcome.status;
+  rec.finishedAt = Date.now();
+  rec.updatedAt = rec.finishedAt;
+  rec.pendingQuestion = null;
+
+  const isSuccess = outcome.status === 'done';
+  // Ensure no phantom 'running' / 'working' indicators persist after turn ends
+  rec.actionSteps = rec.actionSteps.map((s) =>
+    s.status === 'running'
+      ? { ...s, status: isSuccess ? 'done' : 'error', isError: !isSuccess }
+      : s,
+  );
+  rec.teamStatuses = rec.teamStatuses.map((t) =>
+    t.status === 'working'
+      ? { ...t, status: isSuccess ? 'done' : 'failed' }
+      : t,
+  );
+
+  if (outcome.doneFiles) rec.doneFiles = [...new Set(outcome.doneFiles)];
+  if (outcome.pendingFiles) rec.pendingFiles = [...new Set(outcome.pendingFiles)];
+  if (outcome.failedFiles) rec.failedFiles = [...new Set(outcome.failedFiles)];
+  if (outcome.finalError !== undefined) rec.finalError = scrubText(outcome.finalError, 2000);
+  if (outcome.isAuthError !== undefined) rec.isAuthError = outcome.isAuthError;
+  if (outcome.isExhausted !== undefined) rec.isExhausted = outcome.isExhausted;
+
+  const sanitized = sanitizeRecordForDisk(rec);
+  const safeSession = sanitizeCheckpointSessionId(rec.sessionId);
+  recentFinalizedBySession.set(safeSession, sanitized);
+  if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
+    const oldest = recentFinalizedBySession.keys().next().value;
+    if (oldest !== undefined) recentFinalizedBySession.delete(oldest);
+  }
+  activeTurnsById.delete(rec.turnId);
+  if (latestTurnBySession.get(safeSession) === turn) {
+    latestTurnBySession.delete(safeSession);
+  }
+
+  await saveTurnCheckpoint(sanitized);
+
+  for (const sub of [...turn.subscribers]) {
+    if (!sub.closed) {
+      sub.closed = true;
+      clearInterval(sub.heartbeat);
+      try {
+        sub.res.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  turn.subscribers.clear();
+}
+
+export function listActiveTurnsForOwner(callerOwnerKey: string): PersistedTurnRecord[] {
+  const result: PersistedTurnRecord[] = [];
+  for (const turn of activeTurnsById.values()) {
+    if (turn.record.status === 'running' && ownerMatches(turn.record.ownerKey, callerOwnerKey)) {
+      result.push(sanitizeRecordForDisk(turn.record));
+    }
+  }
+  return result;
+}

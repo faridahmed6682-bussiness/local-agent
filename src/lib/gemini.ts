@@ -19,6 +19,35 @@ export interface AskQuestionItem {
   is_multi_select?: boolean;
 }
 
+export interface TurnStatusSnapshot {
+  exists: boolean;
+  turnId: string;
+  sessionId: string;
+  status: 'running' | 'done' | 'exhausted' | 'error' | 'cancelled';
+  prompt?: string;
+  mode?: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  actionSteps?: ActionStep[];
+  activityLogs?: string[];
+  actionLog?: string | null;
+  modifiedFiles?: string[];
+  committedText?: string;
+  latestImageUrl?: string;
+  previewUrl?: string;
+  keyInfo?: KeyMetadata;
+  teamStatuses?: Array<{ agent: string; status: string; detail?: string }>;
+  pendingQuestion?: { questionId: string; questions: AskQuestionItem[] } | null;
+  usage?: unknown;
+  doneFiles?: string[];
+  pendingFiles?: string[];
+  failedFiles?: string[];
+  finalError?: string;
+  isAuthError?: boolean;
+  isExhausted?: boolean;
+}
+
 /** One parsed SSE event from /api/gemini/chat — untyped JSON, narrowed per case below. */
 type SseEvent = Record<string, unknown>;
 
@@ -63,12 +92,14 @@ export interface ChatAIOptions {
   bypassCache?: boolean;
   /** STEP 13 (P1): fired when the server served this turn from the build cache. */
   onCachedBuild?: (info: { model?: string; cacheHits?: number }) => void;
+  /** Fired as soon as the server acknowledges and starts tracking the turn. */
+  onTurnStarted?: (info: { turnId: string; sessionId?: string; status?: string }) => void;
   /** Per-turn usage (requests/tokens per model/step) for the usage display. */
   onUsage?: (usage: unknown) => void;
   /** Multi-agent team status (planner/coder/reviewer/tester). */
   onAgentStatus?: (status: { agent: string; status: string; detail?: string }) => void;
-  /** AbortSignal for the Stop button / Browser-tab Take over — aborting
-   * the fetch also cancels the turn server-side (see /api/gemini/cancel). */
+  /** AbortSignal for the Stop button / Browser-tab Take over — explicit Stop
+   * cancels server-side via /api/gemini/cancel (disconnect/reload does not). */
   signal?: AbortSignal;
   /** Fired when an agent tool opens/uses a shared live browser session. */
   onLiveBrowser?: (info: { sessionId: string; url?: string; createdOnSecondary?: boolean }) => void;
@@ -77,6 +108,292 @@ export interface ChatAIOptions {
   liveTabs?: Array<{ id: string; url?: string }>;
   /** Which of liveTabs is the active (visible) one in the Browser tab. */
   activeLiveTabId?: string;
+}
+
+export interface TurnStreamCallbacks {
+  onUpdateText: (text: string, imageUrl?: string) => void;
+  onAction: (action: string) => void;
+  onRotateKey: (keyId: string, cooldownSec: number) => void;
+  onPreviewReady: (url: string, html?: string, sessionId?: string) => void;
+  onKeyInfo?: (keyInfo: KeyMetadata) => void;
+  onActionStep?: (step: ActionStep) => void;
+  onFileModified?: (file: { filePath: string; action?: string }) => void;
+  onAskQuestion?: (payload: { questionId: string; questions: AskQuestionItem[] }) => void;
+}
+
+function buildSseError(event: SseEvent): Error & { isAuthError?: boolean; isExhausted?: boolean } {
+  const message = typeof event.error === 'string' && event.error ? event.error : 'Server processing error';
+  const serverErr = new Error(message) as Error & { isAuthError?: boolean; isExhausted?: boolean };
+  serverErr.isAuthError = Boolean(event.isAuthError);
+  serverErr.isExhausted = Boolean(event.isExhausted);
+  return serverErr;
+}
+
+async function consumeTurnSseResponse(
+  response: Response,
+  callbacks: TurnStreamCallbacks,
+  sessionId?: string,
+  options?: ChatAIOptions,
+  initialText = '',
+  initialImageUrl?: string,
+): Promise<void> {
+  if (!response.ok) {
+    let errorMsg = `Server error ${String(response.status)}: ${response.statusText}`;
+    let isAuthError = false;
+    let isExhausted = false;
+    try {
+      const errJson: unknown = await response.json();
+      if (isRecord(errJson) && typeof errJson.error === 'string' && errJson.error) {
+        errorMsg = errJson.error;
+        isAuthError = Boolean(errJson.isAuthError);
+        isExhausted = Boolean(errJson.isExhausted);
+      }
+    } catch {
+      // Non-JSON error body — keep the default server-error message.
+    }
+    const err = new Error(errorMsg) as Error & { isAuthError?: boolean; isExhausted?: boolean };
+    err.isAuthError = isAuthError;
+    err.isExhausted = isExhausted;
+    throw err;
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error('Streaming not supported or failed to obtain response stream reader.');
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulatedText = initialText;
+  let latestImageUrl: string | undefined = initialImageUrl;
+  let sawDone = false;
+
+  const processEvent = (event: SseEvent) => {
+    switch (event.type) {
+      case 'turn_started':
+        if (typeof event.turnId === 'string' && event.turnId && options?.onTurnStarted) {
+          options.onTurnStarted({
+            turnId: event.turnId,
+            sessionId: typeof event.sessionId === 'string' ? event.sessionId : sessionId,
+            status: typeof event.status === 'string' ? event.status : undefined,
+          });
+        }
+        break;
+
+      case 'text':
+        if (typeof event.text === 'string') accumulatedText = event.text;
+        callbacks.onUpdateText(accumulatedText, latestImageUrl);
+        break;
+
+      case 'image':
+        if (typeof event.imageUrl === 'string') latestImageUrl = event.imageUrl;
+        callbacks.onUpdateText(accumulatedText, latestImageUrl);
+        break;
+
+      case 'action':
+        if (typeof event.action === 'string' && event.action) {
+          callbacks.onAction(event.action);
+        }
+        break;
+
+      case 'action_step':
+        if (event.step && callbacks.onActionStep) {
+          const step = event.step as ActionStep & { detail?: string };
+          callbacks.onActionStep({
+            ...step,
+            details: step.details || step.detail,
+            output: typeof step.output === 'string' ? step.output : undefined,
+          });
+        }
+        break;
+
+      case 'file_modified':
+        if (typeof event.filePath === 'string' && event.filePath && callbacks.onFileModified) {
+          callbacks.onFileModified({
+            filePath: event.filePath,
+            action: typeof event.action === 'string' ? event.action : undefined,
+          });
+        }
+        break;
+
+      case 'ask_question':
+        if (typeof event.questionId === 'string' && event.questionId && Array.isArray(event.questions) && callbacks.onAskQuestion) {
+          callbacks.onAskQuestion({
+            questionId: event.questionId,
+            questions: event.questions as AskQuestionItem[],
+          });
+        }
+        break;
+
+      case 'key_info':
+        if (event.keyInfo && callbacks.onKeyInfo) {
+          callbacks.onKeyInfo(event.keyInfo as KeyMetadata);
+        }
+        break;
+
+      case 'key_active':
+        if (callbacks.onKeyInfo) {
+          callbacks.onKeyInfo({
+            keyId: typeof event.keyId === 'string' ? event.keyId : undefined,
+            keyName: typeof event.keyName === 'string' ? event.keyName : undefined,
+            model: typeof event.model === 'string' ? event.model : undefined,
+            provider: typeof event.provider === 'string' ? event.provider : undefined,
+            isCustomKey: typeof event.isCustomKey === 'boolean' ? event.isCustomKey : undefined,
+          });
+        }
+        break;
+
+      case 'preview_ready':
+        if (typeof event.url === 'string' && event.url) {
+          callbacks.onPreviewReady(
+            event.url,
+            typeof event.html === 'string' ? event.html : undefined,
+            (typeof event.sessionId === 'string' && event.sessionId) || sessionId,
+          );
+        }
+        break;
+
+      case 'live_browser':
+        if (typeof event.sessionId === 'string' && event.sessionId && options?.onLiveBrowser) {
+          options.onLiveBrowser({
+            sessionId: event.sessionId,
+            url: typeof event.url === 'string' ? event.url : undefined,
+            createdOnSecondary: event.createdOnSecondary === true ? true : undefined,
+          });
+        }
+        break;
+
+      case 'rotate_key':
+      case 'key_cooldown':
+        if (typeof event.keyId === 'string' && event.keyId) {
+          const cooldownSec = typeof event.cooldownSec === 'number' ? event.cooldownSec : undefined;
+          callbacks.onRotateKey(event.keyId, cooldownSec || 60);
+        }
+        break;
+
+      case 'usage':
+      case 'usage_summary':
+        if (event.usage && options?.onUsage) {
+          options.onUsage(event.usage);
+        }
+        break;
+
+      case 'agent_status':
+        if (typeof event.agent === 'string' && event.agent && options?.onAgentStatus) {
+          options.onAgentStatus({
+            agent: event.agent,
+            status: typeof event.status === 'string' ? event.status : '',
+            detail: typeof event.detail === 'string' ? event.detail : undefined,
+          });
+        }
+        break;
+
+      case 'continuation_available': {
+        if (Array.isArray(event.remainingTasks) && event.remainingTasks.length > 0) {
+          callbacks.onAction(`📋 Remaining tasks: ${event.remainingTasks.slice(0, 6).map(String).join(', ')} — reply "Continue" to finish them.`);
+        }
+        break;
+      }
+
+      case 'rate_limit_wait': {
+        const waitSec = typeof event.waitSec === 'number' ? event.waitSec : undefined;
+        callbacks.onAction(`Rate limit — waiting ${waitSec !== undefined ? `${String(waitSec)}s` : 'briefly'} before continuing…`);
+        break;
+      }
+
+      case 'error': {
+        throw buildSseError(event);
+      }
+
+      case 'done': {
+        sawDone = true;
+        const doneKeyId =
+          (typeof event.activeKeyId === 'string' && event.activeKeyId) ||
+          (typeof event.keyId === 'string' && event.keyId) ||
+          undefined;
+        if (doneKeyId) {
+          setLastSuccessfulKeyId(doneKeyId);
+        }
+        if (event.cached && options?.onCachedBuild) {
+          options.onCachedBuild({
+            model: typeof event.model === 'string' ? event.model : undefined,
+            cacheHits: typeof event.cacheHits === 'number' ? event.cacheHits : undefined,
+          });
+        }
+        break;
+      }
+    }
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() || '';
+
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line.startsWith('data:')) continue;
+      const jsonStr = line.replace(/^data:\s*/, '');
+      if (!jsonStr) continue;
+
+      let event: SseEvent | null = null;
+      try {
+        const parsed: unknown = JSON.parse(jsonStr);
+        if (isRecord(parsed)) event = parsed;
+      } catch (parseErr) {
+        console.warn('Failed to parse SSE event data:', jsonStr, parseErr);
+        continue;
+      }
+      if (!event) continue;
+      processEvent(event);
+    }
+  }
+
+  buffer += decoder.decode();
+  const tail = buffer.trim();
+  if (tail.startsWith('data:')) {
+    try {
+      const parsed: unknown = JSON.parse(tail.replace(/^data:\s*/, ''));
+      if (isRecord(parsed)) {
+        processEvent(parsed);
+      }
+    } catch { /* unparseable tail — still a truncated stream */ }
+  }
+  if (!sawDone) {
+    throw new Error('The reply stream ended before the server finished (no done event) — the reply may be incomplete. Please send the message again.');
+  }
+}
+
+export async function fetchTurnStatus(sessionId: string): Promise<TurnStatusSnapshot | null> {
+  if (!sessionId) return null;
+  try {
+    const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`);
+    if (!res.ok) return null;
+    const data: unknown = await res.json();
+    if (!isRecord(data) || data.exists !== true || typeof data.turnId !== 'string') {
+      return null;
+    }
+    return data as unknown as TurnStatusSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export async function attachToRunningTurn(
+  sessionId: string,
+  callbacks: TurnStreamCallbacks,
+  options?: ChatAIOptions,
+  initialText = '',
+  initialImageUrl?: string,
+): Promise<void> {
+  const response = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}/stream`, {
+    method: 'GET',
+    signal: options?.signal,
+  });
+  await consumeTurnSseResponse(response, callbacks, sessionId, options, initialText, initialImageUrl);
 }
 
 export async function chatWithAI(
@@ -133,227 +450,19 @@ export async function chatWithAI(
     }),
   });
 
-  if (!response.ok) {
-    let errorMsg = `Server error ${String(response.status)}: ${response.statusText}`;
-    try {
-      const errJson: unknown = await response.json();
-      if (isRecord(errJson) && typeof errJson.error === 'string' && errJson.error) {
-        errorMsg = errJson.error;
-      }
-    } catch {
-      // Non-JSON error body — keep the default server-error message.
-    }
-    throw new Error(errorMsg);
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error('Streaming not supported or failed to obtain response stream reader.');
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let accumulatedText = '';
-  let latestImageUrl: string | undefined = undefined;
-  // CLI-L1: track whether the server ever sent `done` — a stream cut
-  // short by a proxy must not present as a clean finish.
-  let sawDone = false;
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split('\n\n');
-    buffer = parts.pop() || '';
-
-    for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith('data:')) continue;
-      const jsonStr = line.replace(/^data:\s*/, '');
-      if (!jsonStr) continue;
-
-      let event: SseEvent | null = null;
-      try {
-        const parsed: unknown = JSON.parse(jsonStr);
-        if (isRecord(parsed)) event = parsed;
-      } catch (parseErr) {
-        console.warn('Failed to parse SSE event data:', jsonStr, parseErr);
-        continue;
-      }
-      if (!event) continue;
-
-      switch (event.type) {
-        case 'text':
-          if (typeof event.text === 'string') accumulatedText = event.text;
-          onUpdateText(accumulatedText, latestImageUrl);
-          break;
-
-        case 'image':
-          if (typeof event.imageUrl === 'string') latestImageUrl = event.imageUrl;
-          onUpdateText(accumulatedText, latestImageUrl);
-          break;
-
-        case 'action':
-          if (typeof event.action === 'string' && event.action) {
-            onAction(event.action);
-          }
-          break;
-
-        case 'action_step':
-          if (event.step && onActionStep) {
-            const step = event.step as ActionStep & { detail?: string };
-            onActionStep({
-              ...step,
-              details: step.details || step.detail,
-              output: typeof step.output === 'string' ? step.output : undefined,
-            });
-          }
-          break;
-
-        case 'file_modified':
-          if (typeof event.filePath === 'string' && event.filePath && onFileModified) {
-            onFileModified({
-              filePath: event.filePath,
-              action: typeof event.action === 'string' ? event.action : undefined,
-            });
-          }
-          break;
-
-        case 'ask_question':
-          if (typeof event.questionId === 'string' && event.questionId && Array.isArray(event.questions) && onAskQuestion) {
-            onAskQuestion({
-              questionId: event.questionId,
-              questions: event.questions as AskQuestionItem[],
-            });
-          }
-          break;
-
-        case 'key_info':
-          if (event.keyInfo && onKeyInfo) {
-            onKeyInfo(event.keyInfo);
-          }
-          break;
-
-        case 'key_active':
-          if (onKeyInfo) {
-            onKeyInfo({
-              keyId: typeof event.keyId === 'string' ? event.keyId : undefined,
-              keyName: typeof event.keyName === 'string' ? event.keyName : undefined,
-              model: typeof event.model === 'string' ? event.model : undefined,
-              provider: typeof event.provider === 'string' ? event.provider : undefined,
-              isCustomKey: typeof event.isCustomKey === 'boolean' ? event.isCustomKey : undefined,
-            });
-          }
-          break;
-
-        case 'preview_ready':
-          if (typeof event.url === 'string' && event.url) {
-            onPreviewReady(
-              event.url,
-              typeof event.html === 'string' ? event.html : undefined,
-              (typeof event.sessionId === 'string' && event.sessionId) || sessionId,
-            );
-          }
-          break;
-
-        case 'live_browser':
-          if (typeof event.sessionId === 'string' && event.sessionId && options?.onLiveBrowser) {
-            options.onLiveBrowser({
-              sessionId: event.sessionId,
-              url: typeof event.url === 'string' ? event.url : undefined,
-              // R2 M-4: a tab created on the secondary worker may open
-              // without the stored sign-in — the panel shows a notice.
-              createdOnSecondary: event.createdOnSecondary === true ? true : undefined,
-            });
-          }
-          break;
-
-        case 'rotate_key':
-        case 'key_cooldown':
-          if (typeof event.keyId === 'string' && event.keyId) {
-            const cooldownSec = typeof event.cooldownSec === 'number' ? event.cooldownSec : undefined;
-            onRotateKey(event.keyId, cooldownSec || 60);
-          }
-          break;
-
-        case 'usage':
-        case 'usage_summary':
-          if (event.usage && options?.onUsage) {
-            options.onUsage(event.usage);
-          }
-          break;
-
-        case 'agent_status':
-          if (typeof event.agent === 'string' && event.agent && options?.onAgentStatus) {
-            options.onAgentStatus({
-              agent: event.agent,
-              status: typeof event.status === 'string' ? event.status : '',
-              detail: typeof event.detail === 'string' ? event.detail : undefined,
-            });
-          }
-          break;
-
-        case 'continuation_available': {
-          // CLI-L1: the server lists remaining plan tasks here — surface
-          // them as an action line instead of silently dropping the event.
-          if (Array.isArray(event.remainingTasks) && event.remainingTasks.length > 0) {
-            onAction(`📋 Remaining tasks: ${event.remainingTasks.slice(0, 6).map(String).join(', ')} — reply "Continue" to finish them.`);
-          }
-          break;
-        }
-
-        case 'rate_limit_wait': {
-          // CLI-L1: the server pauses for a rate-limit window — tell the
-          // user instead of silently dropping the event.
-          const waitSec = typeof event.waitSec === 'number' ? event.waitSec : undefined;
-          onAction(`Rate limit — waiting ${waitSec !== undefined ? `${String(waitSec)}s` : 'briefly'} before continuing…`);
-          break;
-        }
-
-        case 'error': {
-          const message = typeof event.error === 'string' && event.error ? event.error : 'Server processing error';
-          const serverErr = new Error(message) as Error & { isAuthError?: boolean };
-          serverErr.isAuthError = Boolean(event.isAuthError);
-          throw serverErr;
-        }
-
-        case 'done': {
-          sawDone = true;
-          const doneKeyId =
-            (typeof event.activeKeyId === 'string' && event.activeKeyId) ||
-            (typeof event.keyId === 'string' && event.keyId) ||
-            undefined;
-          if (doneKeyId) {
-            setLastSuccessfulKeyId(doneKeyId);
-          }
-          // STEP 13 (P1): server served this build from cache — no model call.
-          if (event.cached && options?.onCachedBuild) {
-            options.onCachedBuild({
-              model: typeof event.model === 'string' ? event.model : undefined,
-              cacheHits: typeof event.cacheHits === 'number' ? event.cacheHits : undefined,
-            });
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  // CLI-L1: flush any leftover buffered event, then require a `done` —
-  // a stream cut short by a proxy used to return normally and App
-  // marked the turn finished with a partial reply. An `error` event
-  // throws inside the loop, so reaching here without `done` means the
-  // stream ended early.
-  buffer += decoder.decode();
-  const tail = buffer.trim();
-  if (tail.startsWith('data:')) {
-    try {
-      const parsed: unknown = JSON.parse(tail.replace(/^data:\s*/, ''));
-      if (isRecord(parsed) && parsed.type === 'done') sawDone = true;
-    } catch { /* unparseable tail — still a truncated stream */ }
-  }
-  if (!sawDone) {
-    throw new Error('The reply stream ended before the server finished (no done event) — the reply may be incomplete. Please send the message again.');
-  }
+  await consumeTurnSseResponse(
+    response,
+    {
+      onUpdateText,
+      onAction,
+      onRotateKey,
+      onPreviewReady,
+      onKeyInfo,
+      onActionStep,
+      onFileModified,
+      onAskQuestion,
+    },
+    sessionId,
+    options,
+  );
 }

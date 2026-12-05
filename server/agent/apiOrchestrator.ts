@@ -13,7 +13,7 @@ import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
-import { ownerKeyForPairing } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, ownerMatches } from "./sessionOwnership.ts";
 import { createVersion } from "./versions.ts";
 import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./historyWindow.ts";
 import { readLessons, recordLesson } from "./lessons.ts";
@@ -21,6 +21,23 @@ import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, co
 import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
 import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./planFile.ts";
+import { listJobs } from "./jobs.ts";
+import {
+  createActiveTurn,
+  attachTurnSubscriber,
+  emitTurnEvent,
+  finalizeActiveTurn,
+  getActiveTurnForSession,
+  loadTurnCheckpoint,
+  listInterruptedTurnCheckpoints,
+  syncTurnCheckpointData,
+  recordTurnFailedApi,
+  recordTurnFailedFile,
+  clearPendingQuestionFromTurn,
+  type ActiveTurn,
+  type FailedApiAttempt,
+  type PersistedTurnRecord,
+} from "./turnState.ts";
 // R1 C1/H1/M1: tool-failure escalation (OpenRouter :free, never Hydrogen),
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
@@ -250,6 +267,7 @@ export function setSharedProviderUsesForTests(provider: string, usesToday: numbe
 // abort) marks the turn cancelled the same way — see handleOrchestratedChat.
 // ---------------------------------------------------------------------------
 const cancelledTurns = new Set<string>();
+const cancelledTurnIds = new Set<string>();
 
 /** R2 MEMORY F6 (second half): the flags are cleared at turn end, but a
  * session cancelled and never re-run — or a flood of distinct ids via
@@ -267,8 +285,21 @@ function addCappedFlag(set: Set<string>, key: string): void {
   }
 }
 
-export function cancelTurn(sessionId: string): void {
+export function cancelTurn(sessionId: string, turnId?: string): void {
+  const active = sessionId ? getActiveTurnForSession(sessionId) : null;
+  if (turnId) {
+    addCappedFlag(cancelledTurnIds, turnId);
+    // Only mark the session cancelled if turnId belongs to its currently
+    // active turn (prevents a stale Stop for an old turnId from killing
+    // a freshly started turn in the same session).
+    if (!active || active.record.turnId === turnId) {
+      if (sessionId) addCappedFlag(cancelledTurns, sessionId);
+      cancelPendingQuestions(sessionId);
+    }
+    return;
+  }
   if (sessionId) addCappedFlag(cancelledTurns, sessionId);
+  if (active) addCappedFlag(cancelledTurnIds, active.record.turnId);
   // A20-M20: wake a turn parked on ask_question (scoped — a foreign
   // session's question is untouched).
   cancelPendingQuestions(sessionId);
@@ -278,8 +309,9 @@ export function isTurnCancelled(sessionId?: string): boolean {
   return !!sessionId && cancelledTurns.has(sessionId);
 }
 
-export function clearTurnCancellation(sessionId?: string): void {
+export function clearTurnCancellation(sessionId?: string, turnId?: string): void {
   if (sessionId) cancelledTurns.delete(sessionId);
+  if (turnId) cancelledTurnIds.delete(turnId);
 }
 
 // S13-H3 (2026-12-02): job-scoped cancellation. Cancelling a background
@@ -307,8 +339,8 @@ export function clearJobTurnCancellation(jobId?: string): void {
 
 /** A turn is cancelled when its session was stopped, or — for a
  * background-job turn — when that job was cancelled. */
-export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string }): boolean {
-  return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId);
+export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string; turnId?: string }): boolean {
+  return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId) || (!!execCtx.turnId && cancelledTurnIds.has(execCtx.turnId));
 }
 
 // H4: per-round abort wiring — one AbortSignal that fires on (a) a
@@ -2670,6 +2702,7 @@ function cancelPendingQuestions(sessionId?: string, jobId?: string): void {
     if ((sessionId && entry.sessionId === sessionId) || (jobId && entry.jobId === jobId)) {
       clearTimeout(entry.timer);
       pendingQuestionResolvers.delete(questionId);
+      clearPendingQuestionFromTurn(entry.sessionId, questionId);
       entry.resolve({ answers: {}, skipped: true, notes: 'Turn stopped.' });
     }
   }
@@ -2697,6 +2730,7 @@ export function registerPendingQuestionForTest(
   const promise = new Promise<{ answers: Record<string, string[]>; skipped?: boolean; notes?: string }>((resolve) => {
     const timer = setTimeout(() => {
       if (pendingQuestionResolvers.delete(questionId)) {
+        clearPendingQuestionFromTurn(sessionId, questionId);
         resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
       }
     }, 120000);
@@ -2721,6 +2755,7 @@ export function resolvePendingQuestion(
   if (!entry) return false;
   clearTimeout(entry.timer);
   pendingQuestionResolvers.delete(questionId);
+  clearPendingQuestionFromTurn(entry.sessionId, questionId);
   entry.resolve({
     answers: payload?.answers || {},
     skipped: Boolean(payload?.skipped),
@@ -3673,6 +3708,14 @@ export interface TurnCheckpoint {
   verificationDone: boolean;
   continuationNudges: number;
   reviewed: boolean;
+  /** Files whose write/edit failed during the turn. */
+  failedFiles?: string[];
+  /** Live sync callback to persist progress to turnState.ts. */
+  onSync?: (cp: TurnCheckpoint) => void;
+  /** Report an API/model failover attempt inside the loop. */
+  onFailover?: (info: { keyId?: string; keyName?: string; provider?: string; model: string; nextModel?: string; reason: string; statusCode?: number }) => void;
+  /** Report a failed file write/edit inside the loop. */
+  onFailedFile?: (filePath: string) => void;
 }
 
 export function newTurnCheckpoint(): TurnCheckpoint {
@@ -3694,6 +3737,7 @@ export function newTurnCheckpoint(): TurnCheckpoint {
     verificationDone: false,
     continuationNudges: 0,
     reviewed: false,
+    failedFiles: [],
   };
 }
 
@@ -4716,6 +4760,7 @@ export async function streamOpenAICompatible(
       checkpoint.geminiLastToolResults = toolSummary.slice(0, 1000);
       checkpoint.geminiHasProgress = true;
     }
+    checkpoint.onSync?.(checkpoint);
   };
   let continuationNudges = checkpoint?.continuationNudges ?? 0;
   const turnReadCache = createInTurnReadCache(systemOptions.sessionId);
@@ -4801,15 +4846,23 @@ export async function streamOpenAICompatible(
     targetModel = nextModel;
     const brief = buildHandoffBrief();
     openAiMessages.push({ role: 'system', content: handoffNote(prev, reason, nextModel) + (brief ? `\n\n${brief}` : '') });
+    checkpoint?.onFailover?.({
+      keyId: trackedKey?.id,
+      keyName: trackedKey?.name,
+      provider: trackedKey?.provider,
+      model: prev,
+      nextModel,
+      reason,
+    });
     const deg = degradationBetween(startModel, nextModel, turnTask);
     if (deg.dropped && !degradationNoted) {
       degradationNoted = true;
-      sendEvent({
-        type: 'action',
-        action: `⚠️ Top-tier models hit their limits — continuing with a lighter model (${nextModel}, tier ${String(deg.toTier)}). The build continues; quality may be lower than the top tier.`,
-      });
+      const msgText = `⚠️ ${prev} (${reason}) — failing over to ${nextModel} (tier ${String(deg.toTier)}).`;
+      sendEvent({ type: 'action', action: msgText });
+      emitActionStep(sendEvent, 'command', `Failover: ${prev} → ${nextModel}`, scrubKeyMaterial(reason), { status: 'done' });
     } else {
-      sendEvent({ type: 'action', action: `⚡ Switching model to ${nextModel} (${reason})...` });
+      sendEvent({ type: 'action', action: `⚡ ${prev} failed (${reason}) — moving to ${nextModel}...` });
+      emitActionStep(sendEvent, 'command', `Failover: ${prev} → ${nextModel}`, scrubKeyMaterial(reason), { status: 'done' });
     }
   };
 
@@ -4832,6 +4885,13 @@ export async function streamOpenAICompatible(
         name: toolName,
         error: typeof toolResult.error === 'string' ? toolResult.error : 'tool call failed',
       };
+      if (FILE_WRITE_TOOL_NAMES.has(toolName)) {
+        const target = strField(args, 'TargetFile') || strField(args, 'filePath') || strField(args, 'path');
+        if (target) {
+          checkpoint?.failedFiles?.push(target);
+          checkpoint?.onFailedFile?.(target);
+        }
+      }
     } else {
       lastToolFailed = null;
     }
@@ -6336,6 +6396,7 @@ export async function runGeminiAgentLoop(
         content: `[GEMINI TOOL HISTORY — compact summary of tool calls/results from the Gemini attempt (truncated, do NOT redo this work): ${summary.slice(0, 1000)}]`,
       });
     }
+    checkpoint.onSync?.(checkpoint);
   };
   let continuationNudges = checkpoint?.continuationNudges ?? 0;
   const turnReadCache = createInTurnReadCache(systemOptions.sessionId);
@@ -6471,7 +6532,7 @@ export async function runGeminiAgentLoop(
   // report the failure, not end silently on narration text.
   let failedToolCalls = 0;
   let lastToolFailed: { name: string; error: string } | null = null;
-  const noteGeminiToolFailure = (toolName: string, toolResult: Record<string, unknown>): void => {
+  const noteGeminiToolFailure = (toolName: string, toolResult: Record<string, unknown>, args?: Record<string, unknown>): void => {
     const failed = Boolean(toolResult.error || toolResult.success === false);
     if (failed) {
       failedToolCalls++;
@@ -6479,6 +6540,13 @@ export async function runGeminiAgentLoop(
         name: toolName,
         error: typeof toolResult.error === 'string' ? toolResult.error : 'tool call failed',
       };
+      if (args && FILE_WRITE_TOOL_NAMES.has(toolName)) {
+        const target = strField(args, 'TargetFile') || strField(args, 'filePath') || strField(args, 'path');
+        if (target) {
+          checkpoint?.failedFiles?.push(target);
+          checkpoint?.onFailedFile?.(target);
+        }
+      }
     } else {
       lastToolFailed = null;
     }
@@ -6844,7 +6912,7 @@ export async function runGeminiAgentLoop(
         // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
         noteGeminiToolCall(call.name, callArgs, toolResult);
         // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
-        noteGeminiToolFailure(call.name, toolResult);
+        noteGeminiToolFailure(call.name, toolResult, callArgs);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (!cachedResult && notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
@@ -7006,7 +7074,7 @@ export async function runGeminiAgentLoop(
         // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
         noteGeminiToolCall(tc.name, tc.args, toolResult);
         // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
-        noteGeminiToolFailure(tc.name, toolResult);
+        noteGeminiToolFailure(tc.name, toolResult, tc.args);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
@@ -7470,6 +7538,10 @@ export interface OrchestratedChatRequest {
   liveTabs?: Array<{ id: string; url?: string }>;
   /** Which of liveTabs is the active (visible) one in the Browser tab. */
   activeLiveTabId?: string;
+  /** Server-internal: persisted checkpoint when resuming after server restart. */
+  resumeCheckpoint?: PersistedTurnRecord;
+  /** Server-internal: true when invoked automatically after a server restart. */
+  resumeFromRestart?: boolean;
 }
 
 export interface OrchestratedChatResponse {
@@ -7494,40 +7566,65 @@ export function filterOwnedLiveTabs(
   return tabs.filter((t) => canAccessLiveSession(t.id, callerOwnerKey));
 }
 
+async function verifyFilesOnDisk(sessionId: string | undefined, candidates: Iterable<string>): Promise<string[]> {
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const baseSessionDir = safe ? path.resolve(process.cwd(), 'projects', safe) : null;
+  const workspaceRoot = path.resolve(process.cwd());
+  const verified: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    if (!clean || seen.has(clean)) continue;
+    let exists = false;
+    if (baseSessionDir) {
+      const rel = clean.startsWith(`projects/${safe}/`)
+        ? clean.slice(`projects/${safe}/`.length)
+        : (clean.startsWith('projects/') ? clean.slice('projects/'.length) : clean);
+      const sessionCandidate = path.resolve(baseSessionDir, rel);
+      if (sessionCandidate.startsWith(baseSessionDir + path.sep)) {
+        try {
+          const st = await fs.stat(sessionCandidate);
+          if (st.isFile() && st.size > 0) exists = true;
+        } catch { /* check workspace root next */ }
+      }
+    }
+    if (!exists) {
+      const wsCandidate = path.resolve(workspaceRoot, clean);
+      if (wsCandidate.startsWith(workspaceRoot + path.sep)) {
+        try {
+          const st = await fs.stat(wsCandidate);
+          if (st.isFile() && st.size > 0) exists = true;
+        } catch { /* missing */ }
+      }
+    }
+    if (exists) {
+      seen.add(clean);
+      verified.push(clean);
+    }
+  }
+  return verified;
+}
+
+function summarizeFailedApis(attempts: FailedApiAttempt[]): string {
+  if (!attempts.length) return 'none';
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const a of attempts) {
+    const label = `${a.keyName} (${a.provider.toUpperCase()} • ${a.model}): ${scrubKeyMaterial(a.reason).slice(0, 120)}`;
+    if (!seen.has(label)) {
+      seen.add(label);
+      parts.push(label);
+    }
+    if (parts.length >= 6) break;
+  }
+  return parts.join('; ');
+}
+
 export async function handleOrchestratedChat(
   req: OrchestratedChatRequest,
   res: OrchestratedChatResponse
 ) {
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-
-  // SSE keepalive: the agent loop's first big model call can go ~60-90s
-  // without emitting an event (time-to-first-token), and proxies kill a
-  // silent stream — the client then sees a bare "network error" and the turn
-  // dies (live bug 2026-11-27: build stopped at 1m20s). A comment line every
-  // 15s keeps the stream alive; the frontend's parser ignores non-data
-  // lines. Cleared when the response finishes or the client disconnects.
-  const heartbeat = setInterval(() => {
-    try { res.write(': ping\n\n'); } catch { /* client gone — 'close' clears below */ }
-  }, 15000);
-  heartbeat.unref();
-  // Take over / Stop: if the client disconnects mid-turn (the frontend
-  // aborts its fetch when the user hits Stop / Take over), the turn is
-  // cancelled so the loops stop issuing tool calls at the next round
-  // boundary. 'finish' fires on a normal res.end() first, so a completed
-  // turn is never marked cancelled by its own 'close'.
-  let responseFinished = false;
-  res.on('finish', () => { responseFinished = true; clearInterval(heartbeat); });
-  res.on('close', () => {
-    clearInterval(heartbeat);
-    if (!responseFinished) cancelTurn(req.sessionId || '');
-  });
-
-  const sendEvent = (data: Record<string, unknown>) => {
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
-  };
-
   const {
     messages: rawMessages,
     mode = "general",
@@ -7546,25 +7643,99 @@ export async function handleOrchestratedChat(
     imageMime,
     bypassCache = false
   } = req;
+
+  const effectiveSessionId = sessionId || 'default';
+  const turnOwnerKey = (req.resumeFromRestart && req.resumeCheckpoint?.ownerKey)
+    ? req.resumeCheckpoint.ownerKey
+    : ownerKeyForPairing(req.pairingId ?? null);
+  const messages = Array.isArray(rawMessages) ? rawMessages : [];
+  const promptFallback = req.resumeCheckpoint?.prompt || '';
+  const initialPromptPreview = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!isRecord(m)) continue;
+      if (typeof m.content === 'string' && m.content.trim()) return m.content;
+      if (typeof m.text === 'string' && m.text.trim()) return m.text;
+      if (Array.isArray(m.parts)) {
+        const joined = m.parts.map((p) => (isRecord(p) && typeof p.text === 'string' ? p.text : (typeof p === 'string' ? p : ''))).join('\n');
+        if (joined.trim()) return joined;
+      }
+    }
+    return promptFallback;
+  })();
+
+  const activeTurn: ActiveTurn = createActiveTurn({
+    sessionId: effectiveSessionId,
+    ownerKey: turnOwnerKey,
+    jobId: req.jobId,
+    mode,
+    prompt: initialPromptPreview,
+    selectedModel,
+    preferredProvider,
+    developerPersona,
+    customSystemInstruction,
+    outputFormat,
+    multiAgent,
+    coderEngine: req.coderEngine,
+    origin: req.origin,
+    preferOnlyCustomKeys,
+    stickyKeyId: reqStickyKeyId,
+    turnId: req.resumeCheckpoint?.turnId,
+    initialFailedApis: req.resumeCheckpoint?.failedApis,
+    initialModifiedFiles: req.resumeCheckpoint?.modifiedFiles,
+    initialActionSteps: req.resumeCheckpoint?.actionSteps,
+    initialActivityLogs: req.resumeCheckpoint?.activityLogs,
+    initialCommittedText: req.resumeCheckpoint?.committedText,
+  });
+  const turnId = activeTurn.record.turnId;
+
+  // Browser reload/close ONLY detaches the SSE viewer — it NEVER cancels
+  // the turn. Explicit Stop / Take over cancels via /api/gemini/cancel or
+  // /api/jobs/:id/cancel.
+  attachTurnSubscriber(activeTurn, res, { replayState: Boolean(req.resumeFromRestart) });
+
+  const sendEvent = (data: Record<string, unknown>) => {
+    emitTurnEvent(activeTurn, data);
+  };
+
+  let finalized = false;
+  const finishTurn = async (outcome: {
+    status: 'done' | 'exhausted' | 'error' | 'cancelled';
+    doneFiles?: string[];
+    pendingFiles?: string[];
+    failedFiles?: string[];
+    finalError?: string;
+    isAuthError?: boolean;
+    isExhausted?: boolean;
+  }) => {
+    if (finalized) return;
+    finalized = true;
+    await finalizeActiveTurn(activeTurn, outcome);
+    clearTurnCancellation(sessionId, turnId);
+  };
+
   // A fresh turn starts un-cancelled — a previous turn's stop must never
   // leak into this one.
-  clearTurnCancellation(sessionId);
+  clearTurnCancellation(sessionId, turnId);
   clearJobTurnCancellation(req.jobId);
   // Same for the parallel build: a fresh turn may run its parallel coders
   // once, even if a previous turn already did.
   clearParallelBuildForSession(sessionId);
-  const messages = Array.isArray(rawMessages) ? rawMessages : [];
-  if (messages.length === 0) {
+
+  if (messages.length === 0 && !req.resumeCheckpoint) {
+    const emptyMsg = "অনুগ্রহ করে একটি বৈধ প্রম্পট বা মেসেজ পাঠান (messages array is empty or missing)।";
     sendEvent({
       type: "error",
-      error: "অনুগ্রহ করে একটি বৈধ প্রম্পট বা মেসেজ পাঠান (messages array is empty or missing)।"
+      error: emptyMsg
     });
-    res.end();
+    await finishTurn({ status: 'error', finalError: emptyMsg });
     return;
   }
+
+  try {
   // Per-turn usage ledger (token/request transparency) + the final assistant
-  // text (saved to server chat history before res.end()).
-  const usageLedger = newTurnUsage(sessionId || 'default');
+  // text (saved to server chat history before ending).
+  const usageLedger = newTurnUsage(effectiveSessionId);
   let finalAssistantText = '';
   const userKeys = reqUserKeys || reqKeys || [];
   const systemOptions: SystemInstructionOptions = {
@@ -7692,17 +7863,23 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'text', text: resultText });
       finalAssistantText = resultText;
       sendEvent({ type: 'done', fullText: resultText, direct: true, apiCalls: 0, model: null });
+      await saveChatTurn(effectiveSessionId, initialLastMessage, finalAssistantText || '(direct command)').catch(() => {});
+      await createVersion(effectiveSessionId, initialLastMessage).catch(() => {});
+      const totals = usageTotals(usageLedger);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+      sendEvent({ type: 'usage_summary', usage: totals });
+      await finishTurn({ status: 'done' });
+      return;
     } catch (err: unknown) {
-      sendEvent({ type: 'error', error: `Direct command failed: ${errMsgText(err, 'Unknown error').slice(0, 200)}` });
+      const errText = `Direct command failed: ${errMsgText(err, 'Unknown error').slice(0, 200)}`;
+      sendEvent({ type: 'error', error: errText });
+      await saveChatTurn(effectiveSessionId, initialLastMessage, '(direct command)').catch(() => {});
+      const totals = usageTotals(usageLedger);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+      sendEvent({ type: 'usage_summary', usage: totals });
+      await finishTurn({ status: 'error', finalError: errText });
+      return;
     }
-    await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText || '(direct command)').catch(() => {});
-    // S1: a direct command may edit project files (applyDirectEdit) — snapshot the result.
-    await createVersion(sessionId || 'default', initialLastMessage).catch(() => {});
-    const totals = usageTotals(usageLedger);
-    recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
-    sendEvent({ type: 'usage_summary', usage: totals });
-    res.end();
-    return;
   }
 
   // BROWSER WORK — "open the browser and use site X to do Y" (e.g.
@@ -7829,14 +8006,32 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       sendEvent({ type: 'text', text: errText });
       finalAssistantText = errText;
       sendEvent({ type: 'done', fullText: errText, direct: true, apiCalls: 0 });
-      await saveChatTurn(sessionId || 'default', initialLastMessage, errText).catch(() => {});
+      await saveChatTurn(effectiveSessionId, initialLastMessage, errText).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
-      res.end();
+      await finishTurn({ status: 'done' });
       return;
     }
   }
+
+  // Load any saved incomplete checkpoint for this session (post-restart recovery
+  // or follow-up prompt after previous API exhaustion).
+  const loadedSavedCheckpoint = req.resumeCheckpoint ?? (sessionId ? await loadTurnCheckpoint(sessionId) : null);
+  const validPriorCheckpoint = loadedSavedCheckpoint &&
+    ownerMatches(loadedSavedCheckpoint.ownerKey, turnOwnerKey) &&
+    (loadedSavedCheckpoint.status === 'running' || loadedSavedCheckpoint.status === 'exhausted' || loadedSavedCheckpoint.status === 'error')
+      ? loadedSavedCheckpoint
+      : null;
+  const hasIncompleteCheckpoint = Boolean(
+    validPriorCheckpoint && (
+      validPriorCheckpoint.status === 'running' ||
+      validPriorCheckpoint.status === 'exhausted' ||
+      (validPriorCheckpoint.pendingFiles?.length ?? 0) > 0 ||
+      (validPriorCheckpoint.doneFiles?.length ?? 0) > 0 ||
+      (validPriorCheckpoint.checkpoint?.mutatedFiles?.length ?? 0) > 0
+    )
+  );
 
   // STEP 13 (P1): prompt/build response cache — an exact repeat of a build
   // prompt serves the stored build with ZERO model calls: this lookup runs
@@ -7845,11 +8040,10 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // builds are excluded (the vision brief changes the effective prompt but
   // is not part of the key), and `bypassCache` ("rebuild anyway") skips
   // the lookup while still storing the fresh build afterwards.
-  // A browser-work turn must never serve a cached workspace build — the
-  // user asked for the work to happen in the browser.
+  // A browser-work turn (or a checkpoint resume) must never serve a cached workspace build.
   const isBuildTurn = isActionOrBuildPrompt(initialLastMessage);
   const cacheModelKey = explicitGeminiModel ?? 'auto';
-  const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork
+  const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork && !hasIncompleteCheckpoint
     ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding')
     : null;
   if (buildCacheKeyValue && !bypassCache) {
@@ -7869,16 +8063,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       sendEvent({ type: 'file_modified', filePath: sessionPreviewTarget, action: 'created' });
       sendEvent({ type: 'preview_ready', url: cachedPreviewUrl, sessionId, html: hit.html, timestamp: Date.now(), cached: true });
       sendEvent({ type: 'done', fullText: hit.reply, model: hit.builtByModel || hit.model, cached: true, cacheHits: hit.hits, apiCalls: 0 });
-      await saveChatTurn(sessionId || 'default', initialLastMessage, hit.reply).catch(() => {});
+      await saveChatTurn(effectiveSessionId, initialLastMessage, hit.reply).catch(() => {});
       // S1: a cache hit rewrites the session preview file — snapshot the restored build.
-      await createVersion(sessionId || 'default', initialLastMessage).catch(() => {});
+      await createVersion(effectiveSessionId, initialLastMessage).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
       // Feature 2: a cache hit rewrites the session preview file, so that
       // is the file this turn changed (zero model calls, but a real write).
-      recordLastTurnFiles(sessionId || 'default', [sessionPreviewTarget]);
+      recordLastTurnFiles(effectiveSessionId, [sessionPreviewTarget]);
       sendEvent({ type: 'usage_summary', usage: totals });
-      res.end();
+      await finishTurn({ status: 'done', doneFiles: [sessionPreviewTarget] });
       return;
     }
   }
@@ -7890,20 +8084,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // Intent gate: tools/code ONLY when the message actually needs them.
   // Local check first, then the cheap gate. Casual messages get ONE direct
   // fast-model answer — no tools, no code, no agent loop.
-  // Browser-work turns are tasks by construction — no classification call.
-  let isConversationalPrompt = browserWork ? false : isCasualOrConversationalOnly(initialLastMessage);
-  // H33 (round-2): a mid-build "ok" / "ঠিক আছে" was answered as casual —
-  // the pre-check above has no history, so it never saw the session was
-  // mid-task. A confirmation in a mid-task session skips the pre-check
-  // and reaches decideIntent, which classifies it as a task on the same
-  // evidence.
-  if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history)) {
+  // Browser-work turns and restart-resumed turns are tasks by construction.
+  let isConversationalPrompt = (browserWork || req.resumeFromRestart) ? false : isCasualOrConversationalOnly(initialLastMessage);
+  const midTaskState = hasIncompleteCheckpoint ? { hasIncompleteCheckpoint: true } : undefined;
+  if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history, midTaskState)) {
     isConversationalPrompt = false;
   }
-  if (!isConversationalPrompt && !browserWork) {
+  if (!isConversationalPrompt && !browserWork && !req.resumeFromRestart) {
     // R2 N4: thread the caller's owner key — the Decision 1 call inside
     // decideIntent must draw the caller's own keys, not the pool's.
-    const intent = await decideIntent(initialLastMessage, history, undefined, ownerKeyForPairing(req.pairingId ?? null));
+    const intent = await decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey);
     isConversationalPrompt = intent === 'casual';
   }
 
@@ -7953,15 +8143,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // with an empty fullText — the user saw an empty reply with no error.
       // Treat it as a failure: send the plain-words error and end.
       if (!text.trim()) {
-        sendEvent({ type: 'error', error: '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS)।' });
-        res.end();
+        const emptyDirectMsg = '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS)।';
+        sendEvent({ type: 'error', error: emptyDirectMsg });
+        await finishTurn({ status: 'error', finalError: emptyDirectMsg });
         return;
       }
       addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });
-      await saveChatTurn(sessionId || 'default', initialLastMessage, text).catch(() => {});
+      await saveChatTurn(effectiveSessionId, initialLastMessage, text).catch(() => {});
       // Per-chat memory: casual turn with no work records nothing — only
       // the turn counter (chat file) advances; a due summary refresh may
       // still run inside recordChatTurn. Fire-and-forget, never blocks.
@@ -7969,9 +8160,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
-      res.end();
+      await finishTurn({ status: 'done' });
       return;
     } catch (err: unknown) {
       // No provider keys at all: answer in Bengali and stop — do NOT fall
@@ -7982,11 +8173,11 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         sendEvent({ type: 'text', text: NO_PROVIDER_KEYS_MESSAGE });
         finalAssistantText = NO_PROVIDER_KEYS_MESSAGE;
         sendEvent({ type: 'done', fullText: NO_PROVIDER_KEYS_MESSAGE, direct: true, apiCalls: 0 });
-        await saveChatTurn(sessionId || 'default', initialLastMessage, NO_PROVIDER_KEYS_MESSAGE).catch(() => {});
+        await saveChatTurn(effectiveSessionId, initialLastMessage, NO_PROVIDER_KEYS_MESSAGE).catch(() => {});
         const totals = usageTotals(usageLedger);
-        recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+        recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
         sendEvent({ type: 'usage_summary', usage: totals });
-        res.end();
+        await finishTurn({ status: 'done' });
         return;
       }
       // STEP 6 (P0): any other casual failure ALSO stops here — do NOT fall
@@ -8004,18 +8195,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       });
       sendEvent({ type: 'error', error: casualFailureMessage });
       finalAssistantText = casualFailureMessage;
-      await saveChatTurn(sessionId || 'default', initialLastMessage, casualFailureMessage).catch(() => {});
+      await saveChatTurn(effectiveSessionId, initialLastMessage, casualFailureMessage).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
-      res.end();
+      await finishTurn({ status: 'error', finalError: casualFailureMessage });
       return;
     }
   }
   const allowTools = true;
   systemOptions.conversational = false;
-
-  const turnOwnerKey = ownerKeyForPairing(req.pairingId ?? null);
 
   // Auto-detect reference website URLs when build/similar intent is present.
   // Emitted before the parallel preload batch so the user sees immediate
@@ -8230,6 +8419,18 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
 
   if (activePool.length === 0) {
+    const candidateFiles = [
+      ...(validPriorCheckpoint?.doneFiles ?? []),
+      ...(validPriorCheckpoint?.checkpoint?.mutatedFiles ?? []),
+    ];
+    const doneFiles = await verifyFilesOnDisk(sessionId, candidateFiles);
+    const pendingFiles = sessionId && !browserWork
+      ? await syncPlanTasksProgress(sessionId, doneFiles)
+      : [...(validPriorCheckpoint?.pendingFiles ?? [])];
+    const failedFiles = [...(validPriorCheckpoint?.failedFiles ?? [])];
+    const noKeyMsg = hasIncompleteCheckpoint && (doneFiles.length > 0 || pendingFiles.length > 0)
+      ? `⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি। আগের কাজ সংরক্ষিত আছে (${String(doneFiles.length)}টি ফাইল ডিস্কে সেভড: ${doneFiles.slice(0, 8).join(', ') || 'none'})। বাকি কাজ: ${pendingFiles.slice(0, 8).join(', ') || 'none'}। Keys ট্যাবে একটি সচল API কী যোগ করে "Continue" লিখুন।`
+      : "⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি! Keys ট্যাবে Gemini / Groq / OpenRouter কী যুক্ত করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS — দেখুন README)।";
     addSystemLog({
       level: 'error',
       category: 'auth',
@@ -8237,39 +8438,148 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     });
     sendEvent({
       type: "error",
-      error: "⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি! Keys ট্যাবে Gemini / Groq / OpenRouter কী যুক্ত করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS — দেখুন README)।",
-      isAuthError: true
+      error: noKeyMsg,
+      isAuthError: true,
+      isExhausted: hasIncompleteCheckpoint,
+      doneFiles,
+      pendingFiles,
+      failedFiles,
     });
-    res.end();
+    await finishTurn({
+      status: hasIncompleteCheckpoint ? 'exhausted' : 'error',
+      doneFiles,
+      pendingFiles,
+      failedFiles,
+      finalError: noKeyMsg,
+      isAuthError: true,
+      isExhausted: hasIncompleteCheckpoint,
+    });
     return;
   }
 
   const excludedKeyIds = new Set<string>();
-  // Two full passes over the pool, not one: after every key has been tried
-  // once, selectBestKey returns null and the loop reaches the "no key left"
-  // branch, where the per-minute rollover retry and the network retry live.
-  // With maxAttempts === pool length the loop exited exactly when the pool
-  // was exhausted, so those retries were unreachable dead code (a network
-  // blip on the last key ended the turn with no second chance). The retry
-  // passes each fire at most once and reset attempts, so the loop still
-  // terminates; mixed failures break out at the first "no key left".
-  // STEP 13: mtime of the session preview BEFORE this turn — the store step
-  // only caches when the turn actually (re)wrote the preview file, so a
-  // turn that only talked never caches the previous turn's site.
   let previewMtimeBefore: number | null = null;
   try {
     previewMtimeBefore = (await fs.stat(path.resolve(process.cwd(), sessionPreviewTarget))).mtimeMs;
   } catch { /* no preview yet — any file afterwards is this turn's work */ }
-  // STEP 13: model that actually produced this turn's build (for the cache entry).
   let lastUsedModel: string | null = null;
 
   const maxAttempts = activePool.length * 2;
   let attempts = 0;
   // STEP 15 (a): one checkpoint for the whole turn — every key attempt
-  // resumes from it, so a late 429 does not restart the turn from scratch.
-  // It also survives the per-minute-rollover and network retries below
-  // (they reset `attempts`, not the checkpoint).
+  // resumes from it, and reload/restart/exhaustion persist & resume from it.
   const turnCheckpoint = newTurnCheckpoint();
+  if (validPriorCheckpoint) {
+    const savedCp = validPriorCheckpoint.checkpoint;
+    const candidateFiles = [
+      ...(validPriorCheckpoint.doneFiles ?? []),
+      ...(savedCp?.mutatedFiles ?? []),
+    ];
+    const verifiedDiskFiles = await verifyFilesOnDisk(sessionId, candidateFiles);
+    const remainingPlanTasks = sessionId && !browserWork
+      ? await syncPlanTasksProgress(sessionId, verifiedDiskFiles)
+      : [...(validPriorCheckpoint.pendingFiles ?? [])];
+    if (verifiedDiskFiles.length > 0) {
+      turnCheckpoint.mutatedFiles = verifiedDiskFiles;
+      turnCheckpoint.didMutateFiles = true;
+      turnCheckpoint.calledAnyTool = true;
+    } else if (savedCp?.calledAnyTool) {
+      turnCheckpoint.calledAnyTool = true;
+    }
+    if (savedCp) {
+      turnCheckpoint.planCompleted = Boolean(savedCp.planCompleted);
+      turnCheckpoint.skillsRead = [...(savedCp.skillsRead ?? [])];
+      turnCheckpoint.verificationDone = Boolean(savedCp.verificationDone);
+      turnCheckpoint.reviewed = Boolean(savedCp.reviewed);
+      turnCheckpoint.repairRounds = savedCp.repairRounds ?? 0;
+      turnCheckpoint.repairOutputTokens = savedCp.repairOutputTokens ?? 0;
+      if (req.resumeFromRestart) {
+        turnCheckpoint.roundsCompleted = savedCp.roundsCompleted ?? 0;
+        turnCheckpoint.continuationNudges = savedCp.continuationNudges ?? 0;
+        turnCheckpoint.turnStartedAtMs = savedCp.turnStartedAtMs ?? 0;
+        turnCheckpoint.committedText = validPriorCheckpoint.committedText || '';
+        turnCheckpoint.geminiLastToolResults = savedCp.geminiLastToolResults || '';
+        turnCheckpoint.geminiHasProgress = Boolean(savedCp.geminiHasProgress || verifiedDiskFiles.length > 0);
+        if (savedCp.openAiTailMessages && savedCp.openAiTailMessages.length > 0) {
+          turnCheckpoint.openAiMessages = savedCp.openAiTailMessages.map((m) => ({
+            role: m.role,
+            content: m.content,
+            ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+          }));
+        }
+      }
+    }
+    if (validPriorCheckpoint.failedFiles?.length) {
+      turnCheckpoint.failedFiles = [...validPriorCheckpoint.failedFiles];
+    }
+    const resumeSummaryLines = [
+      verifiedDiskFiles.length > 0
+        ? `Files ALREADY completed & saved on disk (DO NOT rewrite or redo these unless fixing an explicit defect): ${verifiedDiskFiles.join(', ')}`
+        : 'Files completed so far: (none yet)',
+      remainingPlanTasks.length > 0
+        ? `Remaining pending tasks / files to finish next: ${remainingPlanTasks.join(', ')}`
+        : 'Remaining tasks: inspect existing workspace files and complete any unfinished requirements before verifying.',
+      validPriorCheckpoint.failedFiles?.length
+        ? `Files that failed earlier and still need attention: ${validPriorCheckpoint.failedFiles.join(', ')}`
+        : '',
+    ].filter(Boolean).join('\n');
+    lastMessage += `\n\n[SAVED CHECKPOINT RESUME — CONTINUE FROM CHECKPOINT WITHOUT REDOING COMPLETED FILES]:\n${resumeSummaryLines}`;
+    emitActionStep(
+      sendEvent,
+      'command',
+      req.resumeFromRestart ? 'Resumed interrupted turn after server restart' : 'Resuming from saved checkpoint',
+      `${String(verifiedDiskFiles.length)} saved file(s) · ${String(remainingPlanTasks.length)} pending task(s)`,
+      { status: 'done' },
+    );
+    sendEvent({
+      type: 'action',
+      action: `🔄 Checkpoint loaded: ${String(verifiedDiskFiles.length)} saved file(s) kept on disk, ${String(remainingPlanTasks.length)} remaining task(s). Continuing without redoing finished files...`,
+    });
+  }
+
+  turnCheckpoint.onSync = (cp) => {
+    const openAiTail = cp.openAiMessages
+      ? cp.openAiMessages.slice(1).slice(-14).map((m) => ({
+          role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+          content: typeof m.content === 'string' ? m.content.slice(0, 2000) : null,
+          ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+        }))
+      : undefined;
+    syncTurnCheckpointData(activeTurn, {
+      roundsCompleted: cp.roundsCompleted,
+      mutatedFiles: cp.mutatedFiles,
+      didMutateFiles: cp.didMutateFiles,
+      calledAnyTool: cp.calledAnyTool,
+      planCompleted: cp.planCompleted,
+      skillsRead: cp.skillsRead,
+      repairRounds: cp.repairRounds,
+      repairOutputTokens: cp.repairOutputTokens,
+      turnStartedAtMs: cp.turnStartedAtMs,
+      verificationDone: cp.verificationDone,
+      continuationNudges: cp.continuationNudges,
+      reviewed: cp.reviewed,
+      geminiLastToolResults: cp.geminiLastToolResults || undefined,
+      geminiHasProgress: cp.geminiHasProgress,
+      openAiTailMessages: openAiTail,
+    });
+  };
+  turnCheckpoint.onFailover = (info) => {
+    recordTurnFailedApi(activeTurn, {
+      keyId: info.keyId,
+      keyName: info.keyName || info.provider || 'API',
+      provider: info.provider || 'unknown',
+      model: info.model,
+      reason: info.reason,
+      statusCode: info.statusCode,
+      timestamp: Date.now(),
+    });
+  };
+  turnCheckpoint.onFailedFile = (fp) => {
+    recordTurnFailedFile(activeTurn, fp);
+  };
+  // Initial checkpoint save so interrupted turns immediately survive crash/refresh
+  turnCheckpoint.onSync(turnCheckpoint);
+
   let succeeded = false;
   let sawDailyFreeLimit = false;
   let sawRateLimit = false;
@@ -8503,7 +8813,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // Browse-job cancel: long worker polls check this every round so
           // a stopped turn ends the poll instead of hanging up to 10 min.
           // S13-H3: job turns also stop when their job is cancelled.
-          isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId }),
+          isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId }),
           onAskQuestion: (questions) => {
             // S01 M-4 (R1): longer id (16 base36 chars, not 6) + the
             // asking pairing stamped on the entry, so only that pairing
@@ -8512,16 +8822,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             return new Promise((resolve) => {
               const timer = setTimeout(() => {
                 if (pendingQuestionResolvers.delete(questionId)) {
+                  clearPendingQuestionFromTurn(sessionId, questionId);
                   resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
                 }
               }, 120000);
               pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null), sessionId, jobId: req.jobId });
-              res.once('close', () => {
-                if (pendingQuestionResolvers.delete(questionId)) {
-                  clearTimeout(timer);
-                  resolve({ answers: {}, skipped: true, notes: 'Client disconnected.' });
-                }
-              });
+              // Note: page reload/disconnect must NOT auto-skip ask_question;
+              // the modal re-hydrates when the client re-attaches, and
+              // explicit Stop / Take over cancels via cancelPendingQuestions.
               sendEvent({
                 type: 'ask_question',
                 questionId,
@@ -8569,7 +8877,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           let geminiChainErr: unknown = null;
           let triedVertexExpress = false;
 
-          for (const candidateModel of geminiChain) {
+          for (let modelIdx = 0; modelIdx < geminiChain.length; modelIdx++) {
+            if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
+            const candidateModel = geminiChain[modelIdx];
             usedModel = candidateModel;
             try {
               const execCtx = buildExecCtx(async (sys, usr) => {
@@ -8601,10 +8911,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               geminiChainErr = null;
               break;
             } catch (mErr: unknown) {
-              // H2 (R1): an escalation is not a model failure — rethrow
-              // at once so the outer key loop rotates to an OpenRouter
-              // key instead of retrying it here (the Vertex retry /
-              // quota logic below would misclassify it).
+              // Explicit Stop/Take over: never rotate or record a model error.
+              if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) {
+                geminiChainErr = null;
+                break;
+              }
               if (isEscalateToOpenRouterError(mErr)) throw mErr;
               geminiChainErr = mErr;
               const mMsg = errMsgText(mErr);
@@ -8646,52 +8957,39 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   geminiChainErr = null;
                   break;
                 } catch (vErr: unknown) {
-                  // H2 (R1): same as above — never swallow an escalation.
+                  if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) {
+                    geminiChainErr = null;
+                    break;
+                  }
                   if (isEscalateToOpenRouterError(vErr)) throw vErr;
                   geminiChainErr = vErr;
                 }
               }
-              // 429 / quota is a PER-KEY limit, not a model problem: do NOT
-              // mark the model failed and do NOT drop to a weaker model on
-              // this key. Break out so the outer loop rotates to the NEXT
-              // KEY with the SAME model (zero quality loss). Only 404/503
-              // (model unavailable for this key/project) fall through to the
-              // next model on the same key.
+              const nextBackupModel = geminiChain[modelIdx + 1];
               const isQuota = mStatus === 429 || /429|quota|resource_exhausted|rate limit|free-models-per-day/i.test(mMsg);
               if (isQuota) {
-                // Record this (model, key) pair as 429'd this turn. Rotate
-                // keys on the SAME model first; drop to the next live model
-                // ONLY when every Gemini key has 429'd on this model.
                 let hitKeys = gemini429ByModel.get(candidateModel);
                 if (!hitKeys) { hitKeys = new Set(); gemini429ByModel.set(candidateModel, hitKeys); }
                 hitKeys.add(key.id);
                 const allKeysHit = shouldDropGeminiModel(hitKeys, geminiKeyIds);
                 if (allKeysHit) {
                   failedGeminiModels.add(candidateModel);
+                  recordTurnFailedApi(activeTurn, { keyId: key.id, keyName: key.name, provider: key.provider, model: candidateModel, reason: '429 rate/quota limit across keys', statusCode: 429, timestamp: Date.now() });
+                  const nextLabel = nextBackupModel || 'next available provider';
                   sendEvent({
                     type: "action",
-                    action: `⚡ ${candidateModel}: সব কী-তে লিমিট — পরের Gemini মডেলে যাওয়া হচ্ছে...`
+                    action: `⚡ ${key.name} (${candidateModel}): সব কী-তে লিমিট — ${nextLabel}-এ যাওয়া হচ্ছে...`
                   });
+                  emitActionStep(sendEvent, 'command', `Failover: ${candidateModel} → ${nextLabel}`, 'All Gemini keys hit 429 quota limit', { status: 'done' });
                   continue;
                 }
                 sendEvent({
                   type: "action",
-                  action: `⚡ ${candidateModel}: this key hit its limit — rotating to the next key, same model...`
+                  action: `⚡ ${key.name} (${candidateModel}): quota/429 limit — rotating to next key, same model...`
                 });
                 break;
               }
-              // FIX (2026-11-27): a 401/auth failure is a PER-KEY problem,
-              // not a model problem — the model is fine for other keys. The
-              // old code added the model to failedGeminiModels on ANY
-              // failure, so four keys with bad keys burned all four models
-              // and the next key got an empty chain (silent empty reply).
-              // Only 404/503 (model unavailable) blacklists the model.
               const isAuth = mStatus === 401 || /401|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|User not found/i.test(mMsg);
-              // Network/transport errors are RETRYABLE like 503/404: the
-              // model is fine, the connection broke — try the next model on
-              // this key (fresh connection), then the outer loop rotates to
-              // the next key. The old code threw here, short-circuiting the
-              // whole model chain on the first network blip.
               const isNetwork = isNetworkErrorMessage(mMsg);
               const isModelRetryable =
                 mStatus === 503 ||
@@ -8699,21 +8997,30 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 isNetwork ||
                 /503|404|high demand|UNAVAILABLE|not found|not supported/i.test(mMsg);
               if (isAuth || !isModelRetryable) throw geminiChainErr;
+              const failReason = isNetwork ? 'network/timeout error' : `HTTP ${String(mStatus || 503)} unavailable`;
+              recordTurnFailedApi(activeTurn, { keyId: key.id, keyName: key.name, provider: key.provider, model: candidateModel, reason: scrubKeyMaterial(failReason), statusCode: mStatus, timestamp: Date.now() });
+              const nextLabel = nextBackupModel || 'next API key';
               if (isNetwork) {
-                // The model itself is fine — do NOT blacklist it for the
-                // turn (the next key gets the full chain again).
                 sendEvent({
                   type: "action",
-                  action: `⚠️ নেটওয়ার্ক সমস্যায় ${candidateModel} সাড়া দেয়নি — পরের Gemini মডেল দিয়ে আবার চেষ্টা করা হচ্ছে...`
+                  action: `⚠️ নেটওয়ার্ক সমস্যায় ${candidateModel} সাড়া দেয়নি — ${nextLabel} দিয়ে আবার চেষ্টা করা হচ্ছে...`
                 });
+                emitActionStep(sendEvent, 'command', `Failover: ${candidateModel} → ${nextLabel}`, 'Network/timeout error — retrying', { status: 'done' });
               } else {
                 failedGeminiModels.add(candidateModel);
                 sendEvent({
                   type: "action",
-                  action: `⚡ ${candidateModel} unavailable, switching to backup Gemini model...`
+                  action: `⚡ ${candidateModel} unavailable (${failReason}) — moving to ${nextLabel}...`
                 });
+                emitActionStep(sendEvent, 'command', `Failover: ${candidateModel} → ${nextLabel}`, failReason, { status: 'done' });
               }
             }
+          }
+
+          if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) {
+            await settleAttemptReservation();
+            emitActionStep(sendEvent, 'command', `Stopped (${key.name})`, 'Cancelled by user', { id: keyStepId, status: 'done' });
+            break;
           }
 
           if (geminiChainErr) {
@@ -8931,19 +9238,16 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           break;
         }
       } catch (err: unknown) {
+        if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) {
+          await settleAttemptReservation();
+          emitActionStep(sendEvent, 'command', `Stopped (${key.name})`, 'Cancelled by user', { id: keyStepId, status: 'done' });
+          break;
+        }
         const errMsg = errMsgText(err, 'Unknown error');
         const errStatus = errStatusNum(err);
         const errCode = errCodeVal(err);
         lastFailureMessage = errMsg;
-        // R1 C1: a tool-failure escalation is not a key failure — the key
-        // is fine, it just cannot serve an OpenRouter id. Park the model,
-        // steer the next selection at an OpenRouter key, and skip the
-        // cooldown/auth handling below (no cooldown for a healthy key).
         if (isEscalateToOpenRouterError(err)) {
-          // M15: the escalation came after successful model rounds on
-          // this key, so the key did connect — close its step as done
-          // (the model that served may be a chain fallback, not the
-          // head, so the label stays "Selected key").
           keyConnected = true;
           emitActionStep(sendEvent, 'command', `Selected key ${key.name} (${activeModel})`, `Connected — continuing on OpenRouter ${err.model}`, { id: keyStepId, status: 'done' });
           sawEscalation = true;
@@ -8963,33 +9267,18 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           });
           continue;
         }
-        // M15: this key never served a model round — close its
-        // "Selected key" step as failed instead of leaving it
-        // spinning while the loop rotates to the next key. (A later
-        // failure after recordKeySuccess is not a key failure, so
-        // keyConnected guards the marking.)
         if (!keyConnected) {
           emitActionStep(sendEvent, 'command', `Selected key ${key.name} (${activeModel}) (failed)`, scrubKeyMaterial(errMsg).slice(0, 600), { id: keyStepId, status: 'error', isError: true });
         }
         const isDailyFreeLimit = /free-models-per-day/i.test(errMsg);
         const is429 = errStatus === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
         const is503 = errStatus === 503 || errStatus === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
-        // M1: a model is "not supported" ONLY on a real 404 or the explicit
-        // "not supported for generateContent" message — a bare "not found"
-        // in a 503/overload body is transient, not a dead model.
         const isModelNotSupported = errStatus === 404 || /not supported for generateContent/i.test(errMsg);
         const isQuotaExceeded = is429 || /quota exceeded|resource_exhausted/i.test(errMsg);
         const isAuthError = errStatus === 401 || errCode === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
         const isNetworkError = isNetworkErrorMessage(errMsg);
 
-        // Which budget did this 429 hit? RPM/TPM = per-minute (seconds-long,
-        // rolling reset); RPD = daily (until midnight Pacific). Parsed from
-        // the provider's error text — never assumed. Retry-After is read from
-        // the message when present ("retry after 42s" / "retry in 42 seconds").
         const limitKind: RateLimitKind | null = is429 ? classifyRateLimit(errStatus === 429 ? 429 : undefined, errMsg) : null;
-        // A Gemini RPD 429 sets sawRateLimit but never matched
-        // /free-models-per-day/, so it landed in the per-minute message.
-        // classifyRateLimit knows the budget from the error text — trust it.
         if (limitKind === 'rpd') sawDailyFreeLimit = true;
         const retryAfterMatch = /retry[- ]after\s*[:=]?\s*(\d+)|retry in\s+(\d+)\s*s/i.exec(errMsg);
         const retryAfterSec = retryAfterMatch ? Number(retryAfterMatch[1] || retryAfterMatch[2]) : parseRetryAfter(null);
@@ -9004,7 +9293,21 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         if (isAuthError) sawAuthError = true;
         if (isNetworkError) sawNetworkError = true;
 
+        const nextCandidateHint = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId).key;
+        const nextKeyDesc = nextCandidateHint
+          ? `${nextCandidateHint.name} (${nextCandidateHint.provider.toUpperCase()})`
+          : 'next fallback API';
+
         if (isAuthError) {
+          recordTurnFailedApi(activeTurn, {
+            keyId: key.id,
+            keyName: key.name,
+            provider: key.provider,
+            model: activeModel,
+            reason: '401 Unauthorized / Invalid key',
+            statusCode: 401,
+            timestamp: Date.now(),
+          });
           addSystemLog({
             level: 'error',
             category: 'auth',
@@ -9027,15 +9330,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401);
           sendEvent({
             type: "action",
-            action: `❌ ${key.name}: Invalid API Key (Unauthorized). Key has been disabled.`
+            action: `❌ ${key.name} (${key.provider.toUpperCase()} • ${activeModel}) failed (401 Unauthorized) — moving to ${nextKeyDesc}...`
           });
+          emitActionStep(sendEvent, 'command', `Failover: ${key.name} → ${nextKeyDesc}`, '401 Unauthorized / invalid key', { status: 'done' });
         } else {
-          // Auto-heal ONLY when the model itself is unavailable (404 /
-          // "not supported for generateContent"). A quota 429 must NEVER
-          // rewrite the key's model to Flash-Lite: rotation to the next
-          // key keeps the SAME model (Hydrogen-first). A 503 is transient
-          // overload — it only rotates/cools down the key this turn (see
-          // the cooldown below), never rewrites key.model (M1).
           if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.5-flash-lite') {
             const oldModel = key.model;
             key.model = 'gemini-3.5-flash-lite';
@@ -9055,10 +9353,6 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             });
           }
 
-          // Cooldown by budget kind. RPM/TPM: short (~65s or Retry-After) —
-          // the next key has a fresh per-minute budget, so the request goes
-          // through with no wait. RPD: parked until midnight Pacific.
-          // The UI never sees a raw 429 — only the plain-words label.
           const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' : null);
           let cooldownSec: number;
           if (kind) {
@@ -9073,6 +9367,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const friendly = kind
             ? limitLabel(kind, kind === 'rpd' ? undefined : cooldownSec)
             : (isNetworkError ? 'network error — retrying with the next key' : (is429 ? 'rate limit — retrying shortly' : 'provider error'));
+          recordTurnFailedApi(activeTurn, {
+            keyId: key.id,
+            keyName: key.name,
+            provider: key.provider,
+            model: activeModel,
+            reason: friendly,
+            statusCode: errStatus,
+            timestamp: Date.now(),
+          });
           addSystemLog({
             level: 'warn',
             category: isQuotaExceeded ? 'rate_limit' : 'execution',
@@ -9083,8 +9386,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           });
           sendEvent({
             type: "action",
-            action: `⚠️ ${key.name}: ${friendly}. Auto-rotating to next healthy API key...`
+            action: `⚠️ ${key.name} (${key.provider.toUpperCase()} • ${activeModel}) failed (${friendly}) — moving to ${nextKeyDesc}...`
           });
+          emitActionStep(sendEvent, 'command', `Failover: ${key.name} → ${nextKeyDesc}`, `${key.provider.toUpperCase()} • ${activeModel}: ${friendly}`, { status: 'done' });
           sendEvent({
             type: "key_cooldown",
             keyId: key.id,
@@ -9095,10 +9399,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         }
       }
     } else {
-      // No key left to try. If EVERY failure this turn was a per-minute
-      // (RPM/TPM) limit — never daily, never auth — the budgets roll over
-      // every minute, so wait once (Retry-After, max 60s) and retry the pool
-      // with fresh per-minute budgets instead of failing the turn.
+      if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
       if (sawRpmLimit && !sawDailyFreeLimit && !sawAuthError && !didMinuteRolloverRetry) {
         didMinuteRolloverRetry = true;
         const waitSec = Math.max(1, Math.min(60, lastRetryAfterSec || 60));
@@ -9110,7 +9411,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sendEvent({ type: 'action', action: `⏱️ সব কী-তে per-minute limit — ${String(waitSec)}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
         sendEvent({ type: 'rate_limit_wait', kind: 'rpm', waitSec });
         await new Promise(r => setTimeout(r, waitSec * 1000));
-        // The minute rolled over: clear per-minute cooldowns and retry every key once.
+        if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
         for (const k of activePool) {
           const st = getOrCreateStats(k.id);
           if (st.limitKind === 'rpm' || st.limitKind === 'tpm') st.cooldownUntil = 0;
@@ -9120,10 +9421,6 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sawRpmLimit = false;
         continue;
       }
-      // Every failure this turn was a NETWORK error (never quota, never
-      // auth): the connection blipped, not the keys. Wait briefly and retry
-      // the pool once with fresh connections — same pattern as the per-minute
-      // rollover retry above — instead of failing the turn outright.
       if (sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !sawRateLimit && !sawProviderOverload && !didNetworkRetry) {
         didNetworkRetry = true;
         const waitSec = 5;
@@ -9134,8 +9431,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         });
         sendEvent({ type: 'action', action: `🌐 নেটওয়ার্ক সমস্যা — ${String(waitSec)}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
         await new Promise(r => setTimeout(r, waitSec * 1000));
-        // Clear only the cooldowns this turn's network errors set, so the
-        // retry re-tries exactly the keys that failed on the network.
+        if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
         for (const k of activePool) {
           const st = getOrCreateStats(k.id);
           if (st.lastError && isNetworkErrorMessage(st.lastError)) st.cooldownUntil = 0;
@@ -9154,26 +9450,19 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
-  // SEC-M1: settle the last attempt's reservation — a failed final
-  // attempt never reaches the top of a next iteration, so its held use
-  // is refunded here (a succeeded attempt already recorded with
-  // alreadyReserved, so the settle is a no-op for it).
   await settleAttemptReservation();
 
+  const wasCancelledBeforeFallback = isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId });
   // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
-  if (!succeeded && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
+  if (!succeeded && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
     const client = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
-      // ERR-H3: same 120 s bound as the main-loop client.
       httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }
     });
     const fallbackChain = buildGeminiModelChain(explicitGeminiModel, Boolean(explicitGeminiModel));
 
     for (const fallbackModel of fallbackChain) {
-      // SEC-M1: the studio fallback used to send with no budget
-      // accounting at all — reserve one daily use per fallback-model
-      // attempt (same reserve-then-send as the main loop), refund on
-      // failure, record with alreadyReserved on success.
+      if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
       const fbReserved = await persistReserveDailyUse('gemini', process.env.GEMINI_API_KEY).catch(() => false);
       if (!fbReserved) {
         sawDailyFreeLimit = true;
@@ -9200,10 +9489,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
         const fbExecCtx: ToolExecutionContext = {
           sessionId,
-          // SEC-H1 (Phase 2): the fallback loop's verify self-fetch needs
-          // the turn's pairing id for the /projects pairing gate.
           pairingId: req.pairingId ?? null,
-          // S13-H3: the fallback loop stops when this job is cancelled.
           jobId: req.jobId,
           llmInvoker: async (sys, usr) => {
             const subRes = await client.models.generateContent({
@@ -9213,6 +9499,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             });
             return subRes.text || '';
           },
+          isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId }),
           onAgentStep: (agentStep) => {
             emitActionStep(sendEvent, agentStep.kind, agentStep.label, agentStep.detail, {
               id: agentStep.id,
@@ -9238,20 +9525,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           allowTools,
           usageLedger,
           turnCheckpoint,
-          // A20 H7: high planning effort runs in high-thinking mode.
           turnReasoningEffort(initialLastMessage, turnTask)
         );
 
         succeeded = true;
         lastUsedModel = fallbackModel;
+        finalAssistantText = fullText;
         persistStickyKeyId("studio_primary");
-        // SEC-M1: record the fallback send against the reserved use
-        // (skipSticky keeps the legacy "studio_primary" sticky value).
         await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true });
 
-        // H32 (round-2): see the main-loop sites above — chat HTML deploys
-        // only when the turn wrote no files, and success is announced only
-        // when the deployed page verifies.
         if (!turnCheckpoint.didMutateFiles) {
           const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
           if (deployed.success) {
@@ -9269,16 +9551,22 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         }
 
         emitActionStep(sendEvent, 'respond', 'Responded', undefined, { status: 'done' });
-        sendEvent({ type: "done", keyId: "studio_primary", model: fallbackModel });
+        sendEvent({ type: "done", fullText, keyId: "studio_primary", model: fallbackModel });
         break;
       } catch (fbErr: unknown) {
-        // SEC-M1: the fallback attempt failed — refund its reservation.
         await persistRefundDailyUse('gemini', process.env.GEMINI_API_KEY).catch(() => {});
+        if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
         const fbMsg = errMsgText(fbErr);
         lastFailureMessage = fbMsg;
-        // R1 C1: the fallback Gemini loop escalated too — there is no
-        // OpenRouter key left to rotate to (the pool is exhausted), so
-        // trying more fallback models would only re-trigger the guard.
+        recordTurnFailedApi(activeTurn, {
+          keyId: 'studio_primary',
+          keyName: 'Primary Studio Engine',
+          provider: 'gemini',
+          model: fallbackModel,
+          reason: scrubKeyMaterial(fbMsg).slice(0, 160),
+          statusCode: errStatusNum(fbErr),
+          timestamp: Date.now(),
+        });
         if (isEscalateToOpenRouterError(fbErr)) {
           sawEscalation = true;
           escalatedModel = fbErr.model;
@@ -9297,52 +9585,79 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
-  if (!succeeded) {
-    let finalUserError = "⚠️ প্রোভাইডার সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।";
+  const wasExplicitlyCancelled = isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId });
+  let finalStatus: 'done' | 'exhausted' | 'error' | 'cancelled' = 'done';
+  let doneFiles: string[] = [];
+  let pendingFiles: string[] = [];
+  let failedFiles: string[] = [...new Set([...(turnCheckpoint.failedFiles ?? []), ...activeTurn.record.failedFiles])];
+  let finalErrorText: string | undefined;
+  let finalErrorAuth = false;
+
+  if (!succeeded && wasExplicitlyCancelled) {
+    finalStatus = 'cancelled';
+    const stopNote = '⏹ Turn stopped — you took over the browser.';
+    finalAssistantText = stopNote;
+    emitActionStep(sendEvent, 'respond', 'Stopped by user', undefined, { status: 'done' });
+    sendEvent({ type: 'done', fullText: stopNote, cancelled: true });
+  } else if (!succeeded) {
+    finalStatus = 'exhausted';
+    doneFiles = await verifyFilesOnDisk(sessionId, [
+      ...turnCheckpoint.mutatedFiles,
+      ...activeTurn.record.modifiedFiles,
+    ]);
+    pendingFiles = sessionId && !browserWork
+      ? await syncPlanTasksProgress(sessionId, doneFiles)
+      : [];
+    const failedApiSummary = summarizeFailedApis(activeTurn.record.failedApis);
+
+    let baseError = "⚠️ কোনো কাজ করা API বা মডেল এই মুহূর্তে পাওয়া যায়নি।";
     let finalIsAuthError = false;
 
-    // No provider keys at all (the router had nothing to call): say so in
-    // Bengali and point at the Keys tab — never wrap the raw rotation error
-    // ("No openrouter key is configured; trying ...") in the reply.
-    // FIX (2026-11-27): the old check also matched /No .* key is
-    // configured/ — but that text comes from a ROUTER sub-call (the embedded
-    // router, or the planner's chatOnce) when ONE provider has no key, while
-    // this turn's pool may hold keys for other providers. Matching it here
-    // reported "no key at all" when keys existed (repro: a pool holding only
-    // a custom key ended with the no-key message). The genuine keyless case
-    // never reaches this block: it is handled by the activePool.length === 0
-    // early return above and by the casual path's NO_PROVIDER_KEYS_CODE
-    // check — so only the exact no-keys message/code counts here.
     if (/কোনো API key বসানো হয়নি|NO_PROVIDER_KEYS/i.test(lastFailureMessage)) {
-      finalUserError = NO_PROVIDER_KEYS_MESSAGE;
+      baseError = NO_PROVIDER_KEYS_MESSAGE;
       finalIsAuthError = true;
     } else if (sawEscalation) {
-      // R1 C1: the cheap model kept failing tool calls and the turn was
-      // supposed to continue on OpenRouter — but no OpenRouter key was
-      // available to take over. Say that plainly instead of blaming the
-      // provider; the fix is adding an OpenRouter key.
-      finalUserError = "⚠️ সস্তা মডেল বারবার টুল কলে ব্যর্থ হচ্ছিল, তাই OpenRouter ফ্রি মডেলে যাওয়ার কথা ছিল — কিন্তু কোনো OpenRouter কী পাওয়া যায়নি। 🔑 API Keys মেনুতে একটি OpenRouter কী যুক্ত করুন।";
+      baseError = "⚠️ সস্তা মডেল বারবার টুল কলে ব্যর্থ হচ্ছিল, তাই OpenRouter ফ্রি মডেলে যাওয়ার কথা ছিল — কিন্তু কোনো OpenRouter কী পাওয়া যায়নি। 🔑 API Keys মেনুতে একটি OpenRouter কী যুক্ত করুন।";
     } else if (sawDailyFreeLimit) {
-      finalUserError = "⚠️ আপনার ফ্রি কী-গুলোর দৈনিক লিমিট শেষ হয়ে গেছে (দৈনিক কোটা পূর্ণ)। চালু রাখতে 🔑 API Keys মেনুতে নতুন একটি Gemini / Groq / OpenRouter কী যুক্ত করুন, অথবা মধ্যরাত (Pacific) পর্যন্ত অপেক্ষা করুন।";
+      baseError = "⚠️ সব API কী-গুলোর দৈনিক লিমিট (RPD/Quota) পূর্ণ হয়ে গেছে।";
     } else if (sawRateLimit && !sawAuthError) {
-      finalUserError = "⚠️ বর্তমান API কী-গুলোর per-minute রেট লিমিট পূর্ণ হয়েছে। অনুগ্রহ করে ৩০-৬০ সেকেন্ড অপেক্ষা করুন অথবা 🔑 মেনুতে বিকল্প কী যুক্ত করুন।";
+      baseError = "⚠️ সব API কী-গুলোর per-minute রেট লিমিট পূর্ণ হয়েছে।";
     } else if (sawProviderOverload && !sawAuthError) {
-      finalUserError = "⚠️ এআই মডেল প্রোভাইডার সাময়িকভাবে অতিরিক্ত ব্যস্ত (503 High Demand / Provider Error)। অনুগ্রহ করে কয়েক সেকেন্ড পর আবার চেষ্টা করুন।";
+      baseError = "⚠️ সব এআই মডেল প্রোভাইডার এই মুহূর্তে ব্যস্ত/অকার্যকর (503 High Demand / Provider Error)।";
     } else if (sawAuthError) {
-      finalUserError = "⚠️ আপনার যুক্ত করা সিক্রেট কীগুলোতে অনুমোদন সমস্যা রয়েছে (401 Unauthorized / Invalid Key)। অনুগ্রহ করে 🔑 মেনু থেকে কীগুলোর স্থিতি চেক করুন।";
+      baseError = "⚠️ যুক্ত করা সিক্রেট কীগুলোতে অনুমোদন সমস্যা রয়েছে (401 Unauthorized / Invalid Key)।";
       finalIsAuthError = true;
     } else if (sawNetworkError) {
-      finalUserError = "⚠️ নেটওয়ার্ক সমস্যায় মডেল সাড়া দেয়নি — সব কী ও মডেল ঘুরিয়ে চেষ্টা করা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
+      baseError = "⚠️ নেটওয়ার্ক সমস্যায় সব কী ও মডেল ব্যর্থ হয়েছে।";
     } else if (lastFailureMessage) {
-      // R5 M1 (defence in depth): the thrown errors above are scrubbed at
-      // their own boundaries, but lastFailureMessage is the raw text the
-      // per-key loop stored — scrub it again here, where it is built for
-      // the pairing's browser. Classification above already ran on the raw
-      // text (the NO_PROVIDER_KEYS check reads the same string, and the
-      // scrub removes only key-shaped material, never those words).
-      finalUserError = `⚠️ রিকোয়েস্ট সম্পন্ন করা যায়নি: ${scrubKeyMaterial(lastFailureMessage).slice(0, 180)}`;
+      baseError = `⚠️ সব API চেষ্টা ব্যর্থ হয়েছে: ${scrubKeyMaterial(lastFailureMessage).slice(0, 180)}`;
     }
 
+    const doneLine = doneFiles.length > 0
+      ? `\n• সংরক্ষিত ফাইল (ডিস্কে রাখা হয়েছে): ${doneFiles.join(', ')}`
+      : '\n• সংরক্ষিত ফাইল: এখনো কোনো ফাইল লেখা হয়নি';
+    const pendingLine = pendingFiles.length > 0
+      ? `\n• বাকি ফাইল/কাজ: ${pendingFiles.join(', ')}`
+      : '';
+    const failedFileLine = failedFiles.length > 0
+      ? `\n• ব্যর্থ ফাইল: ${failedFiles.join(', ')}`
+      : '';
+    const apisLine = failedApiSummary !== 'none'
+      ? `\n• ব্যর্থ API/মডেলসমূহ: ${failedApiSummary}`
+      : '';
+    const resumeHint = '\n• পরবর্তী ধাপ: চেকপয়েন্ট সংরক্ষিত আছে — নতুন/সক্রিয় API কী যোগ করে অথবা "Continue" লিখে বাকি কাজ শুরু করুন (সম্পন্ন ফাইলগুলো পুনরায় লেখা হবে না)।';
+
+    const finalUserError = `${baseError}${apisLine}${doneLine}${pendingLine}${failedFileLine}${resumeHint}`;
+    finalErrorText = finalUserError;
+    finalErrorAuth = finalIsAuthError;
+
+    emitActionStep(
+      sendEvent,
+      'respond',
+      'All APIs exhausted — checkpoint saved',
+      scrubKeyMaterial(`${String(doneFiles.length)} saved · ${String(pendingFiles.length)} pending · ${failedApiSummary}`).slice(0, 600),
+      { status: 'error', isError: true },
+    );
     addSystemLog({
       level: 'error',
       category: finalIsAuthError ? 'auth' : sawRateLimit ? 'rate_limit' : 'execution',
@@ -9351,15 +9666,23 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     sendEvent({
       type: "error",
       error: finalUserError,
-      isAuthError: finalIsAuthError
+      isAuthError: finalIsAuthError,
+      isExhausted: true,
+      failedApis: activeTurn.record.failedApis,
+      doneFiles,
+      pendingFiles,
+      failedFiles,
     });
+  } else {
+    doneFiles = await verifyFilesOnDisk(sessionId, [
+      ...turnCheckpoint.mutatedFiles,
+      ...activeTurn.record.modifiedFiles,
+    ]);
+    pendingFiles = sessionId && !browserWork
+      ? await syncPlanTasksProgress(sessionId, doneFiles)
+      : [];
   }
 
-  // STEP 13 (P1): store a successful build in the response cache so an
-  // exact repeat serves from cache with zero model calls. Only when this
-  // turn actually (re)wrote the session preview file (mtime guard above)
-  // and the HTML is within the size bound — a rebuild-anyway turn also
-  // stores, refreshing the entry with the fresh build.
   if (succeeded && isBuildTurn && finalAssistantText && buildCacheKeyValue) {
     try {
       const absPreview = path.resolve(process.cwd(), sessionPreviewTarget);
@@ -9384,12 +9707,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     } catch { /* preview unreadable — skip caching this turn */ }
   }
 
-  // Save the turn to server chat history + record usage for the UI.
   if (finalAssistantText) {
-    await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText).catch(() => {});
+    await saveChatTurn(effectiveSessionId, initialLastMessage, finalAssistantText).catch(() => {});
   }
-  // Per-chat memory write-back (docs/PER_CHAT_MEMORY.md): record this
-  // turn's files changed. Fire-and-forget — never blocks the reply.
   if (sessionId) {
     recordChatTurn(sessionId, {
       userText: initialLastMessage,
@@ -9397,25 +9717,82 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       filesChanged: turnCheckpoint.mutatedFiles,
     }).catch(() => {});
   }
-  // S1 — version checkpoint: snapshot projects/<sessionId>/ after a
-  // successful turn. createVersion is a no-op when there is no project
-  // dir, dedupes unchanged content (no duplicate version), caps at 20
-  // per project, and never throws — a failed snapshot must never fail
-  // the turn. Only successful turns snapshot, so a failed turn cannot
-  // overwrite the last good version with a broken state.
   if (succeeded && sessionId) {
     await createVersion(sessionId, initialLastMessage).catch(() => {});
   }
   const totals = usageTotals(usageLedger);
-  recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
-  // Feature 2 — task history: the files this turn wrote (from the
-  // checkpoint), for the background-job runner to attach to the Job.
-  recordLastTurnFiles(sessionId || 'default', turnCheckpoint.mutatedFiles);
+  recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+  recordLastTurnFiles(effectiveSessionId, turnCheckpoint.mutatedFiles);
   sendEvent({ type: 'usage_summary', usage: totals });
 
-  // L10: prune this turn's cancellation flag at turn end so a stopped turn
-  // never leaves a stale entry in cancelledTurns (the next turn also
-  // clears it at start, but the set should not grow unboundedly).
-  clearTurnCancellation(sessionId);
-  res.end();
+  await finishTurn({
+    status: finalStatus,
+    doneFiles,
+    pendingFiles,
+    failedFiles,
+    finalError: finalErrorText,
+    isAuthError: finalErrorAuth,
+    isExhausted: finalStatus === 'exhausted',
+  });
+  } catch (unhandledErr: unknown) {
+    const errText = scrubKeyMaterial(errMsgText(unhandledErr, 'Unexpected orchestrator error')).slice(0, 500);
+    if (!finalized) {
+      sendEvent({ type: 'error', error: errText });
+      await finishTurn({ status: 'error', finalError: errText });
+    }
+  }
+}
+
+/**
+ * Resume any interrupted `'running'` chat turns persisted on disk after a
+ * server restart. Turns belonging to active background jobs (`jobs.ts`) are
+ * skipped here because `startJobWorker()` re-queues and drives them.
+ */
+export async function resumeInterruptedChatTurns(): Promise<number> {
+  const interrupted = await listInterruptedTurnCheckpoints().catch(() => []);
+  if (!interrupted.length) return 0;
+
+  const jobs = await listJobs().catch(() => []);
+  const activeJobIds = new Set(
+    jobs.filter((j) => j.status === 'queued' || j.status === 'working').map((j) => j.id),
+  );
+
+  let resumed = 0;
+  for (const cp of interrupted) {
+    if (cp.jobId && activeJobIds.has(cp.jobId)) continue;
+    if (getActiveTurnForSession(cp.sessionId)) continue;
+    resumed++;
+    const headlessRes: OrchestratedChatResponse = {
+      setHeader() {},
+      on() { return this; },
+      once() { return this; },
+      write() { return true; },
+      end() {},
+    };
+    console.log(`[turnState] Resuming interrupted turn ${cp.turnId} for session ${cp.sessionId}`);
+    void handleOrchestratedChat(
+      {
+        messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],
+        sessionId: cp.sessionId,
+        pairingId: cp.ownerKey && cp.ownerKey !== 'legacy' ? cp.ownerKey : null,
+        mode: cp.mode || 'coding',
+        selectedModel: cp.selectedModel,
+        preferredProvider: cp.preferredProvider,
+        developerPersona: cp.developerPersona,
+        customSystemInstruction: cp.customSystemInstruction,
+        outputFormat: cp.outputFormat,
+        multiAgent: cp.multiAgent,
+        coderEngine: cp.coderEngine as CoderEngine | undefined,
+        origin: cp.origin,
+        preferOnlyCustomKeys: cp.preferOnlyCustomKeys,
+        stickyKeyId: cp.stickyKeyId,
+        resumeCheckpoint: cp,
+        resumeFromRestart: true,
+      },
+      headlessRes,
+    ).catch((err) => {
+      console.error(`[turnState] Failed resuming turn ${cp.turnId}:`, err);
+    });
+  }
+  return resumed;
 }

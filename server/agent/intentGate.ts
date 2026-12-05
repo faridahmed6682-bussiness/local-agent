@@ -145,7 +145,7 @@ const GREETING_RE =
 const CASUAL_QUESTION_RE =
   /^(who are you|what can you do|how are you|what is your name|what'?s up|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|তুমি কি পারো|পরিচয় দাও|তুমি কেমন আছো)/i;
 
-const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|finish it|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|করো|চালিয়ে যাও|পরের ধাপ করো|বাকি কাজ করো|বাকিগুলো করো|হ্যাঁ করো)[!?.।\s]*$/i;
+const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|try again|finish it|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|করো|চালিয়ে যাও|আবার চেষ্টা করো|পরের ধাপ করো|বাকি কাজ করো|বাকিগুলো করো|হ্যাঁ করো)[!?.।\s]*$/i;
 
 const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|[/\\][\w.-]+/i;
 
@@ -177,6 +177,7 @@ function historyHasToolActivity(h: HistoryTurn[]): boolean {
 export interface MidTaskState {
   calledAnyTool?: boolean;
   hasPendingQuestion?: boolean;
+  hasIncompleteCheckpoint?: boolean;
 }
 
 /** H33 (round-2): a short confirmation ("ok" / "ঠিক আছে" / "yes") in a
@@ -187,7 +188,7 @@ export interface MidTaskState {
  * A20-M23: real turn state (state.calledAnyTool / state.hasPendingQuestion)
  * counts too — history text never contains a tool-asked question. */
 export function isMidTaskConfirmation(prompt: string, history: HistoryTurn[], state?: MidTaskState): boolean {
-  return CONFIRM_RE.test((prompt || '').trim()) && (state?.calledAnyTool === true || state?.hasPendingQuestion === true || historyHasToolActivity(history) || historyEndsWithQuestion(history));
+  return CONFIRM_RE.test((prompt || '').trim()) && (state?.calledAnyTool === true || state?.hasPendingQuestion === true || state?.hasIncompleteCheckpoint === true || historyHasToolActivity(history) || historyEndsWithQuestion(history));
 }
 
 function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
@@ -405,7 +406,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
   if (wordCount <= 8 && CASUAL_QUESTION_RE.test(clean)) return 'casual';
 
   // Short confirmations continue the build when the session is mid-task.
-  if (CONFIRM_RE.test(trimmed) && (state?.calledAnyTool === true || state?.hasPendingQuestion === true || historyHasToolActivity(history) || historyEndsWithQuestion(history))) {
+  if (CONFIRM_RE.test(trimmed) && (state?.calledAnyTool === true || state?.hasPendingQuestion === true || state?.hasIncompleteCheckpoint === true || historyHasToolActivity(history) || historyEndsWithQuestion(history))) {
     return 'task';
   }
   if (CONFIRM_RE.test(trimmed)) return 'unclear';
