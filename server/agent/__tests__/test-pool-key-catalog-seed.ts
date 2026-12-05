@@ -124,12 +124,20 @@ async function main(): Promise<void> {
       }
     });
 
-    await check('source: test-key route allows a signed-in user, anonymous still 403', async () => {
+    await check('source: test-key route requires owner or admin-signed-in user with a pairing, anonymous still 403', async () => {
       const testDir = path.dirname(new URL(import.meta.url).pathname);
       const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
       assert.ok(
-        serverText.includes('if (!isOwnerRequest(req) && !googleSub)'),
-        'test-key gate must allow the legacy owner OR a signed-in googleSub',
+        serverText.includes("if (!isOwnerRequest(req) && !(identity && identity.role === 'admin'))"),
+        'test-key gate must require the legacy owner OR an admin identity for this pairing',
+      );
+      assert.ok(
+        serverText.includes('const identity = pairingId ? await getGoogleIdentity(pairingId) : null;'),
+        'test-key gate must resolve the identity from this request pairing id only, never the legacy null-pairing slot',
+      );
+      assert.ok(
+        !serverText.includes('if (!isOwnerRequest(req) && !googleSub)'),
+        'old test-key gate (any signed-in googleSub passes) must be gone',
       );
       assert.ok(
         serverText.includes('Testing a key directly belongs to the owner'),
