@@ -424,12 +424,18 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   // image files too (R3 MEMORY L3).
   const { serialised, dropped } = trimChatToBudget(chat);
   for (const m of dropped) await deleteChatImage(m.image);
-  await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
   // MEM-L2 follow-up: the first hash-file write retires the pre-hash
   // legacy file — otherwise one chat lives in two files and listChats
   // returns it twice. Best-effort: a leftover legacy file is stale
   // data, never a reason to fail the turn.
-  await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+  // F1: the unlink is gated on the hash-file write having succeeded —
+  // the legacy file is the only copy of a pre-hash chat, and unlinking
+  // it after a failed write would delete that only copy.
+  const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
+    () => true,
+    () => false,
+  );
+  if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
 }
 
 /** Serialise a chat within the whole-file byte budget, dropping oldest
@@ -471,9 +477,13 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   chat.updatedAt = Date.now();
   const { serialised, dropped } = trimChatToBudget(chat);
   for (const m of dropped) await deleteChatImage(m.image);
-  await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
   // MEM-L2 follow-up: retire the legacy file on first hash-file write (see saveChatTurn).
-  await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+  // F1: gated on the hash-file write succeeding — see saveChatTurn.
+  const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
+    () => true,
+    () => false,
+  );
+  if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
 }
 
 /** List stored chats, newest first. When ownerKey is given, only that

@@ -13,6 +13,13 @@
 // M3 (MEM-L2 stale legacy chat files): the first hash-file write now
 // unlinks the legacy file, and listings dedupe by stored chat.id,
 // preferring the hash file — one chat is listed once.
+// F1 (M3 follow-up): the unlink is gated on the hash-file write
+// succeeding — a failed write leaves the legacy file (the only copy
+// of a pre-hash chat) intact, in both saveChatTurn and
+// updateChatSummary. The other three M3 writers (durableMemory,
+// handoff, perChatMemory) already gate correctly: their writeFile is
+// an un-swallowed await, so a failure throws / skips the unlink
+// before it runs — no change needed there.
 // L1: grep_search / find_by_name carry timeout: 30_000 like server.ts.
 // L2: app.set('trust proxy', 1) so the pair throttle keys on the real
 // client IP behind Render's single proxy hop, not one global bucket.
@@ -385,6 +392,44 @@ await check('first per-chat memory write deletes the legacy .memory.json', async
   assert.ok(fs.existsSync(path.join(chatsDir(), `${pcm.memoryFileStem(conversationId)}.memory.json`)), 'the hash .memory.json must hold the record');
   const status = await pcm.getPerChatMemoryStatus('legacy');
   assert.ok(status.counts.chatsWithMemory >= 1, 'per-chat status must see the chat');
+});
+await check('F1: a failed hash-file write leaves the legacy chat file intact (saveChatTurn)', async () => {
+  const sessionId = 'sec-followup-f1a';
+  await fs.promises.mkdir(chatsDir(), { recursive: true });
+  const legacyFile = path.join(chatsDir(), 'sec-followup-f1a.json');
+  const legacyBody = JSON.stringify({ id: sessionId, title: 'old', createdAt: 1000, updatedAt: 2000, messages: [{ role: 'user', text: 'old turn', at: 2000 }] });
+  await fs.promises.writeFile(legacyFile, legacyBody, 'utf-8');
+  // Block the hash-file write: a directory at the hash path makes
+  // writeFile fail with EISDIR, while loadChat still falls back to the
+  // legacy file — so the turn runs against the only copy.
+  const hashPath = path.join(chatsDir(), `${memory.chatFileStem(sessionId)}.json`);
+  await fs.promises.mkdir(hashPath);
+  await memory.saveChatTurn(sessionId, 'new turn', 'new reply');
+  assert.ok(fs.existsSync(legacyFile), 'a failed hash-file write must NOT delete the legacy file — it is the only copy of the chat');
+  assert.equal(await fs.promises.readFile(legacyFile, 'utf-8'), legacyBody, 'the legacy file must be byte-identical (the failed turn wrote nothing over it)');
+  // Unblock and retry: the turn now lands in the hash file and the
+  // legacy file is retired as before.
+  await fs.promises.rm(hashPath, { recursive: true });
+  await memory.saveChatTurn(sessionId, 'new turn', 'new reply');
+  assert.ok(!fs.existsSync(legacyFile), 'once the hash-file write succeeds, the legacy file is retired');
+  assert.ok(fs.existsSync(hashPath), 'the hash file must hold the chat after the retry');
+});
+await check('F1: a failed hash-file write leaves the legacy chat file intact (updateChatSummary)', async () => {
+  const sessionId = 'sec-followup-f1b';
+  await fs.promises.mkdir(chatsDir(), { recursive: true });
+  const legacyFile = path.join(chatsDir(), 'sec-followup-f1b.json');
+  const legacyBody = JSON.stringify({ id: sessionId, title: 'old', createdAt: 1000, updatedAt: 2000, messages: [{ role: 'user', text: 'old turn', at: 2000 }] });
+  await fs.promises.writeFile(legacyFile, legacyBody, 'utf-8');
+  const hashPath = path.join(chatsDir(), `${memory.chatFileStem(sessionId)}.json`);
+  await fs.promises.mkdir(hashPath);
+  await memory.updateChatSummary(sessionId, 'a summary', 1);
+  assert.ok(fs.existsSync(legacyFile), 'a failed hash-file write must NOT delete the legacy file');
+  assert.equal(await fs.promises.readFile(legacyFile, 'utf-8'), legacyBody, 'the legacy file must be byte-identical');
+  await fs.promises.rm(hashPath, { recursive: true });
+  await memory.updateChatSummary(sessionId, 'a summary', 1);
+  assert.ok(!fs.existsSync(legacyFile), 'once the hash-file write succeeds, the legacy file is retired');
+  const saved = JSON.parse(await fs.promises.readFile(hashPath, 'utf-8')) as { summary?: string };
+  assert.equal(saved.summary, 'a summary', 'the hash file must hold the summary after the retry');
 });
 
 // ---------------------------------------------------------------- L3
