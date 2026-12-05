@@ -8130,8 +8130,11 @@ export async function executeServerTool(
         if (!prompt) return { error: "Prompt is required." };
         // S18-H9: the job is stamped with the calling pairing, so only
         // that pairing can see or cancel it and its turn runs with the
-        // caller's token + memory.
-        const job = await createJob(prompt, execCtx?.sessionId || newSessionId(), execCtx?.pairingId ?? null);
+        // caller's token + memory. F5c (2026-12-06): the turn's verified
+        // googleSub is threaded through execCtx too, so the background
+        // turn reads the caller's own Firestore pool keys; null when the
+        // turn has no verified uid (fail-closed, never another user's).
+        const job = await createJob(prompt, execCtx?.sessionId || newSessionId(), execCtx?.pairingId ?? null, execCtx?.googleSub ?? null);
         return { success: true, jobId: job.id, message: `Background job queued (${job.id}). It runs in the background; check the Jobs panel for status and the preview link when it finishes.` };
       }
 
