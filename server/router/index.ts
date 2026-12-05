@@ -517,7 +517,16 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   const task = taskOfRequest(req);
   let model = req.model || 'auto:balanced';
   if (model.startsWith('auto:')) model = resolveAutoModel(model);
-  let lastErr = new Error('No provider key is configured. Add Gemini / Groq / OpenRouter keys in the Keys tab or as env vars (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS).');
+  // F11: a pool READ failure between the gate and a per-model fetch
+  // must not kill the turn when another provider's model is still
+  // tryable — the failing model is skipped and the failure remembered;
+  // it surfaces honestly at the end only if no model was ever
+  // attempted (lastErr still the sentinel below). When at least one
+  // model WAS attempted, lastErr is the real failure from that
+  // attempt and stands. Read count is unchanged.
+  let modelPoolReadFailed: unknown = null;
+  const noKeyAttemptedErr = new Error('No provider key is configured. Add Gemini / Groq / OpenRouter keys in the Keys tab or as env vars (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS).');
+  let lastErr = noKeyAttemptedErr;
 
   // Chain for this turn, built ONCE (not re-derived per failure):
   // Gemini first — the user's 10 Gemini keys are the deepest free pool, and
@@ -526,8 +535,27 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // chain length (40), not a 5-attempt cap: keyless/excluded models are
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
+  // F11 (2026-12-06): a pool READ failure for one provider must not
+  // kill a turn that has usable keys on another provider — the gate
+  // above already proves that case (hasAnyRouterKey remembers the
+  // failure per provider and still returns true). Remember the first
+  // coded failure and keep checking the other providers; rethrow it
+  // honestly only when NO provider yielded a key. Read count is
+  // unchanged (one listRouterKeys call per provider, as before).
+  let chainPoolReadFailed: unknown = null;
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub })).length) keyedProviders.add(p);
+    try {
+      if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub })).length) keyedProviders.add(p);
+    } catch (err) {
+      if (isKeyPoolReadFailed(err)) {
+        if (!chainPoolReadFailed) chainPoolReadFailed = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (keyedProviders.size === 0 && chainPoolReadFailed) {
+    throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
   }
   const ordered: string[] = [];
   const seenModels = new Set<string>();
@@ -577,7 +605,16 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   for (const chainModel of ordered) {
     model = chainModel;
     const provider = providerOfModel(model);
-    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub });
+    let keysForModel: Awaited<ReturnType<typeof listRouterKeys>>;
+    try {
+      keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub });
+    } catch (err) {
+      if (isKeyPoolReadFailed(err)) {
+        if (!modelPoolReadFailed) modelPoolReadFailed = err;
+        continue;
+      }
+      throw err;
+    }
     if (!keysForModel.length) continue;
     // Parallel-build key pin: a worker's sticky key is tried FIRST for
     // models of its provider, then the rest in normal order (deduped).
@@ -681,6 +718,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }
+  }
+  // F11: every model in the chain failed its pool read and none was
+  // ever attempted — the honest pool-read error, not the "no key
+  // configured" sentinel.
+  if (modelPoolReadFailed && lastErr === noKeyAttemptedErr) {
+    throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
   }
   throw lastErr;
 }
