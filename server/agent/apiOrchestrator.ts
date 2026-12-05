@@ -7558,7 +7558,9 @@ export interface OrchestratedChatRequest {
    * chat request's Authorization: Bearer header — never accepted from
    * the chat body/query. The turn's uid is resolved from this token
    * via verifyFirebaseIdToken (see resolveTurnGoogleSub); when absent
-   * or stale the pairing-slot identity is used instead. */
+   * or stale the pairing-slot identity is used instead (null when
+   * there is no pairing id — the turn never inherits the legacy
+   * slot for pool access, F2b). */
   idToken?: string;
   /** Server-trusted Firebase `uid` for this turn, set server-side by
    * runJobTurn from the job record (job.googleSub — written at queue
@@ -7705,8 +7707,16 @@ export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
  *    this is the only way it still acts as the account that queued it,
  *    even after the user re-signed-in under a new pairing.
  * 3. Otherwise (or on token failure) the pairing-slot identity from
- *    getGoogleIdentity(req.pairingId) is used, as before. Null still
- *    means signed out (env + JSON pools only).
+ *    getGoogleIdentity(req.pairingId) is used — but ONLY when a
+ *    pairing id is present. A null pairingId does NOT fall back to
+ *    the 'legacy' slot (F2b, 2026-12-06): getGoogleIdentity(null)
+ *    reads the legacy doc/file, which would let a cookie-less caller
+ *    inherit the owner's legacy identity for pool access — the same
+ *    hole the test-key gate was hardened against (server.ts:2437).
+ *    Null pairingId means signed out for pool access (env + JSON
+ *    pools only). The legacy OWNER path is unaffected: turnOwnerKey
+ *    still resolves through ownerKeyForPairing(null) === 'legacy';
+ *    only the turn's pool-access identity stops inheriting legacy.
  * 4. If the pairing-slot read itself fails transiently — the sibling
  *    change makes readStoredIdentity THROW with code
  *    GOOGLE_IDENTITY_READ_FAILED instead of returning null — that
@@ -7738,8 +7748,16 @@ export async function resolveTurnGoogleSub(req: {
     }
   }
   if (req.googleSub) return req.googleSub;
+  // F2b: a null pairingId must NOT resolve the legacy slot.
+  // getGoogleIdentity(null) reads the 'legacy' doc/file, so a
+  // cookie-less caller would inherit the owner's legacy identity for
+  // pool access. Return null here (honest "not signed in": env +
+  // JSON pools only) instead of ever reading the legacy slot on the
+  // turn path. The legacy OWNER path is untouched — turnOwnerKey is
+  // resolved separately via ownerKeyForPairing(null) === 'legacy'.
+  if (req.pairingId == null) return null;
   try {
-    const identity = await getGoogleIdentity(req.pairingId ?? null);
+    const identity = await getGoogleIdentity(req.pairingId);
     return identity?.uid ?? null;
   } catch (err: unknown) {
     if (errCodeVal(err) === GOOGLE_IDENTITY_READ_FAILED) {
@@ -7781,11 +7799,13 @@ export async function handleOrchestratedChat(
   // Google sign-in (2026-12-06, Firebase Auth): the acting account's
   // Firebase `uid`, resolved server-side — from the verified Firebase
   // ID token when the chat request carried one (see resolveTurnGoogleSub),
-  // else from this browser's pairing slot. Never from the chat body.
-  // Null when signed out (env + JSON pools only). A transient
-  // identity-read failure throws GOOGLE_IDENTITY_READ_FAILED here and
-  // fails the turn honestly (before any turn record is created) —
-  // never NO_PROVIDER_KEYS for a read failure.
+  // else from this browser's pairing slot, never from the chat body.
+  // A null pairingId resolves to null here (F2b: the turn never
+  // inherits the legacy slot for pool access) — signed out means
+  // env + JSON pools only. A transient identity-read failure throws
+  // GOOGLE_IDENTITY_READ_FAILED here and fails the turn honestly
+  // (before any turn record is created) — never NO_PROVIDER_KEYS
+  // for a read failure.
   const turnGoogleSub = await resolveTurnGoogleSub(req);
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
