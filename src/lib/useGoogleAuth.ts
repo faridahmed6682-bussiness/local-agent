@@ -203,7 +203,8 @@ export function useGoogleAuth(): GoogleAuthState {
       const idToken = await result.user.getIdToken();
       const res = await fetch('/api/google/signin', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${idToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({ idToken }),
       });
       const data = await parseJsonSafe(res);
       if (!res.ok) {
