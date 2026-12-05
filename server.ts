@@ -4470,6 +4470,31 @@ service cloud.firestore {
         }
       }
     }
+    // F5b follow-up (2026-12-06): the Bearer branch above never fires
+    // in practice — no caller sends an Authorization header on POST
+    // /api/jobs (Dashboard createJob sends none; the agent queue_job
+    // path passes no googleSub either), so every real job queued with
+    // googleSub null and its headless turn still re-read the pairing
+    // slot at run time — the stale-slot failure this stamp exists to
+    // prevent. When no Bearer token verified, snapshot the queue-time
+    // identity from the pairing slot instead: the same server-side
+    // read the run-time fallback would do, but taken now, while the
+    // queuing browser is demonstrably signed in under this pairing —
+    // so a redeploy / re-sign-in between queue and run cannot strand
+    // the turn on an empty slot. Best-effort and fail-closed: any
+    // read failure (including the coded identity-read failure)
+    // leaves null and the job falls back to the run-time slot read,
+    // as before — never another user's identity (the read is keyed
+    // by this request's own pairing cookie, server-side; nothing
+    // comes from the body, and the uid is never logged). Queueing
+    // itself never fails on an identity-read problem.
+    if (!jobGoogleSub) {
+      try {
+        jobGoogleSub = (await getGoogleIdentity(resolvePairingId(req)))?.uid ?? null;
+      } catch {
+        jobGoogleSub = null;
+      }
+    }
     const job = await createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub);
     res.status(202).json(job);
   }));
