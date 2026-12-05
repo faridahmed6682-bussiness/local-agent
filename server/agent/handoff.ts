@@ -233,6 +233,9 @@ function chatPath(sessionId: string): string {
 async function writeLocalChat(chat: StoredChat): Promise<void> {
   await fs.mkdir(CHATS_DIR, { recursive: true });
   await fs.writeFile(chatPath(chat.id), JSON.stringify(chat, null, 2), 'utf-8');
+  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+  // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
+  await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------

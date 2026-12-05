@@ -4949,6 +4949,16 @@ export async function streamOpenAICompatible(
     visualQaSkippedNoted = true;
     committedText += `\n\n[Note: visual QA was skipped (${verification.visualQaSkipped}) — the build passed the deterministic checks but its appearance was not reviewed.]`;
   };
+  // ERR-L5 (follow-up): mirror the visual-QA note — the verify brief
+  // carries buildTestSkipped, but callers ignore the brief on success,
+  // so a no-script project used to deliver "Preview OK" with nothing
+  // saying the build/tests never ran. Appended once per turn.
+  let buildTestSkippedNoted = false;
+  const noteBuildTestSkipped = (verification: { buildTestSkipped?: string }): void => {
+    if (!verification.buildTestSkipped || buildTestSkippedNoted) return;
+    buildTestSkippedNoted = true;
+    committedText += `\n\n[Note: build/test NOT verified (${verification.buildTestSkipped}) — the preview loads, but no build or test script ran, so the build was not verified.]`;
+  };
   // R1 H1/M5: verify-gated escalation state, counted SEPARATELY from the
   // shared repair budget (repairRounds) — the escalation decision keys on
   // consecutive verify failures, not on repairs dispatched.
@@ -5560,6 +5570,7 @@ The server will execute it immediately and send back the result so you can conti
       if (verification.ok) {
         verificationDone = true;
         noteVisualQaSkipped(verification);
+        noteBuildTestSkipped(verification);
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -5988,6 +5999,7 @@ The server will execute it immediately and send back the result so you can conti
         }
         verificationDone = true;
         noteVisualQaSkipped(verification);
+        noteBuildTestSkipped(verification);
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -6091,6 +6103,7 @@ The server will execute it immediately and send back the result so you can conti
     if (verification.ok) {
       verificationDone = true;
       noteVisualQaSkipped(verification);
+      noteBuildTestSkipped(verification);
     } else {
       lastVerificationBrief = verification.brief;
       // R2 N4: the give-up step is reachable HERE — the repair hooks are
@@ -6344,6 +6357,16 @@ export async function runGeminiAgentLoop(
     if (!verification.visualQaSkipped || visualQaSkippedNoted) return;
     visualQaSkippedNoted = true;
     committedText += `\n\n[Note: visual QA was skipped (${verification.visualQaSkipped}) — the build passed the deterministic checks but its appearance was not reviewed.]`;
+  };
+  // ERR-L5 (follow-up): mirror the visual-QA note — the verify brief
+  // carries buildTestSkipped, but callers ignore the brief on success,
+  // so a no-script project used to deliver "Preview OK" with nothing
+  // saying the build/tests never ran. Appended once per turn.
+  let buildTestSkippedNoted = false;
+  const noteBuildTestSkipped = (verification: { buildTestSkipped?: string }): void => {
+    if (!verification.buildTestSkipped || buildTestSkippedNoted) return;
+    buildTestSkippedNoted = true;
+    committedText += `\n\n[Note: build/test NOT verified (${verification.buildTestSkipped}) — the preview loads, but no build or test script ran, so the build was not verified.]`;
   };
   // R1 H1/M5: verify-gated escalation state — same shape as the OpenAI
   // loop (verifyFailures counted separately from the shared repair
@@ -6686,6 +6709,7 @@ export async function runGeminiAgentLoop(
       if (verification.ok) {
         verificationDone = true;
         noteVisualQaSkipped(verification);
+        noteBuildTestSkipped(verification);
         // VER-M5: learning from mistakes — a repair round fixed a real
         // failure (mirror of the OpenAI loop's verifyFinalToolRound).
         if (lastFailureForLesson && repairRounds > 0) {
@@ -7134,6 +7158,7 @@ export async function runGeminiAgentLoop(
         }
         verificationDone = true;
         noteVisualQaSkipped(verification);
+        noteBuildTestSkipped(verification);
         // VER-M5: learning from mistakes — a repair round fixed a real
         // failure (mirror of the OpenAI loop's in-loop hook).
         if (lastFailureForLesson && repairRounds > 0) {
@@ -7225,6 +7250,7 @@ export async function runGeminiAgentLoop(
     if (verification.ok) {
       verificationDone = true;
       noteVisualQaSkipped(verification);
+      noteBuildTestSkipped(verification);
     } else {
       lastVerificationBrief = verification.brief;
       // R2 N4: the give-up step is reachable HERE (see the OpenAI
@@ -8698,7 +8724,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
-                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
+                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}` });
                 emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
                 sendEvent({
                   type: "preview_ready",
@@ -8851,7 +8877,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
-                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
+                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}` });
                 emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
                 sendEvent({
                   type: "preview_ready",
@@ -9208,7 +9234,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             const verification = await verifyBuiltSite(previewUrl, sendEvent, fbExecCtx);
             sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
             if (verification.ok) {
-              sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
+              sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}` });
               emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
               sendEvent({ type: "preview_ready", url: previewUrl, html: deployed.html, sessionId: sessionId || undefined });
             } else {

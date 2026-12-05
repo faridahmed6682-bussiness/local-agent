@@ -248,6 +248,9 @@ async function writeLocalMemory(memory: PerChatMemory): Promise<void> {
   try {
     await fs.mkdir(CHATS_DIR, { recursive: true });
     await fs.writeFile(memoryFilePath(memory.conversationId), JSON.stringify(memory, null, 2), 'utf-8');
+    // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+    // legacy .memory.json (see memory.ts saveChatTurn) — best-effort.
+    await fs.unlink(legacyMemoryFilePath(memory.conversationId)).catch(() => {});
   } catch {
     // best-effort — never throws
   }

@@ -425,6 +425,11 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   const { serialised, dropped } = trimChatToBudget(chat);
   for (const m of dropped) await deleteChatImage(m.image);
   await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
+  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+  // legacy file — otherwise one chat lives in two files and listChats
+  // returns it twice. Best-effort: a leftover legacy file is stale
+  // data, never a reason to fail the turn.
+  await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
 }
 
 /** Serialise a chat within the whole-file byte budget, dropping oldest
@@ -467,6 +472,8 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   const { serialised, dropped } = trimChatToBudget(chat);
   for (const m of dropped) await deleteChatImage(m.image);
   await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
+  // MEM-L2 follow-up: retire the legacy file on first hash-file write (see saveChatTurn).
+  await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
 }
 
 /** List stored chats, newest first. When ownerKey is given, only that
@@ -476,18 +483,37 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
 export async function listChats(ownerKey?: string): Promise<Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }>> {
   try {
     const files = await fs.readdir(CHATS_DIR);
-    const out: Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }> = [];
+    // MEM-L2 follow-up: a pre-hash legacy file can still sit beside its
+    // hash-suffixed twin (written before the first post-fix turn retired
+    // it) — dedupe by stored chat.id, preferring the hash file, so GET
+    // /api/chats never lists one chat twice. The preference cannot
+    // recompute the stem from the stored id (the filename hashes the
+    // RAW id, the stored id is the sanitised form), so a hash-suffixed
+    // filename wins, and on a tie the newer updatedAt wins.
+    const byId = new Map<string, { file: string; hash: boolean; chat: StoredChat }>();
     for (const f of files) {
       if (!f.endsWith('.json')) continue;
       try {
         const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
-        let hasProject = false;
-        try {
-          await fs.stat(path.join(PROJECTS_DIR, chat.id, 'index.html'));
-          hasProject = true;
-        } catch { /* no project for this session */ }
-        out.push({ id: chat.id, title: chat.title, updatedAt: chat.updatedAt, messageCount: chat.messages.length, hasProject });
+        const prev = byId.get(chat.id);
+        const isHashFile = /-[0-9a-f]{12}\.json$/.test(f);
+        if (
+          !prev ||
+          (isHashFile && !prev.hash) ||
+          (isHashFile === prev.hash && chat.updatedAt > prev.chat.updatedAt)
+        ) {
+          byId.set(chat.id, { file: f, hash: isHashFile, chat });
+        }
       } catch { /* skip corrupt files */ }
+    }
+    const out: Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }> = [];
+    for (const { chat } of byId.values()) {
+      let hasProject = false;
+      try {
+        await fs.stat(path.join(PROJECTS_DIR, chat.id, 'index.html'));
+        hasProject = true;
+      } catch { /* no project for this session */ }
+      out.push({ id: chat.id, title: chat.title, updatedAt: chat.updatedAt, messageCount: chat.messages.length, hasProject });
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);
     if (ownerKey === undefined) return out;
@@ -781,8 +807,31 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
         } catch { /* corrupt file — leave it out of an owner-filtered backup */ }
       }
     }
+    // MEM-L2 follow-up: a legacy file can still sit beside its
+    // hash-suffixed twin — zip only the preferred copy per stored id
+    // (the hash file when both exist), so a backup never carries the
+    // same chat twice. A file whose stored id cannot be read keeps its
+    // own key and is never deduped away.
+    const preferredFiles = new Set<string>();
+    {
+      const byKey = new Map<string, { file: string; hash: boolean }>();
+      for (const f of chats) {
+        if (!f.endsWith('.json')) continue;
+        let key = `file:${f}`;
+        try {
+          const rec = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as { id?: unknown; conversationId?: unknown };
+          if (typeof rec.id === 'string' && rec.id) key = `chat:${rec.id}`;
+          else if (typeof rec.conversationId === 'string' && rec.conversationId) key = `mem:${rec.conversationId}`;
+        } catch { /* unparseable — keep the file under its own key */ }
+        const isHashFile = /-[0-9a-f]{12}(\.memory)?\.json$/.test(f);
+        const prev = byKey.get(key);
+        if (!prev || (isHashFile && !prev.hash)) byKey.set(key, { file: f, hash: isHashFile });
+      }
+      for (const { file } of byKey.values()) preferredFiles.add(file);
+    }
     for (const f of chats) {
       if (!f.endsWith('.json')) continue;
+      if (!preferredFiles.has(f)) continue;
       if (ownedFiles && !ownedFiles.has(f)) continue;
       const res = await zip.addFile(`chats/${f}`, path.join(CHATS_DIR, f));
       if (res === 'skipped-too-large' || res === 'skipped-too-many') skipped.push(`chats/${f}`);

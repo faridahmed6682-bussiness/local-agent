@@ -426,6 +426,12 @@ async function listLocalChats(): Promise<LocalChat[]> {
   } catch {
     return out;
   }
+  // MEM-L2 follow-up: a legacy file can still sit beside its
+  // hash-suffixed twin — dedupe by stored chat.id, preferring the hash
+  // file, so syncUp never processes one chat twice. Preference is by
+  // hash-suffixed filename (the stem cannot be recomputed from the
+  // stored id — see listChats), then by newer updatedAt.
+  const byId = new Map<string, { file: string; hash: boolean; chat: LocalChat }>();
   for (const f of files) {
     if (!f.endsWith('.json')) continue;
     try {
@@ -437,10 +443,20 @@ async function listLocalChats(): Promise<LocalChat[]> {
         typeof (chat as { id?: unknown }).id === 'string' &&
         (chat as { id: string }).id
       ) {
-        out.push(chat as LocalChat);
+        const typed = chat as LocalChat;
+        const prev = byId.get(typed.id);
+        const isHashFile = /-[0-9a-f]{12}\.json$/.test(f);
+        if (
+          !prev ||
+          (isHashFile && !prev.hash) ||
+          (isHashFile === prev.hash && typed.updatedAt > prev.chat.updatedAt)
+        ) {
+          byId.set(typed.id, { file: f, hash: isHashFile, chat: typed });
+        }
       }
     } catch { /* skip corrupt files */ }
   }
+  for (const { chat } of byId.values()) out.push(chat);
   return out;
 }
 
@@ -451,6 +467,9 @@ async function writeLocalChat(chat: LocalChat): Promise<void> {
     JSON.stringify(chat, null, 2),
     'utf-8',
   );
+  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+  // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
+  await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
 }
 
 /** Same derived cloud message id as handoff.ts localToCloudMessage, so a
@@ -982,7 +1001,17 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
             const newCloud = cloudMessages.filter((cm) => !localDerivedIds.has(cm.id));
             if (newCloud.length > 0) {
               const merged = mergeLocalAndCloudMessages(local.messages, cloudMessages);
-              if (merged.messages.length !== local.messages.length) {
+              // MEM-M1 follow-up: length is NOT a content signal — the
+              // merge caps at 500, so N new cloud messages displacing N
+              // oldest local ones leave the length at exactly 500 and
+              // the write (and the phone's turns) never landed, on every
+              // sync. The content-twin dedupe can likewise keep lengths
+              // equal below the cap. Gate on the derived-id set instead.
+              const mergedIds = new Set(merged.messages.map((m) => localMessageToCloudId(m)));
+              const localIds = new Set(local.messages.map((m) => localMessageToCloudId(m)));
+              const mergedChanged =
+                mergedIds.size !== localIds.size || [...mergedIds].some((id) => !localIds.has(id));
+              if (mergedChanged) {
                 await writeLocalChat({ ...local, messages: merged.messages });
                 // Net change, floored at 0 — a hand-crafted over-cap
                 // local file can drop more old turns than the new cloud

@@ -619,6 +619,11 @@ export async function verifyRouterKey(
 
 async function startServer() {
   const app = express();
+  // SEC-L7 follow-up: the pair/search/exec throttles key on req.ip, and
+  // behind Render req.ip is the shared proxy address unless Express
+  // trusts the proxy — the 10-attempt bucket was effectively global.
+  // Render terminates TLS at a single proxy hop, so trust exactly one.
+  app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
   // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
   // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
@@ -773,6 +778,10 @@ async function startServer() {
   // 256-bit token itself is not brute-forceable). Small per-IP brake:
   // 10 attempts per 10-minute window; legitimate pairing is one attempt.
   // Same lazy-prune + bounded-map shape as the search throttle below.
+  // Follow-up: the key is req.ip, which is the real client IP only
+  // because the app trusts one proxy hop (app.set('trust proxy', 1) in
+  // startServer — Render is a single hop); without it the bucket was
+  // keyed on Render's shared proxy address, i.e. global.
   const pairThrottle = new Map<string, { windowStart: number; count: number }>();
   const PAIR_THROTTLE_MAX = 10;
   const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;

@@ -6443,7 +6443,7 @@ export async function executeServerTool(
           const { stdout } = await execFilePromise(
             'grep',
             ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--', searchTarget],
-            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
+            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
           );
           const grepOwner = modelToolOwnerKey(execCtx);
           const matches = stdout.trim().split('\n').filter(Boolean)
@@ -6480,7 +6480,7 @@ export async function executeServerTool(
           const { stdout } = await execFilePromise(
             'find',
             [dir, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', '*/dist/*'],
-            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
+            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
           );
           const findOwner = modelToolOwnerKey(execCtx);
           const files = stdout.trim().split('\n').filter(Boolean).map(f => f.replace(/^\.\//, ''))

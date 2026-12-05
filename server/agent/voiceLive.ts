@@ -889,7 +889,16 @@ export class VoiceLiveSession {
           // A store without reserve support (test fakes) skips this and
           // keeps the old behaviour. An exhausted budget releases the
           // lease and moves to the next key instead of opening past it.
-          const reserved = (await this.deps.keyStore.reserveDailyUse?.(key).catch(() => false)) ?? true;
+          // L3 follow-up: leasedKeyReserved tracks a reservation that
+          // ACTUALLY ran — a store without reserveDailyUse reserves
+          // nothing, so the ready branch must record the success as a
+          // fresh use (alreadyReserved:false), not consume a phantom
+          // reservation.
+          const reserveDailyUse = this.deps.keyStore.reserveDailyUse?.bind(this.deps.keyStore);
+          const reserveSupported = typeof reserveDailyUse === 'function';
+          const reserved = reserveSupported
+            ? await reserveDailyUse(key).catch(() => false)
+            : true;
           if (!reserved) {
             // Release THIS key's lease directly — leasedKey is not set
             // yet, so releaseLease() would release nothing and leak it.
@@ -897,7 +906,7 @@ export class VoiceLiveSession {
             continue;
           }
           this.leasedKey = key;
-          this.leasedKeyReserved = true;
+          this.leasedKeyReserved = reserveSupported;
           triedAny = true;
           const attempt = await this.attemptConnect(key, model, deadline);
           if (!attempt.ok) {
@@ -1627,17 +1636,14 @@ function rejectUpgrade(
   statusText: string,
   message: string,
 ): void {
+  // L4: socket.end(data) flushes the queued 403 bytes before closing —
+  // the old write()+destroy() could discard them before the flush.
   try {
-    socket.write(
+    socket.end(
       `HTTP/1.1 ${status.toString()} ${statusText}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: message })}`,
     );
   } catch {
     /* socket already gone */
-  }
-  try {
-    socket.destroy();
-  } catch {
-    /* already destroyed */
   }
 }
 

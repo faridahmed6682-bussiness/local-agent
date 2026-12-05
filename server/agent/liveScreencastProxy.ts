@@ -127,17 +127,14 @@ export function closeLiveScreencastsForOwner(ownerKey: string): void {
 }
 
 function rejectUpgrade(socket: Duplex, status: number, statusText: string, message: string): void {
+  // L4: socket.end(data) flushes the queued 403 bytes before closing —
+  // the old write()+destroy() could discard them before the flush.
   try {
-    socket.write(
+    socket.end(
       `HTTP/1.1 ${String(status)} ${statusText}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: message })}`,
     );
   } catch {
     /* socket already gone */
-  }
-  try {
-    socket.destroy();
-  } catch {
-    /* already destroyed */
   }
 }
 
