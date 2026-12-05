@@ -541,29 +541,21 @@ export type BuildStack = 'react' | 'html';
 
 const EXPLICIT_HTML_ONLY_RE =
   /\b(vanilla\s+html|plain\s+html|single\s+html|static\s+html|no\s+react|without\s+react)\b|শুধু\s*(html|এইচটিএমএল)|এক\s*ফাইলে/i;
-const EXPLICIT_REACT_STACK_RE =
-  /\b(react|tsx|typescript|vite|tailwind|shadcn|sandpack|spa|next\.?js|firebase|firestore|recharts|framer-motion)\b|রিঅ্যাক্ট|টাইপস্ক্রিপ্ট|টেইলউইন্ড/i;
-const BD_STATIC_MULTIPAGE_RE =
-  /\b(shop|store|ecommerce|e-commerce|blog|diary|salon|parlour|tuition|clinic|restaurant|booking|gallery|lightbox)\b|দোকান|ব্লগ|ডায়েরি|ডায়েরি|সেলুন|পার্লার|টিউশন|ক্লিনিক|রেস্টুরেন্ট|বুকিং|গ্যালারি|ছবির\s*সাইট/i;
-const INTERACTIVE_APP_STACK_RE =
-  /\b(web\s*app|webapp|dashboard|admin\s*panel|admin\s*dashboard|saas|portal|crm|erp|kanban|tracker|calculator|calendar|scheduler|invoice|billing|pos|inventory|expense|budget|analytics|chart|charts|table|crud|editor|quiz|poll|form\s*builder|todo|to-do|task\s*manager|chat\s*app|ai\s*tool|workspace|converter|timer|pomodoro|weather\s*app|music\s*player|player)\b|অ্যাপ|ড্যাশবোর্ড|অ্যাডমিন|পোর্টাল|ট্র্যাকার|ক্যালকুলেটর|হিসাব|ইনভয়েস|ইনভয়েস|চার্ট|টু-ডু|টাস্ক\s*ম্যানেজার/i;
 
 /**
- * Smart build-stack default:
- *  - Explicit React/TS/Tailwind/Vite/Firebase requests -> 'react' (Sandpack).
+ * Smart build-stack default (user order 2026-12-06: React + TypeScript +
+ * Tailwind is the default for ALL site types):
  *  - Explicit plain/vanilla HTML requests -> 'html'.
- *  - Bangladesh multi-page shop/blog/service-business/media specs (without
- *    explicit React request) -> 'html' (preserves full multi-page PWA + Visual QA).
- *  - Interactive web apps, dashboards, SaaS, admin panels, trackers, tools -> 'react'.
- *  - Landing pages, portfolios, and simple static sites -> 'html'.
+ *  - Everything else (explicit React/TS/Tailwind requests, interactive apps,
+ *    dashboards, shops, blogs, service-business and media sites, landing
+ *    pages, portfolios) -> 'react' (Sandpack).
+ * An existing session keeps its on-disk stack (diskStack wins in
+ * apiOrchestrator) — this default only picks the stack for a new build.
  */
 export function detectPreferredBuildStack(promptText: string): BuildStack {
   const text = (promptText || '').trim();
   if (!text) return 'html';
   if (EXPLICIT_HTML_ONLY_RE.test(text)) return 'html';
-  if (EXPLICIT_REACT_STACK_RE.test(text)) return 'react';
-  if (BD_STATIC_MULTIPAGE_RE.test(text)) return 'html';
-  if (INTERACTIVE_APP_STACK_RE.test(text)) return 'react';
-  return 'html';
+  return 'react';
 }
 

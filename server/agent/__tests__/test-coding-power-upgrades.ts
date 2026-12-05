@@ -174,16 +174,16 @@ try {
     );
   });
 
-  // 5. Smart build-stack default (React+TS+Tailwind for apps/dashboards vs HTML for static/BD specs)
-  await check('detectPreferredBuildStack routes apps/dashboards to react, static/BD sites to html, and preserves disk stack', async () => {
+  // 5. Smart build-stack default (React+TS+Tailwind for ALL site types; plain HTML only on explicit request)
+  await check('detectPreferredBuildStack routes all site types to react, explicit plain HTML to html, and preserves disk stack', async () => {
     assert.equal(detectPreferredBuildStack('build an expense tracker web app'), 'react');
     assert.equal(detectPreferredBuildStack('একটা ইনভয়েস ও হিসাব রাখার অ্যাপ বানাও'), 'react');
     assert.equal(detectPreferredBuildStack('create a SaaS analytics dashboard with charts'), 'react');
     assert.equal(detectPreferredBuildStack('build a shop admin dashboard with React'), 'react');
 
-    assert.equal(detectPreferredBuildStack('build a landing page for an architecture studio'), 'html');
-    assert.equal(detectPreferredBuildStack('একটি অনলাইন দোকান বানাও'), 'html');
-    assert.equal(detectPreferredBuildStack('build a personal blog site'), 'html');
+    assert.equal(detectPreferredBuildStack('build a landing page for an architecture studio'), 'react');
+    assert.equal(detectPreferredBuildStack('একটি অনলাইন দোকান বানাও'), 'react');
+    assert.equal(detectPreferredBuildStack('build a personal blog site'), 'react');
     assert.equal(detectPreferredBuildStack('build a todo app in plain html without react'), 'html');
 
     const reactPrompt = getNexusSystemInstruction('general', { sessionId: 's1', preferredBuildStack: 'react' });
