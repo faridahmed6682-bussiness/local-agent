@@ -4037,6 +4037,22 @@ service cloud.firestore {
       // NOT register, so it can never claim owner powers. Registration
       // failure never fails sign-in (the test-key gate reads the stored
       // identity's admin role, not the registry).
+      // F10b (2026-12-06, audit gap 6 — resolved KEEP, verified from
+      // code): registerPairing is NOT removed. Never calling it would
+      // 403 every owner gate: isOwnerRequest (server/auth.ts:272) is
+      // synchronous, and the only identity-based replacement —
+      // getGoogleIdentity — is async (Firestore read) with no sync
+      // reader on a deployed host (identity is Firestore-only there),
+      // so it cannot serve the sync gates (repoSourceWriteDenied,
+      // forbidNonLegacyCookieStore) or the sync isOwnerPairing
+      // consumers (sessionOwnership/isOwnerKey, browserWorker,
+      // voiceLive, deployService, handoff, modelChain, router/keys)
+      // and the memoryRoutes gate — files outside this change's scope.
+      // Registration is also the registry's only write path: without it
+      // no pairing is ever known, so listPairings stays empty and
+      // revoke/adopt both 404. This sign-in route is the only live
+      // registration path (POST /api/auth/pair can never succeed since
+      // the lock removal).
       try {
         if (getOwnerPairingIds().length > 0 || identity.role === 'admin') registerPairing(pairingId);
       } catch { /* registry write failed — sign-in still succeeds */ }
