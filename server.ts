@@ -32,7 +32,7 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
-import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED } from './server/agent/googleSignIn.ts';
+import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
@@ -647,6 +647,21 @@ export async function verifyRouterKey(
   }
 }
 
+// F9 legacy→pairing migration (2026-12-06): pairing ids whose
+// already-signed-in adoption attempt has run once this process (see the
+// chat route). Adoption is a one-time migration per pairing — once the
+// slot holds an identity, or the legacy slot is definitively absent /
+// mismatched, there is nothing to retry, and the hot chat path must not
+// pay a token verification + identity reads on every turn. The pairing
+// is marked before the attempt, so even a throw (transient read
+// failure, stale token) is one attempt per boot — the turn still works
+// via the token, and the next fresh sign-in (which does not consult
+// this set) or the next server restart re-attempts. Legacy records are
+// never created by current code (sign-in mints a pairing first), so a
+// "no legacy identity" outcome cannot turn into a missed migration
+// later in the same process.
+const legacyAdoptionAttemptedPairings = new Set<string>();
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -1079,6 +1094,36 @@ async function startServer() {
       const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
         ? authHeader.slice('Bearer '.length).trim()
         : undefined;
+      // F9 legacy→pairing migration for the already-signed-in user
+      // (2026-12-06): a browser that signed in before the mint holds
+      // its identity ONLY in the legacy slot, so token-less requests
+      // (Keys page, router status) still resolve it from there while
+      // the turn works via the token. On the first chat turn carrying
+      // a verified Bearer token for a pairing that has not been
+      // adoption-checked this process, adopt the legacy identity into
+      // the pairing slot when it is the same user's verified identity.
+      // SAFE here because the profile comes only from
+      // verifyFirebaseIdToken (Admin SDK), never from the request —
+      // unlike googleSubForRequest / GET /api/google/connection, which
+      // carry no verified credential and must NEVER trigger adoption
+      // (any pairing id could otherwise claim the legacy identity).
+      // Best-effort and once per pairing per process (see
+      // legacyAdoptionAttemptedPairings): a failure — stale token,
+      // transient read — never fails the turn, which proceeds with the
+      // token identity via the orchestrator as before. The token is
+      // verified again inside the orchestrator; the double verification
+      // happens only on this first turn per pairing per boot.
+      if (bearerToken && pairingId && !legacyAdoptionAttemptedPairings.has(pairingId)) {
+        legacyAdoptionAttemptedPairings.add(pairingId);
+        try {
+          const profile = await verifyFirebaseIdToken(bearerToken);
+          const adoption = await adoptLegacyIdentityForPairing(pairingId, profile);
+          if (adoption.adopted) console.log('[google-signin] Adopted legacy Google identity into the pairing slot on a chat turn.');
+        } catch {
+          // Adoption is a migration convenience, not a gate — the turn
+          // resolves its identity from the token regardless.
+        }
+      }
       await handleOrchestratedChat({ ...parsed, pairingId, ...(bearerToken ? { idToken: bearerToken } : {}) }, res);
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", scrubKeyMaterial(errMsg(err)));
@@ -4028,6 +4073,22 @@ service cloud.firestore {
       const profile = await verifyFirebaseIdToken(idToken);
       let pairingId = resolvePairingId(req);
       if (!pairingId) pairingId = setPairingIdCookie(req, res);
+      // F9 legacy→pairing migration (2026-12-06): a browser that signed
+      // in before the mint holds its identity ONLY in the legacy slot
+      // (googleIdentities/legacy or data/google-identity.json). Adopt
+      // it into this freshly minted pairing when it is the same user's
+      // verified identity (adoptLegacyIdentityForPairing enforces the
+      // email + uid match and never overwrites an existing pairing
+      // identity; the legacy record is NOT deleted here). Best-effort:
+      // the verified store below is authoritative and populates the
+      // slot either way, so an adoption failure must never fail
+      // sign-in.
+      try {
+        const adoption = await adoptLegacyIdentityForPairing(pairingId, profile);
+        if (adoption.adopted) console.log('[google-signin] Adopted legacy Google identity into the pairing slot at sign-in.');
+      } catch (err: unknown) {
+        console.error('[google-signin] Legacy identity adoption failed at sign-in (continuing with the fresh verified store):', err);
+      }
       const identity = await storeFirebaseIdentity(pairingId, profile);
       // Owner-claim guard: registerPairing is first-pair-wins — when
       // no owner is recorded yet, registration claims isOwner. Only
@@ -4459,15 +4520,32 @@ service cloud.firestore {
     // the account that queued it even after the user re-signs-in under
     // a new pairing.
     let jobGoogleSub: string | null = null;
+    let jobProfile: { uid: string; email: string } | null = null;
     const jobAuthHeader = req.headers.authorization;
     if (typeof jobAuthHeader === 'string' && jobAuthHeader.startsWith('Bearer ')) {
       const jobToken = jobAuthHeader.slice('Bearer '.length).trim();
       if (jobToken) {
         try {
-          jobGoogleSub = (await verifyFirebaseIdToken(jobToken)).uid;
+          jobProfile = await verifyFirebaseIdToken(jobToken);
+          jobGoogleSub = jobProfile.uid;
         } catch {
           jobGoogleSub = null;
+          jobProfile = null;
         }
+      }
+    }
+    // F9 legacy→pairing migration for the already-signed-in user
+    // (2026-12-06): same safe shape as the chat route — the profile
+    // above is server-verified from the Bearer token, so adopting the
+    // legacy identity into this pairing slot (same user only, never
+    // overwriting) is safe. Best-effort: a failure never fails job
+    // creation; the job runs with its stamped googleSub regardless.
+    if (jobProfile) {
+      try {
+        const adoption = await adoptLegacyIdentityForPairing(resolvePairingId(req), jobProfile);
+        if (adoption.adopted) console.log('[google-signin] Adopted legacy Google identity into the pairing slot on job creation.');
+      } catch {
+        // Migration convenience only — the job is unaffected.
       }
     }
     // F5b follow-up (2026-12-06): the Bearer branch above never fires

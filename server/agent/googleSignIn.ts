@@ -488,6 +488,79 @@ export async function googleUidForPairing(pairingId?: string | null): Promise<st
   return identity ? identity.uid : null;
 }
 
+// ---------------------------------------------------------------------------
+// Legacy → pairing migration (F9, 2026-12-06)
+// ---------------------------------------------------------------------------
+
+export type LegacyAdoptionReason =
+  | 'adopted'
+  | 'no-pairing'
+  | 'pairing-already-has-identity'
+  | 'no-legacy-identity'
+  | 'email-mismatch'
+  | 'uid-mismatch';
+
+export interface LegacyIdentityAdoption {
+  adopted: boolean;
+  reason: LegacyAdoptionReason;
+  /** The identity now stored in the pairing slot when adopted, or the
+   * pre-existing pairing identity when the slot already had one. */
+  identity?: GoogleIdentity;
+}
+
+/**
+ * Adopt the legacy-slot identity into a pairing slot (F9 legacy→
+ * pairing migration). The legacy slot is where sign-ins stored their
+ * identity before 3d35065 started minting a pairing at sign-in
+ * (Firestore `googleIdentities/legacy`, or the local
+ * `data/google-identity.json` file); a browser that signed in before
+ * the mint has an identity ONLY there, so its pairing slot reads
+ * signed-out until the identity is adopted — or until the next fresh
+ * sign-in.
+ *
+ * Safety rules (all enforced here, not left to callers):
+ * - The pairing slot is NEVER overwritten: when it already holds an
+ *   identity, adoption is a no-op and that identity is returned.
+ * - The legacy record is only adopted when it passes isGoogleIdentity
+ *   (readStoredIdentity enforces this — a v1 GIS record or any other
+ *   invalid shape reads as absent) and its role is re-derived from
+ *   the email via withRole/isAdmin on read, never trusted as stored.
+ * - The legacy identity is NEVER adopted for a different user: its
+ *   email (case-insensitive) AND its uid must both match the
+ *   just-verified profile. The uid check covers the recreated-account
+ *   edge (same email, new Firebase uid after account deletion) —
+ *   adopting the old uid would point the slot at a dead account's
+ *   key pool. Callers pass only a server-verified profile (from
+ *   verifyFirebaseIdToken), never anything client-supplied.
+ * - The legacy record is NOT deleted here. Deletion is a separate
+ *   decision (after the pairing slot is proven live); until then the
+ *   legacy slot stays as the fallback it already is.
+ *
+ * Throws the coded GOOGLE_IDENTITY_READ_FAILED error when a Firestore
+ * identity read fails persistently (callers treat that as "try again",
+ * never as "signed out"), and throws the clean persist error when the
+ * pairing-slot write cannot be saved. Callers that run adoption as a
+ * best-effort migration step (sign-in, chat, jobs) catch and continue
+ * — the verified store / token path remains authoritative there.
+ */
+export async function adoptLegacyIdentityForPairing(
+  pairingId: string | null | undefined,
+  verified: { uid: string; email: string },
+): Promise<LegacyIdentityAdoption> {
+  const pairing = normalizePairingId(pairingId ?? null);
+  if (!pairing) return { adopted: false, reason: 'no-pairing' };
+  const existing = await readStoredIdentity(pairing);
+  if (existing) return { adopted: false, reason: 'pairing-already-has-identity', identity: existing };
+  const legacy = await readStoredIdentity(null);
+  if (!legacy) return { adopted: false, reason: 'no-legacy-identity' };
+  const emailsMatch =
+    legacy.email.trim().toLowerCase() === (verified.email || '').trim().toLowerCase();
+  if (!emailsMatch) return { adopted: false, reason: 'email-mismatch' };
+  if (legacy.uid !== verified.uid) return { adopted: false, reason: 'uid-mismatch' };
+  const stored = await persistIdentity(legacy, pairing);
+  return { adopted: true, reason: 'adopted', identity: stored };
+}
+
 async function deleteStoredIdentity(pairingId?: string | null): Promise<boolean> {
   const pairing = normalizePairingId(pairingId ?? null);
   const cloudOk = await deleteIdentityFromFirestore(pairing);
