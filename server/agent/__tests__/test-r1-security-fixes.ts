@@ -229,7 +229,7 @@ await check('M2: listRouterKeys scopes selection by ownerKey', async () => {
 await check('M2: routeChatCompletion threads ownerKey into listRouterKeys', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'router', 'index.ts'), 'utf-8');
   assert.ok(src.includes('ownerKey: req.ownerKey'), 'routeChatCompletion must pass req.ownerKey to listRouterKeys');
-  assert.ok(src.includes('hasAnyRouterKey(req.leaseHolder, req.ownerKey)'), 'the no-key gate must mirror the owner filter');
+  assert.ok(src.includes('hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub)'), 'the no-key gate must mirror the owner filter');
   const llm = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'llmClient.ts'), 'utf-8');
   assert.ok(llm.includes('ownerKey: opts.ownerKey'), 'chatOnce must forward ownerKey to the embedded router');
   const decision = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'decisionApi.ts'), 'utf-8');

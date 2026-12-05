@@ -29,6 +29,7 @@ import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } fr
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { addKeysToPool, deletePoolKey, readPoolKeysForCall, USER_KEY_PROVIDERS, type UserKeyProvider } from '../agent/userKeyPools.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -40,7 +41,7 @@ export interface RouterKey {
   provider: RouterProvider;
   name: string;
   key: string;
-  source: 'env' | 'dashboard' | 'secrets';
+  source: 'env' | 'dashboard' | 'secrets' | 'pool';
   cooldownUntil: number;
   limitKind?: RateLimitKind | null;
   lastError?: string;
@@ -66,13 +67,19 @@ export interface RouterKey {
    * before this stamp existed have no value — they belong to the owner.
    * Only the adder (or the owner) may delete the key. */
   addedBy?: string | null;
+  /** Google sign-in (2026-12-06): the verified Google `sub` that owns
+   * this key. Set on per-user Firestore pool keys (source 'pool') and on
+   * JSON-pool keys claimed by a signed-in account; env keys never carry
+   * it. A stamped key is visible only to that sub — never to a signed-out
+   * caller and never to another account. */
+  googleSub?: string | null;
 }
 
 export interface RouterKeyStatus {
   id: string;
   provider: RouterProvider;
   name: string;
-  source: 'env' | 'dashboard' | 'secrets';
+  source: 'env' | 'dashboard' | 'secrets' | 'pool';
   status: 'live' | 'limited' | 'cooldown';
   limitKind?: RateLimitKind | null;
   limitLabel?: string;
@@ -132,6 +139,10 @@ interface SecretsPoolEntry {
   /** Pairing that saved this secrets-pool key (S18-H7 stamp, same as
    * KeyConfig.addedBy) — null/undefined predates stamps (legacy owner). */
   addedBy?: string | null;
+  /** Google sign-in (2026-12-06): the verified Google `sub` that owns
+   * this key (claimed on first sign-in, or stamped on save while signed
+   * in). A stamped key is visible only to that sub. */
+  googleSub?: string | null;
 }
 
 async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
@@ -158,6 +169,7 @@ async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
         group: normGroup.ok ? normGroup.group : undefined,
         isActive: typeof k.isActive === 'boolean' ? k.isActive : undefined,
         addedBy: typeof k.addedBy === 'string' ? k.addedBy : null,
+        googleSub: typeof k.googleSub === 'string' ? k.googleSub : null,
       }];
     });
   } catch {
@@ -198,8 +210,9 @@ async function persistedOverlay(
   provider: RouterProvider,
   apiKey: string,
   mem: { cooldownUntil: number; uses: number; invalid: boolean },
+  googleSub?: string | null,
 ): Promise<PersistedOverlay> {
-  const persisted: KeyStateView | null = await getKeyState(provider, apiKey).catch(() => null);
+  const persisted: KeyStateView | null = await getKeyState(provider, apiKey, googleSub ?? undefined).catch(() => null);
   if (!persisted) {
     return { cooldownUntil: mem.cooldownUntil, limitKind: null, lastError: undefined, invalidKey: mem.invalid, uses: mem.uses };
   }
@@ -227,10 +240,10 @@ async function persistedOverlay(
  * listRouterKeys already drops disabled + over-budget keys, so the gate
  * mirrors selection exactly. Cooldown-parked keys still count — they go
  * live again when the park expires, and routeChatCompletion tries them. */
-export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string): Promise<boolean> {
+export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, googleSub?: string | null): Promise<boolean> {
   await loadKeys();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p, { leaseHolder, ownerKey })).length > 0) return true;
+    if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub })).length > 0) return true;
   }
   return false;
 }
@@ -248,7 +261,7 @@ function parseEnvList(value: string | undefined): string[] {
 async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
   const seen = new Set<string>();
-  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string, addedBy?: string | null, group?: string) => {
+  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string, addedBy?: string | null, group?: string, googleSub?: string | null) => {
     if (!key || seen.has(key)) return;
     seen.add(key);
     const normGroup = normalizeKeyGroup(group);
@@ -263,6 +276,7 @@ async function doLoadKeys(): Promise<void> {
       projectId,
       ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
       addedBy: addedBy ?? null,
+      ...(googleSub ? { googleSub } : {}),
     });
   };
   for (const k of parseEnvList(process.env.GEMINI_API_KEYS)) add('gemini', k, 'env');
@@ -301,6 +315,7 @@ async function doLoadKeys(): Promise<void> {
           typeof s.projectId === 'string' ? s.projectId : undefined,
           typeof s.addedBy === 'string' ? s.addedBy : null,
           typeof s.group === 'string' ? s.group : undefined,
+          typeof s.googleSub === 'string' ? s.googleSub : null,
         );
       }
     }
@@ -337,6 +352,7 @@ async function saveDashboardKeys(): Promise<void> {
     ...(k.projectId ? { projectId: k.projectId } : {}),
     ...(k.group ? { group: k.group } : {}),
     ...(k.addedBy ? { addedBy: k.addedBy } : {}),
+    ...(k.googleSub ? { googleSub: k.googleSub } : {}),
   }));
   // LOW bug (silent write failure): the old code swallowed write errors
   // (`.catch(() => {})`), so addRouterKey reported success while the key
@@ -355,8 +371,14 @@ async function saveDashboardKeys(): Promise<void> {
  * away, so the label is live immediately — not only after a restart.
  * Optional Gmail/account group label is normalized and persisted identically.
  * S18-H7: the adding pairing is stamped (addedBy) — only the adder (or
- * the legacy owner) may delete the key. */
-export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null, group?: string): Promise<{ id: string }> {
+ * the legacy owner) may delete the key.
+ * Google sign-in (2026-12-06): when a verified Google `sub` is passed,
+ * the key goes into that account's Firestore pool
+ * (nexus_users/{uid}/keyPools/{sub}/providers/{provider}) instead of the
+ * shared JSON file, and the returned id is `pool-<provider>-<keyId>` —
+ * so a signed-in user's Keys-tab adds land in their own pool, and a
+ * signed-out add keeps the old JSON path exactly as before. */
+export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null, group?: string, googleSub?: string | null): Promise<{ id: string }> {
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
@@ -368,6 +390,24 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
   const normGroup = normalizeKeyGroup(group);
   if (!normGroup.ok) throw new Error(normGroup.reason);
   const cleanGroup = normGroup.group;
+  if (googleSub) {
+    // Per-user Firestore pool: dedupe against the caller's own pool too
+    // (the JSON checks above cannot see it), then store encrypted.
+    const poolKeys = await readPoolKeysForCall(googleSub, provider as UserKeyProvider).catch(() => []);
+    if (poolKeys.some((k) => k.apiKey === clean)) throw new Error('This key is already in the pool.');
+    const { added, rejected } = await addKeysToPool(googleSub, provider as UserKeyProvider, [
+      { key: clean, name: `${provider} key (dashboard)`, projectId: cleanLabel, group: cleanGroup },
+    ]);
+    if (added.length === 0) {
+      throw new Error(rejected[0]?.reason || 'This key could not be added to your pool.');
+    }
+    const poolId = added[0].id;
+    await setProjectId(provider, clean, cleanLabel, googleSub).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+    if (cleanGroup) {
+      await setKeyGroup(provider, clean, cleanGroup, googleSub).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
+    }
+    return { id: `pool-${provider}-${poolId}` };
+  }
   const id = `dashboard-${provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   keys.push({
     id,
@@ -394,12 +434,34 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
 /** Remove a dashboard key (env keys cannot be removed here — unset the env var).
  * S18-H7: only the pairing that added the key (or the legacy owner) may
  * delete it. Returns 'ok' on deletion, 'not-found' when there is no such
- * dashboard key, and 'forbidden' when the key belongs to another pairing. */
-export async function removeRouterKey(id: string, callerOwnerKey?: string | null): Promise<'ok' | 'not-found' | 'forbidden'> {
+ * dashboard key, and 'forbidden' when the key belongs to another pairing.
+ * Google sign-in (2026-12-06): a `pool-<provider>-<keyId>` id deletes
+ * from the caller's own Firestore pool (only with a verified sub — a
+ * signed-out caller can never delete a pool key); a JSON-pool key stamped
+ * with a googleSub can only be deleted by that same sub. */
+export async function removeRouterKey(id: string, callerOwnerKey?: string | null, googleSub?: string | null): Promise<'ok' | 'not-found' | 'forbidden'> {
   await loadKeys();
+  if (id.startsWith('pool-')) {
+    // id shape: pool-<provider>-<poolKeyId>, poolKeyId = 'key-<16 hex>'
+    // (no dashes inside the hex), so the provider is the segment before
+    // the first dash and the rest is the pool key id verbatim.
+    const rest = id.slice('pool-'.length);
+    const firstDash = rest.indexOf('-');
+    if (firstDash === -1) return 'not-found';
+    const provider = rest.slice(0, firstDash) as RouterProvider;
+    const poolKeyId = rest.slice(firstDash + 1);
+    if (provider !== 'gemini' && provider !== 'groq' && provider !== 'openrouter') return 'not-found';
+    if (!poolKeyId.startsWith('key-')) return 'not-found';
+    if (!googleSub) return 'forbidden';
+    const deleted = await deletePoolKey(googleSub, provider as UserKeyProvider, poolKeyId).catch(() => false);
+    return deleted ? 'ok' : 'not-found';
+  }
   const idx = keys.findIndex((k) => k.id === id && k.source === 'dashboard');
   if (idx === -1) return 'not-found';
   const key = keys[idx];
+  if (key.googleSub) {
+    if (!googleSub || googleSub !== key.googleSub) return 'forbidden';
+  }
   const caller = callerOwnerKey ?? 'legacy';
   const owner = key.addedBy ?? null;
   // Keys added before stamps existed (addedBy null) belong to the owner;
@@ -433,7 +495,7 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
  * direct/internal callers see the narrower pool. Server-side catalog
  * reads that genuinely need the whole pool pass { unfiltered: true }
  * explicitly — that flag is the only unscoped escape hatch. */
-export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean }): Promise<RouterKey[]> {
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean; googleSub?: string | null }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -453,7 +515,7 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
       cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
       uses: secretsUses.get(s.id) || 0,
       invalid: secretsInvalidKey.has(s.id),
-    });
+    }, s.googleSub ?? undefined);
     out.push({
       id: s.id,
       provider: s.provider,
@@ -469,22 +531,60 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
       // R2 S01 M-7: carry the S18-H7 stamp so the owner filter below (and
       // callers that sort own-keys-first) can see who added this key.
       addedBy: s.addedBy ?? null,
+      ...(s.googleSub ? { googleSub: s.googleSub } : {}),
     });
+  }
+  // Google sign-in (2026-12-06): the signed-in account's own Firestore
+  // pool (nexus_users/{uid}/keyPools/{sub}/providers/{provider}).
+  // Decrypted in memory only, for this call path — values never leave
+  // the server. Without a verified sub there is no pool to read (fail
+  // closed); env + JSON pools above are unaffected.
+  if (opts?.googleSub) {
+    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider).catch(() => [])) {
+      if (seen.has(row.apiKey)) continue;
+      seen.add(row.apiKey);
+      const overlay = await persistedOverlay(row.provider, row.apiKey, {
+        cooldownUntil: 0,
+        uses: 0,
+        invalid: false,
+      }, opts.googleSub);
+      out.push({
+        id: `pool-${row.provider}-${row.id}`,
+        provider: row.provider,
+        name: row.name,
+        key: row.apiKey,
+        source: 'pool',
+        cooldownUntil: overlay.cooldownUntil,
+        limitKind: overlay.limitKind,
+        lastError: overlay.lastError,
+        invalidKey: overlay.invalidKey || undefined,
+        uses: overlay.uses,
+        ...(row.projectId ? { projectId: row.projectId } : {}),
+        ...(row.group ? { group: row.group } : {}),
+        addedBy: opts.ownerKey ?? null,
+        googleSub: opts.googleSub,
+      });
+    }
   }
   const selectable: RouterKey[] = [];
   for (const k of out) {
     if (opts?.ownerKey === undefined && opts?.unfiltered !== true
       && !(k.source === 'env' || k.id.startsWith('env-'))) continue;
-    if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey)) continue;
+    if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey, opts.googleSub)) continue;
+    if (opts?.ownerKey === undefined && opts?.unfiltered !== true && k.source === 'pool') continue;
+    // Health state is namespaced by the key's Google owner (keyState.ts):
+    // env keys and unstamped keys share the '' namespace; a pool key's
+    // cooldowns/budgets/401-disable belong to its sub alone.
+    const ownerSub = k.googleSub ?? undefined;
     const overBudget = k.provider === 'gemini'
-      ? await isProjectOverDailyBudget(k.provider, k.key)
-      : (await isProviderOverDailyBudget(k.provider)) || (await isKeyOverDailyBudget(k.provider, k.key));
+      ? await isProjectOverDailyBudget(k.provider, k.key, ownerSub)
+      : (await isProviderOverDailyBudget(k.provider, ownerSub)) || (await isKeyOverDailyBudget(k.provider, k.key, ownerSub));
     if (overBudget) continue;
-    const state = await getKeyState(k.provider, k.key).catch(() => null);
+    const state = await getKeyState(k.provider, k.key, ownerSub).catch(() => null);
     if (state?.status === 'disabled') continue;
     if (state?.projectId) k.projectId = state.projectId;
     if (!k.group && state?.group) k.group = state.group;
-    const lease = await getKeyLease(k.provider, k.key).catch(() => null);
+    const lease = await getKeyLease(k.provider, k.key, ownerSub).catch(() => null);
     if (lease && lease.holder !== opts?.leaseHolder) continue;
     selectable.push(k);
   }
@@ -547,8 +647,28 @@ function interleaveByGroup(
   return result;
 }
 
-export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null): Promise<void> {
+export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null, googleSub?: string | null, keyValue?: string): Promise<void> {
   await loadKeys();
+  // Owner namespace for the persisted health state: the key's own
+  // Google sub when known (dashboard/secrets stamp, or the pool id's
+  // caller sub), else the shared namespace — a 401 on one account's key
+  // must never disable the same value for another account.
+  const ownerSubFor = (k: { googleSub?: string | null } | undefined): string | undefined =>
+    k?.googleSub ?? (keyId.startsWith('pool-') ? googleSub ?? undefined : undefined);
+  /** Persist a failure for a key reached by id only (secrets/pool):
+   * the value comes from the pool read (secrets) or from the caller
+   * (pool keys — the router loop holds the decrypted value). */
+  const persistFailureForValue = async (provider: RouterProvider, value: string, owner: string | undefined): Promise<void> => {
+    await recordKeyFailure(provider, value, { status, retryAfter, message }, owner).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+    if (status === 401) {
+      await disableKey(provider, value, INVALID_KEY_MESSAGE, owner).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
+    }
+  };
+  const poolProviderForId = (): RouterProvider | null => {
+    if (!keyId.startsWith('pool-')) return null;
+    const provider = keyId.slice('pool-'.length).split('-')[0];
+    return provider === 'gemini' || provider === 'groq' || provider === 'openrouter' ? provider : null;
+  };
   const k = keys.find((x) => x.id === keyId);
   if (!k) {
     // Secrets-pool key (not in the router pool): record the cooldown in the
@@ -569,8 +689,10 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
         // accounting), then disableKey — disableKey alone doesn't update
         // those. The 24 h park recordKeyFailure writes is replaced in
         // observable behaviour by the 'disabled' status below.
-        await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
-        await disableKey(s.provider, s.apiKey, INVALID_KEY_MESSAGE).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
+        await persistFailureForValue(s.provider, s.apiKey, s.googleSub ?? undefined);
+      } else {
+        const poolProvider = poolProviderForId();
+        if (poolProvider && keyValue) await persistFailureForValue(poolProvider, keyValue, googleSub ?? undefined);
       }
       return;
     }
@@ -592,7 +714,11 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
       secretsCooldownUntil.set(keyId, Date.now() + 60_000);
     }
     const s = (await readSecretsPool()).find((x) => x.id === keyId);
-    if (s) await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+    if (s) await persistFailureForValue(s.provider, s.apiKey, s.googleSub ?? undefined);
+    else {
+      const poolProvider = poolProviderForId();
+      if (poolProvider && keyValue) await persistFailureForValue(poolProvider, keyValue, googleSub ?? undefined);
+    }
     return;
   }
   if (status === 429) {
@@ -626,18 +752,18 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.lastError = message ? scrubKeyMaterial(message).slice(0, 120) : `HTTP ${String(status || 'error')}`;
   }
   // Phase 2: persist through the unified store (see above).
-  await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+  await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }, ownerSubFor(k)).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
   // Phase 4A: recordKeyFailure FIRST (counters + lastUsedAt for prune
   // accounting), then disableKey — disableKey alone doesn't update those.
   if (status === 401) {
-    await disableKey(k.provider, k.key, INVALID_KEY_MESSAGE).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
+    await disableKey(k.provider, k.key, INVALID_KEY_MESSAGE, ownerSubFor(k)).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
   }
 }
 
 /** A20 (L103): `alreadyReserved` — the caller reserved the use with
  * reserveDailyUse before sending, so recordKeySuccess must not count
  * it a second time (it still bumps totalRequests and clears parks). */
-export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReserved?: boolean } = {}): Promise<void> {
+export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReserved?: boolean } = {}, googleSub?: string | null, keyValue?: string): Promise<void> {
   await loadKeys();
   const k = keys.find((x) => x.id === keyId);
   if (!k) {
@@ -651,7 +777,13 @@ export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReser
     // Phase 2: persist through the unified store (a failed persist must
     // never break the chat path — the in-memory counters above are set).
     const s = (await readSecretsPool()).find((x) => x.id === keyId);
-    if (s) await recordKeySuccess(s.provider, s.apiKey, opts).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
+    if (s) await recordKeySuccess(s.provider, s.apiKey, opts, s.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
+    else if (keyId.startsWith('pool-') && keyValue) {
+      const provider = keyId.slice('pool-'.length).split('-')[0];
+      if (provider === 'gemini' || provider === 'groq' || provider === 'openrouter') {
+        await recordKeySuccess(provider, keyValue, opts, googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
+      }
+    }
     return;
   }
   k.uses++;
@@ -660,7 +792,7 @@ export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReser
   k.lastError = undefined;
   k.invalidKey = undefined;
   // Phase 2: persist through the unified store (see above).
-  await recordKeySuccess(k.provider, k.key, opts).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
+  await recordKeySuccess(k.provider, k.key, opts, k.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
 
 /** R2 S01 M-2/M-7 — key visibility by pairing (same rule as GET
@@ -673,16 +805,21 @@ export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReser
  * unstamped keys too, exactly like legacy-owned projects/jobs (R1 L1).
  * A non-owner pairing never sees them. */
 export function isRouterKeyVisibleTo(
-  entry: { id: string; source: 'env' | 'dashboard' | 'secrets'; addedBy?: string | null },
+  entry: { id: string; source: 'env' | 'dashboard' | 'secrets' | 'pool'; addedBy?: string | null; googleSub?: string | null },
   ownerKey: string,
+  googleSub?: string | null,
 ): boolean {
   if (entry.source === 'env' || entry.id === 'env-freellmapi' || entry.id.startsWith('env-')) return true;
+  // Google sign-in (2026-12-06): a key stamped with a Google `sub`
+  // belongs to that account alone — fail closed: a signed-out caller or
+  // a different account never sees it, whatever the pairing stamp says.
+  if (entry.googleSub) return googleSub != null && entry.googleSub === googleSub;
   const addedBy = entry.addedBy ?? null;
   if (addedBy === null || addedBy === 'legacy') return ownerKey === 'legacy' || isOwnerPairing(ownerKey);
   return addedBy === ownerKey;
 }
 
-export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatus[]> {
+export async function routerKeyStatus(ownerKey?: string, googleSub?: string | null): Promise<RouterKeyStatus[]> {
   await loadKeys();
   const now = Date.now();
   // R2 S01 M-2: when the caller threads an owner, only that pairing's
@@ -695,21 +832,21 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
   // silently showing no live key. The gate budgets are safe defaults
   // (Gemini 500/day per project, configurable via GEMINI_DAILY_BUDGET;
   // Groq 1,000/day shared; OpenRouter 50/day shared).
-  const gateLabelFor = async (provider: RouterProvider, apiKey: string): Promise<string | null> => {
+  const gateLabelFor = async (provider: RouterProvider, apiKey: string, owner?: string | null): Promise<string | null> => {
     if (provider === 'gemini') {
-      if (await isProjectOverDailyBudget(provider, apiKey)) {
+      if (await isProjectOverDailyBudget(provider, apiKey, owner ?? undefined)) {
         return `Daily budget reached (gate, not provider) — Gemini safe default ${String(dailyBudgetFor('gemini') ?? 500)}/day per project`;
       }
       return null;
     }
-    if (await isProviderOverDailyBudget(provider)) {
+    if (await isProviderOverDailyBudget(provider, owner ?? undefined)) {
       return `Shared daily budget reached (gate, not provider) — ${provider === 'groq' ? 'Groq 1,000/day per org' : 'OpenRouter 50/day account-wide'}`;
     }
     return null;
   };
-  for (const k of keys.filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey))) {
+  for (const k of keys.filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey, googleSub))) {
     const retryInSec = k.cooldownUntil > now ? Math.ceil((k.cooldownUntil - now) / 1000) : 0;
-    const gateLabel = await gateLabelFor(k.provider, k.key).catch(() => null);
+    const gateLabel = await gateLabelFor(k.provider, k.key, k.googleSub ?? undefined).catch(() => null);
     const status: RouterKeyStatus['status'] = gateLabel
       ? 'limited'
       : (k.cooldownUntil > now ? (k.limitKind === 'rpd' || k.invalidKey ? 'limited' : 'cooldown') : 'live');
@@ -733,17 +870,17 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
   // the Dashboard only offers delete for source 'dashboard').
   for (const s of await readSecretsPool()) {
     // R2 S01 M-2: same pairing filter as the dashboard keys above.
-    if (ownerKey !== undefined && !isRouterKeyVisibleTo({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null }, ownerKey)) continue;
+    if (ownerKey !== undefined && !isRouterKeyVisibleTo({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null }, ownerKey, googleSub)) continue;
     // Phase 2: overlay the persisted state (cold-start rehydrate + the
     // unified use counts), same as listRouterKeys above.
     const overlay = await persistedOverlay(s.provider, s.apiKey, {
       cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
       uses: secretsUses.get(s.id) || 0,
       invalid: secretsInvalidKey.has(s.id),
-    });
+    }, s.googleSub ?? undefined);
     const cd = overlay.cooldownUntil;
     const invalid = overlay.invalidKey;
-    const gateLabel = await gateLabelFor(s.provider, s.apiKey).catch(() => null);
+    const gateLabel = await gateLabelFor(s.provider, s.apiKey, s.googleSub ?? undefined).catch(() => null);
     list.push({
       id: s.id,
       provider: s.provider,
@@ -756,6 +893,31 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
       uses: overlay.uses,
       ...(s.group ? { group: s.group } : {}),
     });
+  }
+  // Google sign-in (2026-12-06): the signed-in account's Firestore pool
+  // rows (masked — values are decrypted in memory only to overlay the
+  // persisted health state, and never returned). Without a verified sub
+  // there is no pool to list.
+  if (googleSub) {
+    for (const provider of USER_KEY_PROVIDERS) {
+      for (const row of await readPoolKeysForCall(googleSub, provider).catch(() => [])) {
+        const overlay = await persistedOverlay(provider, row.apiKey, { cooldownUntil: 0, uses: 0, invalid: false }, googleSub);
+        const cd = overlay.cooldownUntil;
+        const gateLabel = await gateLabelFor(provider, row.apiKey, googleSub).catch(() => null);
+        list.push({
+          id: `pool-${provider}-${row.id}`,
+          provider,
+          name: row.name,
+          source: 'pool',
+          status: gateLabel ? 'limited' : (cd > now ? (overlay.limitKind === 'rpd' || overlay.invalidKey ? 'limited' : 'cooldown') : 'live'),
+          limitKind: overlay.limitKind,
+          limitLabel: gateLabel || overlay.lastError || (overlay.invalidKey ? 'Invalid API key — check the key' : undefined),
+          retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
+          uses: overlay.uses,
+          ...(row.group ? { group: row.group } : {}),
+        });
+      }
+    }
   }
   return list;
 }

@@ -7,6 +7,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { X, Key, BarChart3, Link2, FolderOpen, Clock, Plus, Trash2, Play, ExternalLink, Loader2, Copy, ChevronRight, ArrowLeft, MessageSquare } from 'lucide-react';
 import { DeployButton } from './DeployButton';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import type { GoogleAuthState } from '../lib/useGoogleAuth';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
 
@@ -293,9 +295,14 @@ interface DashboardProps {
       lands in the new one) — the session-switch controls are disabled
       until the call ends. App passes liveCallActive. */
   sessionSwitchDisabled?: boolean;
+  /** Google sign-in session (user order 2026-12-06 ~00:02): the shared
+   * useGoogleAuth state from App. The Keys tab shows the signed-in
+   * account (the router pool is scoped by that identity server-side);
+   * signed out it shows the sign-in prompt and today's shared pool. */
+  googleAuth?: GoogleAuthState;
 }
 
-export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled, googleAuth }) => {
   const [tab, setTab] = useState<Tab>('keys');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -668,8 +675,27 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
           {tab === 'keys' && (
             <div>
+              {/* Google sign-in account line (2026-12-06): who this pool
+                  belongs to. Signed out, the same row is the sign-in
+                  prompt — the list below is today's shared router pool
+                  (the server scopes it by the signed-in identity). */}
+              {googleAuth && (
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <GoogleSignInButton auth={googleAuth} variant="inline" />
+                  {googleAuth.user && (
+                    <span className="text-[10px] text-slate-500 flex-shrink-0">আপনার অ্যাকাউন্টের key pool</span>
+                  )}
+                </div>
+              )}
+              {!googleAuth?.user && (
+                <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 mb-3 leading-relaxed">
+                  Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে। সাইন ইন না করলে এখানে শেয়ার করা পুল দেখাবে, আপনার নিজের key আলাদা থাকবে না।
+                </p>
+              )}
               <p className="text-xs text-slate-400 mb-3 leading-relaxed">
-                Provider keys for the embedded router. Key values are never shown. Env keys (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS) are read-only here — unset the env var to remove one. Limits are observed (429s), never assumed.
+                {googleAuth?.user
+                  ? `Provider keys for the embedded router, saved under your signed-in Google account (${googleAuth.user.email || googleAuth.user.name || 'signed-in account'}). Key values are never shown. Env keys (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS) are read-only here — unset the env var to remove one. Limits are observed (429s), never assumed.`
+                  : 'Provider keys for the embedded router. Key values are never shown. Env keys (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS) are read-only here — unset the env var to remove one. Limits are observed (429s), never assumed.'}
               </p>
               <div className="space-y-2 mb-4">
                 {keys.length === 0 && <p className="text-xs text-slate-500">No provider keys yet — add one below or set the env vars.</p>}

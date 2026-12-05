@@ -66,7 +66,8 @@ import { AskQuestionModal, PendingQuestionPrompt } from './components/AskQuestio
 import { SidebarDrawer } from './components/SidebarDrawer';
 import { AgentPanel } from './components/AgentPanel';
 import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
-import { getLocalKeys, restoreServerKeysFromLocal } from './lib/secretsManager';
+import { getLocalKeys, restoreServerKeysFromLocal, fetchServerAccountKeysCount } from './lib/secretsManager';
+import { useGoogleAuth } from './lib/useGoogleAuth';
 import { isStopRequest } from './lib/stopRequest';
 import { STATIC_TEMPLATES, type StaticTemplate } from './lib/templates';
 import { newSessionId } from './lib/sessionId';
@@ -295,6 +296,24 @@ export default function App() {
   const [showSecretsModal, setShowSecretsModal] = useState(false);
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [activeKeysCount, setActiveKeysCount] = useState(0);
+  // Google sign-in (user order 2026-12-06 ~00:02: "রেন্ডার থেকে কি সরাও
+  // আর গুগল সাইন ইন সিস্টেম করো"): one shared session for the drawer
+  // account row, SecretsModal and the Dashboard Keys tab. The hook holds
+  // only the profile (name/email/picture/role) — the ID token is POSTed
+  // once for the server exchange and never stored.
+  const googleAuth = useGoogleAuth();
+  // Active-keys badge: signed in, the signed-in account's active keys
+  // (from the server pool); signed out, the local browser pool. A failed
+  // server count keeps the previous number instead of flashing 0.
+  const refreshActiveKeysCount = useCallback(async () => {
+    if (googleAuth.user) {
+      const count = await fetchServerAccountKeysCount();
+      if (count !== null) setActiveKeysCount(count);
+      return;
+    }
+    const keys = getLocalKeys();
+    setActiveKeysCount(keys.filter(k => k.isActive).length);
+  }, [googleAuth.user]);
   const [currentActiveKeyInfo, setCurrentActiveKeyInfo] = useState<KeyMetadata | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -537,9 +556,20 @@ export default function App() {
   // still holds API keys locally but the server's synced pool is empty,
   // re-send them (same endpoint the save path uses). Silent — chat just
   // works on first load after a deploy, with no key re-entry.
+  //
+  // Google sign-in gate (2026-12-06): the restore runs only once the
+  // session probe has settled AND the user is signed out. While signed in
+  // it must never run — it would re-send one browser's local keys into
+  // the signed-in account's pool. The once-flag keeps the once-on-load
+  // semantics if the user signs in or out later in the session.
+  const restoreAttemptedRef = useRef(false);
   useEffect(() => {
-    restoreServerKeysFromLocal().catch(() => {});
-  }, []);
+    if (googleAuth.loading || restoreAttemptedRef.current) return;
+    restoreAttemptedRef.current = true;
+    if (!googleAuth.user) {
+      restoreServerKeysFromLocal().catch(() => {});
+    }
+  }, [googleAuth.loading, googleAuth.user]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -550,9 +580,8 @@ export default function App() {
   }, [messages]);
 
   useEffect(() => {
-    const keys = getLocalKeys();
-    setActiveKeysCount(keys.filter(k => k.isActive).length);
-  }, [showSecretsModal, showSettingsModal]);
+    void refreshActiveKeysCount();
+  }, [showSecretsModal, showSettingsModal, dashboardOpen, refreshActiveKeysCount]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -1862,6 +1891,7 @@ export default function App() {
         setShowCodePreview(true);
       }}
       sessionSwitchDisabled={liveCallActive}
+      googleAuth={googleAuth}
     />
   );
 
@@ -1981,6 +2011,7 @@ export default function App() {
           onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
           onOpenAgent={() => { setShowAgentPanel(true); }}
           activeKeysCount={activeKeysCount}
+          googleAuth={googleAuth}
           sessionSwitchDisabled={liveCallActive}
         />
 
@@ -2021,10 +2052,8 @@ export default function App() {
           // Settings button) is not mounted here, so the More button
           // goes first: the first fallback must be a mounted element.
           fallbackFocusSelector={['[aria-label="More actions"]', '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]']}
-          onKeysUpdated={() => {
-            const keys = getLocalKeys();
-            setActiveKeysCount(keys.filter(k => k.isActive).length);
-          }}
+          googleAuth={googleAuth}
+          onKeysUpdated={() => { void refreshActiveKeysCount(); }}
         />
 
         <LogsModal
@@ -3043,6 +3072,7 @@ export default function App() {
         onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
         onOpenAgent={() => { setShowAgentPanel(true); }}
         activeKeysCount={activeKeysCount}
+        googleAuth={googleAuth}
         sessionSwitchDisabled={liveCallActive}
       />
 
@@ -3082,10 +3112,8 @@ export default function App() {
         // R4 S05 L3: fallback image/search branch — the header Settings
         // button IS mounted here, so it stays first (the default order).
         fallbackFocusSelector={['[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]', '[aria-label="More actions"]']}
-        onKeysUpdated={() => {
-          const keys = getLocalKeys();
-          setActiveKeysCount(keys.filter(k => k.isActive).length);
-        }}
+        googleAuth={googleAuth}
+        onKeysUpdated={() => { void refreshActiveKeysCount(); }}
       />
 
       <LogsModal

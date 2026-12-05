@@ -121,5 +121,15 @@ services:
         sync: false
       - key: GOOGLE_OAUTH_REFRESH_TOKEN
         sync: false
+      # Google sign-in (GIS ID-token flow, 2026-12-06): the public web
+      # OAuth Client ID for Sign in with Google — NOT the Gmail/Drive
+      # client above (different client, different purpose). No secret.
+      - key: GOOGLE_SIGNIN_CLIENT_ID
+        sync: false
+      # Per-user key-pool encryption (AES-256-GCM, 32-byte hex/base64).
+      # Dashboard-set; without it the pool key falls back to a key
+      # derived from SERVER_AUTH_TOKEN, then a machine-local file key.
+      - key: KEY_POOL_ENCRYPTION_KEY
+        sync: false
       - key: APP_URL
         sync: false

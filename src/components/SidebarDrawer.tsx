@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, ChatSession, StoredChatMessage } from '../lib/db';
 import { newSessionId } from '../lib/sessionId';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import type { GoogleAuthState } from '../lib/useGoogleAuth';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null;
@@ -44,6 +46,10 @@ interface SidebarDrawerProps {
   onTogglePreview: () => void;
   onOpenAgent?: () => void;
   activeKeysCount: number;
+  /** Google sign-in session (user order 2026-12-06 ~00:02): the shared
+      useGoogleAuth state from App — the drawer renders the account block
+      from it and never fetches the session itself. */
+  googleAuth: GoogleAuthState;
   /** R2 voice N1: while a live call runs, switching chats would split
       the record (server keeps recording into the old chat, the UI mirror
       lands in the new one) — the session-switch controls are disabled
@@ -65,6 +71,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   onOpenLogs,
   onOpenAgent,
   activeKeysCount,
+  googleAuth,
   sessionSwitchDisabled,
 }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -269,6 +276,12 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Google sign-in account block (2026-12-06): directly under the
+            drawer header, above New Chat — the only place visible without
+            scrolling in a 272px-wide drawer at 360px. NOTHING goes in
+            either header row — both are already at their 360px budget. */}
+        <GoogleSignInButton auth={googleAuth} variant="drawer" />
 
         {/* New Chat Button */}
         <div className="p-3">

@@ -32,6 +32,8 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
+import { isGoogleSignInConfigured, getGoogleSignInClientId, newGoogleSignInNonce, signInWithGoogleCredential, getGoogleConnection, disconnectGoogleIdentity, getGoogleIdentity } from './server/agent/googleSignIn.ts';
+import { canRestoreServerKeys } from './server/agent/userKeyPools.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -576,6 +578,7 @@ export async function verifyNewSecretsKeys(
   incoming: KeyConfig[],
   knownValues: Set<string>,
   verify: VerifyKeyFn = testApiKey,
+  googleSub?: string | null,
 ): Promise<{ accepted: KeyConfig[]; rejected: RejectedSecretKey[] }> {
   const accepted: KeyConfig[] = [];
   const rejected: RejectedSecretKey[] = [];
@@ -616,7 +619,7 @@ export async function verifyNewSecretsKeys(
     // instead of leaving it uncounted (one invisible request per key
     // added or re-verified).
     if (ok) {
-      await recordKeySuccess(k.provider, value).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
+      await recordKeySuccess(k.provider, value, {}, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
       accepted.push(k);
     } else rejected.push({ provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
   }
@@ -631,11 +634,12 @@ export async function verifyRouterKey(
   provider: string,
   apiKey: string,
   verify: VerifyKeyFn = testApiKey,
+  googleSub?: string | null,
 ): Promise<boolean> {
   try {
     const result = await verify(provider, apiKey);
     if (result.success) {
-      await recordKeySuccess(provider, apiKey).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
+      await recordKeySuccess(provider, apiKey, {}, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
     }
     return result.success;
   } catch {
@@ -2259,18 +2263,41 @@ async function startServer() {
     }
   }));
 
+  // Google sign-in (2026-12-06): the verified Google `sub` for this
+  // request's browser slot, or null when signed out. Resolved
+  // server-side from the pairing cookie via the stored identity — never
+  // from the request body/query (a caller-supplied sub would be a hole).
+  async function googleSubForRequest(req: Request): Promise<string | null> {
+    try {
+      const identity = await getGoogleIdentity(resolvePairingId(req));
+      return identity ? identity.sub : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Secrets-pool visibility: env keys are server-wide; a key stamped
+   * with a Google `sub` belongs to that account alone (fail closed —
+   * signed-out callers and other accounts never see it); otherwise the
+   * S18-H7 pairing rule applies. */
+  function isSecretsKeyVisibleTo(k: KeyConfig, owner: string, googleSub: string | null): boolean {
+    if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
+    if (k.googleSub) return googleSub != null && k.googleSub === googleSub;
+    const kOwner = k.addedBy ?? null;
+    return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
+  }
+
   // Secrets: Get stored keys with masked values and real-time status
   app.get('/api/secrets', toAsyncHandler(async (req, res) => {
     try {
       // S18-H7: a pairing sees only its own secrets-panel keys + the
       // server-wide env keys. Keys added before ownership stamps existed
       // (addedBy null) belong to the legacy owner.
+      // Google sign-in (2026-12-06): a key stamped with a Google `sub`
+      // is visible only to that account (see isSecretsKeyVisibleTo).
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const keys = (await loadSecrets()).filter((k) => {
-        if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
-        const kOwner = k.addedBy ?? null;
-        return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
-      });
+      const googleSub = await googleSubForRequest(req);
+      const keys = (await loadSecrets(googleSub ?? undefined)).filter((k) => isSecretsKeyVisibleTo(k, owner, googleSub));
       const statusList = getKeyPoolStatus(keys);
       res.json({
         // SECURITY FIX (2026-11-27): never return raw key values. The old
@@ -2312,21 +2339,30 @@ async function startServer() {
       if (!Array.isArray(rawKeys)) {
         return res.status(400).json({ error: "Expected an array of keys" });
       }
+      // Google sign-in (2026-12-06): restore gating — the redeploy
+      // self-heal (restoreServerKeysFromLocal) must NEVER run signed-out
+      // and must never seed one user's keys into another user's pool.
+      // A restore-flagged POST without a verified Google identity is
+      // refused outright; ordinary saves keep the old signed-out path.
+      const googleSub = await googleSubForRequest(req);
+      if (bodyRecord(req).restore === true && !canRestoreServerKeys(googleSub)) {
+        return res.status(401).json({ error: 'Sign in with Google first — restoring saved keys needs a signed-in account.' });
+      }
       // Phase 4A: verify-on-save — only values not already in the pool
       // are verified (loadSecrets returns env-seeded keys too, so those
       // are known and never re-verified). Failed new keys are excluded
       // from the save and reported; one bad key never fails the sync.
       const keys = parseKeyConfigs(rawKeys);
-      const current = await loadSecrets();
+      const current = await loadSecrets(googleSub ?? undefined);
       const knownValues = new Set(current.map((k) => (k.apiKey || '').trim()).filter(Boolean));
-      const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues);
+      const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues, testApiKey, googleSub);
       // S18-H7: merge, don't replace. The old code wrote exactly the
       // posted list, so one POST with [] (or with only the caller's own
       // keys) silently wiped every other pairing's secrets-panel keys.
       // mergeSecretsSave keeps every key the caller does not own and
       // stamps the caller's keys with their pairing — and returns null
       // when a posted entry tries to modify another pairing's key.
-      const merged = mergeSecretsSave(current, accepted, ownerKeyForPairing(resolvePairingId(req)));
+      const merged = mergeSecretsSave(current, accepted, ownerKeyForPairing(resolvePairingId(req)), googleSub);
       if (!merged) {
         return res.status(403).json({ error: 'One of the keys belongs to another browser.' });
       }
@@ -2357,7 +2393,7 @@ async function startServer() {
       if (!provider || !apiKey) {
         return res.status(400).json({ success: false, error: "Provider and apiKey are required" });
       }
-      const result = await testApiKey(provider, apiKey, model, baseUrl, draft ? { draft: true } : undefined);
+      const result = await testApiKey(provider, apiKey, model, baseUrl, draft ? { draft: true } : { googleSub: await googleSubForRequest(req) });
       res.json(result);
     } catch (err: unknown) {
       res.status(500).json({ success: false, error: errMsg(err) });
@@ -2388,14 +2424,12 @@ async function startServer() {
       // S18-H7: same filter as GET /api/secrets — a pairing sees only
       // its own keys' status + the server-wide env keys.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const keys = (await loadSecrets()).filter((k) => {
-        if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
-        const kOwner = k.addedBy ?? null;
-        return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
-      });
+      const googleSub = await googleSubForRequest(req);
+      const keys = (await loadSecrets(googleSub ?? undefined)).filter((k) => isSecretsKeyVisibleTo(k, owner, googleSub));
       const poolStatus = getKeyPoolStatus(keys);
       res.json({
         pool: poolStatus,
+        googleSignedIn: googleSub !== null,
         lastSuccessfulKeyId: getLastSuccessfulKeyId(),
         hasEnvGeminiKey: !!process.env.GEMINI_API_KEY,
         // GEMINI_API_KEYS: one key per Google Cloud project (10 in the user's
@@ -3851,6 +3885,46 @@ service cloud.firestore {
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
 
+  // ---- Google sign-in (GIS ID-token flow) ------------------------------
+  // User order (2026-12-06 ~00:02): "রেন্ডার থেকে কি সরাও আর গুগল সাইন
+  // ইন সিস্টেম করো". No callback route: the browser POSTs the GIS ID
+  // token, the server verifies it (googleSignIn.ts) and stores only the
+  // verified profile. The Client ID is public by design and served via
+  // GET /api/google/config — never hardcoded. Admins: the connection
+  // response carries role 'admin' | 'user' (isAdmin in googleSignIn.ts).
+  app.get('/api/google/config', (_req, res) => {
+    const configured = isGoogleSignInConfigured();
+    res.json({ configured, clientId: configured ? getGoogleSignInClientId() : null });
+  });
+  app.post('/api/google/nonce', toAsyncHandler(async (req, res) => {
+    try {
+      const nonce = await newGoogleSignInNonce(resolvePairingId(req));
+      res.json({ nonce });
+    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+  }));
+  app.post('/api/google/signin', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const credential = strVal(body.credential);
+      const nonce = strVal(body.nonce);
+      if (!credential || !nonce) {
+        return res.status(400).json({ success: false, error: 'A Google credential and a fresh sign-in nonce are required — fetch /api/google/nonce and sign in again.' });
+      }
+      const identity = await signInWithGoogleCredential(credential, nonce, resolvePairingId(req));
+      res.json({ success: true, sub: identity.sub, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
+    } catch (err: unknown) { res.status(400).json({ success: false, error: errMsg(err) }); }
+  }));
+  app.get('/api/google/connection', toAsyncHandler(async (req, res) => {
+    try { res.json(await getGoogleConnection(resolvePairingId(req))); } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+  }));
+  app.post('/api/google/disconnect', toAsyncHandler(async (req, res) => {
+    try {
+      const result = await disconnectGoogleIdentity(resolvePairingId(req));
+      if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect Google.' });
+      res.json({ success: true });
+    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+  }));
+
   // ---- One-click deploy ---------------------------------------------------
   app.get('/api/deploy/status', toAsyncHandler(async (req, res) => {
     const repo = queryStr(req.query.repo) || undefined;
@@ -3973,10 +4047,11 @@ service cloud.firestore {
   // agent-usage endpoint (/api/agent-usage, ownerMatches-filtered since
   // R2 — R1 filtered it by strict equality, which hid legacy history
   // from a re-paired owner pairing) is the scoped usage view.
-  app.get('/api/router/keys', toAsyncHandler(async (req, res) => { res.json({ keys: await routerKeyStatus(ownerKeyForPairing(resolvePairingId(req))) }); }));
+  app.get('/api/router/keys', toAsyncHandler(async (req, res) => { res.json({ keys: await routerKeyStatus(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req)) }); }));
   app.post('/api/router/keys', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+    const googleSub = await googleSubForRequest(req);
 
     // Batch bulk upload: { keys: [{ provider?, key, projectId?, group? }], group? }
     if (Array.isArray(body.keys)) {
@@ -4020,12 +4095,12 @@ service cloud.firestore {
           rejected.push({ index: i, provider, hint, status: 'failed', reason: rowGroup.reason });
           continue;
         }
-        if (!(await verifyRouterKey(provider, rawKey))) {
+        if (!(await verifyRouterKey(provider, rawKey, testApiKey, googleSub))) {
           rejected.push({ index: i, provider, hint, status: 'failed', reason: UNVERIFIED_KEY_MESSAGE });
           continue;
         }
         try {
-          const { id } = await addRouterKey(provider, rawKey, label.projectId, ownerKey, rowGroup.group);
+          const { id } = await addRouterKey(provider, rawKey, label.projectId, ownerKey, rowGroup.group, googleSub);
           added.push({ index: i, id, provider, hint, ...(rowGroup.group ? { group: rowGroup.group } : {}) });
         } catch (err: unknown) {
           const msg = errMsg(err);
@@ -4058,10 +4133,10 @@ service cloud.firestore {
       // Phase 4A: verify-on-save — a key that fails verification is
       // rejected with a plain-words error and never enters the pool.
       const clean = key.trim();
-      if (!(await verifyRouterKey(provider, clean))) {
+      if (!(await verifyRouterKey(provider, clean, testApiKey, googleSub))) {
         return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
       }
-      const { id } = await addRouterKey(provider, clean, label.projectId, ownerKey, grp.group);
+      const { id } = await addRouterKey(provider, clean, label.projectId, ownerKey, grp.group, googleSub);
       res.json({ success: true, id });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
   }));
@@ -4069,14 +4144,14 @@ service cloud.firestore {
     // S18-H7: only the pairing that added the key (or the legacy owner)
     // may delete it — tri-state so a foreign key is a 403, not a
     // silent no-op or a misleading "not found".
-    const result = await removeRouterKey(req.params.id, ownerKeyForPairing(resolvePairingId(req)));
+    const result = await removeRouterKey(req.params.id, ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req));
     if (result === 'not-found') return res.status(400).json({ error: 'Key not found or it is an env key (unset the env var to remove it).' });
     if (result === 'forbidden') return res.status(403).json({ error: 'This key was added by another browser.' });
     res.json({ success: true });
   }));
   // R2 S01 M-2: the key list inside the status payload is filtered by
   // pairing (usage stays global — see the /api/router/keys note).
-  app.get('/api/router/status', toAsyncHandler(async (req, res) => { res.json(await routerStatus(ownerKeyForPairing(resolvePairingId(req)))); }));
+  app.get('/api/router/status', toAsyncHandler(async (req, res) => { res.json(await routerStatus(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req))); }));
   app.get('/api/router/usage', toAsyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --

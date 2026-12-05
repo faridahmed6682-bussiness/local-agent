@@ -354,6 +354,13 @@ export interface ChatOnceOptions {
    */
   ownerKey?: string;
   /**
+   * Google sign-in (2026-12-06): the acting account's verified `sub`.
+   * Forwarded to the embedded router so its key selection draws the
+   * caller's own Firestore pool keys (+ shared env keys). The external
+   * FreeLLMAPI path ignores it, exactly like pinKeyId/leaseHolder.
+   */
+  googleSub?: string | null;
+  /**
    * FreeLLMAPI translates `reasoning_effort` into the provider's thinking
    * config (Gemini thinking_level). 'high' is the default knee; 'xhigh'
    * only for hard plans. If the router rejects the value (HTTP 400), the
@@ -422,6 +429,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         pinKeyFingerprint: opts.pinKeyFingerprint,
         leaseHolder: opts.leaseHolder,
         ownerKey: opts.ownerKey,
+        googleSub: opts.googleSub ?? undefined,
         signal,
       }));
     } finally {

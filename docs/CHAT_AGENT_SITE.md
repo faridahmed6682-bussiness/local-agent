@@ -218,6 +218,77 @@ coordinator adds the three mount calls under the existing `/api`
   persona/memory-status/handoff-status/conversations/sync all 200 in local
   mode, continue-without-cloud 503, POST persona saves.
 
+## Google sign-in + per-login key pools (2026-12-06)
+
+User order: "রেন্ডার থেকে কি সরাও আর গুগল সাইন ইন সিস্টেম করো" — build +
+prove sign-in FIRST, remove the Render env keys only after it is live.
+Safe order stands; env keys stay functional until the proof gate passes.
+
+- **Flow:** Google Identity Services ID-token flow (NOT Firebase Auth).
+  Browser gets an ID token, POSTs it to `POST /api/google/signin` with a
+  server-minted single-use nonce from `POST /api/google/nonce`. Server
+  verifies with `google-auth-library` (JWKS RS256, iss/aud/exp + nonce)
+  and stores only the verified profile — no token, no encryption needed.
+  Routes: `GET /api/google/config` (public Client ID),
+  `POST /api/google/nonce`, `POST /api/google/signin`,
+  `GET /api/google/connection`, `POST /api/google/disconnect`. No
+  callback route. Env var: `GOOGLE_SIGNIN_CLIENT_ID` (new — do NOT reuse
+  `GOOGLE_OAUTH_CLIENT_ID`, the Gmail/Drive client).
+- **Identity:** the verified Google `sub` is the per-account key (never
+  the email). `server/agent/googleSignIn.ts` exports
+  `getGoogleIdentity(pairingId)` / `googleSubForPairing(pairingId)` —
+  the boundary the pool code calls; the sub never comes from the client.
+- **Admins:** faridahmed6682@gmail.com and foridahmed6682@gmail.com are
+  the two main admins. The list lives in ONE place —
+  `ADMIN_EMAILS` + `isAdmin(email)` in `server/agent/googleSignIn.ts`
+  (case-insensitive) — and every admin decision calls it; the identity
+  record and `GET /api/google/connection` carry
+  `role: 'admin' | 'user'`. This mirrors the Firestore rules, where the
+  same two emails are already the admins (email-based, equal power).
+  No admin panel is built yet — the future panel can reuse the existing
+  `nexus_roles` role system (USER / MODERATOR / ADMIN). No rules change
+  was needed for admin.
+- **Pools:** `server/agent/userKeyPools.ts`. One pool per Google account:
+  `nexus_users/{uid}/keyPools/{googleSub}/providers/{provider}` (one doc
+  per provider: gemini/groq/openrouter) +
+  `.../keyPools/{googleSub}/settings/preferences`. `{uid}` is the single
+  `AGENT_FIRESTORE_UID` (owner's Firebase uid) — only the shared root;
+  per-account separation is the `{googleSub}` doc id + the `ownerSub`
+  field checked on every read/write. The `nexus_users/{uid}` doc and the
+  intermediate `keyPools/{googleSub}` doc are never written. Keys are
+  AES-256-GCM encrypted at rest (`KEY_POOL_ENCRYPTION_KEY` env, else a
+  SERVER_AUTH_TOKEN-derived key, else a machine-local file key);
+  decryption happens only inside the LLM call path; the Keys tab sees
+  masked rows only. Fail closed: no Firestore → no keys, never another
+  user's pool. The server uses the Admin SDK (rules bypassed); the live
+  rules are defence-in-depth only — the parent must confirm the
+  `nexus_users/{uid}` wildcard in the console covers the new `keyPools`
+  subcollection name, and if the live rules enumerate subcollection
+  names instead, publish this block (console flow only, never a rules
+  file in the repo):
+  ```
+  match /nexus_users/{uid}/keyPools/{sub}/{document=**} {
+    allow read, write: if request.auth != null && request.auth.uid == uid;
+  }
+  ```
+  (merged with the live rules; keep the existing admin/roles lines and
+  the deny-all default — read the current rules first, never overwrite
+  blindly.)
+- **Resolution:** `server/router/keys.ts`, `modelChain.ts`,
+  `apiOrchestrator.ts` resolve keys per acting user (verified sub);
+  `keyState.ts` health state is namespaced by owner sub (same value held
+  by two accounts = two entries — separate cooldowns/budgets/401-disable).
+  Env keys stay shared (namespace ''). Signed-in Keys-tab adds go to the
+  caller's Firestore pool (`pool-<provider>-<keyId>` ids); signed-out
+  adds keep the old JSON path.
+- **Restore gating:** `restoreServerKeysFromLocal` must never run
+  signed-out and never seed one user's keys into another user's pool
+  (`canRestoreServerKeys(sub)`; server rejects restore-flagged
+  `POST /api/secrets` without an identity with 401).
+- **Migration:** NO server-side env→Firestore migration — the user adds
+  his keys via the Keys page UI himself (bulk upload). No key value is
+  ever printed, logged, or stored outside Firestore.
+
 ## What waits on P1/P6 (app side, in progress — track, do not duplicate)
 
 - P1 `IdentitySync` (I4, not yet written): writes `identity/shared` from

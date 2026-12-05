@@ -70,6 +70,14 @@ export interface RouterChatRequest {
    */
   ownerKey?: string;
   /**
+   * Google sign-in (2026-12-06): the acting account's verified `sub`.
+   * When threaded, listRouterKeys also selects the caller's own
+   * Firestore pool keys; health state is namespaced by it. Absent for
+   * callers with no Google identity (the /v1 HTTP mount — that pool
+   * stays shared by design, same as ownerKey above).
+   */
+  googleSub?: string | null;
+  /**
    * ERR-L2: the caller's abort signal (chatOnce's timeout, or a Stop).
    * callProvider combines it with the per-call timeout bound, so an
    * abort cancels the in-flight provider fetch instead of leaving the

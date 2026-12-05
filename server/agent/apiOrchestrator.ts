@@ -65,6 +65,8 @@ import {
   getPreferredModelForTask, providerOf,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
+import { getGoogleIdentity } from './googleSignIn.ts';
+import { readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
   isOverDailyBudget,
@@ -114,6 +116,10 @@ export interface KeyConfig {
    * that saved it, or null for the legacy/default owner. Keys saved
    * before this stamp existed have no value — they belong to the owner. */
   addedBy?: string | null;
+  /** Google sign-in (2026-12-06): the verified Google `sub` that owns
+   * this key (per-user Firestore pool keys, or JSON-pool keys claimed /
+   * stamped while signed in). A stamped key is visible only to that sub. */
+  googleSub?: string | null;
 }
 
 export type SseSendEvent = (data: Record<string, unknown>) => void;
@@ -1048,7 +1054,12 @@ function pruneKeyStatesSoon(): void {
 }
 
 // Load stored secrets from disk if exists
-export async function loadSecrets(): Promise<KeyConfig[]> {
+// Google sign-in (2026-12-06): with a verified Google `sub`, the
+// caller's own Firestore pool keys are appended (decrypted in memory
+// only) after the env + JSON pools; without one the pool is env + JSON
+// exactly as before. Env keys STAY functional in this phase (the Render
+// env removal happens only after the live proof, as a separate step).
+export async function loadSecrets(googleSub?: string | null): Promise<KeyConfig[]> {
   let parsed: KeyConfig[] = [];
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
@@ -1119,7 +1130,30 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
     Boolean((process.env.FREE_LLM_API_KEY || '').trim()) ||
     withoutEnv.some((k) => (k.apiKey || '').trim() && k.apiKey !== getRouterApiKey());
   const head = [...(envKey && hasRealProviderKey ? [envKey] : []), ...envGeminiKeys, ...envGroqKeys, ...envOpenRouterKeys];
-  const all = head.length ? [...head, ...withoutEnv] : withoutEnv;
+  let all = head.length ? [...head, ...withoutEnv] : withoutEnv;
+  // Google sign-in: the caller's own Firestore pool keys, as KeyConfigs
+  // (id `pool-<provider>-<keyId>`, googleSub stamped). Decrypted in
+  // memory only; a pool failure reads as no pool keys (fail closed).
+  if (googleSub) {
+    for (const provider of ['gemini', 'groq', 'openrouter'] as UserKeyProvider[]) {
+      const poolRows = await readPoolKeysForCall(googleSub, provider).catch(() => []);
+      for (const row of poolRows) {
+        if (all.some((k) => (k.apiKey || '').trim() === row.apiKey)) continue;
+        all.push({
+          id: `pool-${provider}-${row.id}`,
+          provider,
+          name: row.name,
+          apiKey: row.apiKey,
+          model: normalizeModelName(provider, ''),
+          isActive: true,
+          rpmLimit: 15,
+          ...(row.projectId ? { projectId: row.projectId } : {}),
+          ...(row.group ? { group: row.group } : {}),
+          googleSub,
+        });
+      }
+    }
+  }
   // R3 MEMORY L5: pruneKeyStates existed with zero callers — disabled /
   // removed keys' state entries lingered in the key-state map forever
   // (bounded by keys ever added, so a leak in shape only). Run it here,
@@ -1152,7 +1186,7 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     if (!liveIds.has(id)) keyStatsMap.delete(id);
   }
   for (const k of keys) {
-    const st = await getPersistedKeyState(k.provider, k.apiKey).catch(() => null);
+    const st = await getPersistedKeyState(k.provider, k.apiKey, k.googleSub ?? undefined).catch(() => null);
     if (!st) continue;
     const stats = getOrCreateStats(k.id);
     stats.cooldownUntil = st.cooldownUntil;
@@ -1185,12 +1219,12 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
   // pool. A failed label/map sync must never break rehydration.
   for (const k of keys) {
     if (k.projectId) {
-      await persistSetProjectId(k.provider, k.apiKey, k.projectId).catch(() => {});
+      await persistSetProjectId(k.provider, k.apiKey, k.projectId, k.googleSub ?? undefined).catch(() => {});
     }
     if (k.group) {
       const norm = normalizeKeyGroup(k.group);
       if (norm.ok && norm.group) {
-        await persistSetKeyGroup(k.provider, k.apiKey, norm.group).catch(() => {});
+        await persistSetKeyGroup(k.provider, k.apiKey, norm.group, k.googleSub ?? undefined).catch(() => {});
       }
     }
   }
@@ -1247,19 +1281,25 @@ export function mergeSecretsSave(
   current: KeyConfig[],
   posted: KeyConfig[],
   callerOwnerKey: string,
+  callerGoogleSub?: string | null,
 ): KeyConfig[] | null {
   const isLegacy = callerOwnerKey === 'legacy';
   const isEnvId = (id: string): boolean => id === 'env-freellmapi' || id.startsWith('env-gemini-') || id.startsWith('env-groq-') || id.startsWith('env-openrouter-');
   // A key is the caller's own when it is stamped with their pairing, or
   // (for the legacy owner) when it predates stamps (addedBy null) or is
   // stamped 'legacy'. Anything else belongs to another pairing.
-  const isCallersOwn = (owner: string | null): boolean =>
-    isLegacy ? owner === null || owner === 'legacy' : owner === callerOwnerKey;
+  // Google sign-in (2026-12-06): a key stamped with a Google `sub`
+  // belongs to that account alone — a different sub (or a signed-out
+  // caller) can never modify it, whatever the pairing stamp says.
+  const isCallersOwn = (owner: string | null, googleSub?: string | null): boolean => {
+    if (googleSub) return callerGoogleSub != null && googleSub === callerGoogleSub;
+    return isLegacy ? owner === null || owner === 'legacy' : owner === callerOwnerKey;
+  };
   for (const p of posted) {
     if (!p.id || isEnvId(p.id)) continue;
     const existing = current.find((k) => k.id === p.id);
     if (!existing) continue;
-    if (!isCallersOwn(existing.addedBy ?? null)) return null;
+    if (!isCallersOwn(existing.addedBy ?? null, existing.googleSub ?? null)) return null;
   }
   const postedIds = new Set(posted.filter((p) => p.id).map((p) => p.id));
   const kept = current.filter((k) => {
@@ -1270,7 +1310,7 @@ export function mergeSecretsSave(
     // Keep every key the caller does not own — including, for the legacy
     // owner, other pairings' keys (the old replace-everything behaviour
     // let EITHER side's save wipe the other's keys).
-    if (!isCallersOwn(k.addedBy ?? null)) return true;
+    if (!isCallersOwn(k.addedBy ?? null, k.googleSub ?? null)) return true;
     return postedIds.has(k.id);
   });
   const out = [...kept];
@@ -1278,6 +1318,10 @@ export function mergeSecretsSave(
     const entry: KeyConfig = {
       ...p,
       addedBy: callerOwnerKey,
+      // Google sign-in: a signed-in save stamps the caller's sub — and
+      // claims an unstamped key this pairing owns (legacy claiming on
+      // first sign-in: exactly this one account, never every account).
+      ...(callerGoogleSub ? { googleSub: callerGoogleSub } : {}),
       id: p.id || `secrets-${p.provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     };
     const idx = out.findIndex((k) => k.id === entry.id);
@@ -1724,7 +1768,7 @@ export async function testApiKey(
   apiKey: string,
   model?: string,
   baseUrl?: string,
-  opts?: { draft?: boolean }
+  opts?: { draft?: boolean; googleSub?: string | null }
 ): Promise<{ success: boolean; latencyMs: number; message?: string }> {
   const start = Date.now();
   // Phase 4B: a successful test is the way back for a key disabled by a
@@ -1732,7 +1776,7 @@ export async function testApiKey(
   // ONLY when it was disabled and not a read-only draft check.
   const maybeReenable = (testedKey: string) => {
     if (opts?.draft) return Promise.resolve();
-    return persistReenableIfDisabled(provider, testedKey).catch((e: unknown) => {
+    return persistReenableIfDisabled(provider, testedKey, opts?.googleSub ?? undefined).catch((e: unknown) => {
       console.error('[key-state] Failed to re-enable key after successful test:', e);
     });
   };
@@ -7648,6 +7692,12 @@ export async function handleOrchestratedChat(
   const turnOwnerKey = (req.resumeFromRestart && req.resumeCheckpoint?.ownerKey)
     ? req.resumeCheckpoint.ownerKey
     : ownerKeyForPairing(req.pairingId ?? null);
+  // Google sign-in (2026-12-06): the acting account's verified `sub`,
+  // resolved server-side from this browser's pairing slot — never from
+  // the chat body. Null when signed out (env + JSON pools only).
+  const turnGoogleSub = await getGoogleIdentity(req.pairingId ?? null)
+    .then((identity) => identity?.sub ?? null)
+    .catch(() => null);
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
   const initialPromptPreview = (() => {
@@ -8138,6 +8188,8 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         // env keys) — the embedded router must not burn another
         // pairing's dashboard/secrets keys for a greeting.
         ownerKey: ownerKeyForPairing(req.pairingId ?? null),
+        // Google sign-in (2026-12-06): the acting account's pool keys.
+        googleSub: turnGoogleSub ?? undefined,
       });
       // FIX (2026-11-27): an empty direct answer used to be sent as `done`
       // with an empty fullText — the user saw an empty reply with no error.
@@ -8269,7 +8321,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
           }
         })()
       : Promise.resolve(null),
-    loadSecrets(),
+    loadSecrets(turnGoogleSub ?? undefined),
   ]);
 
   systemOptions.isFirstBuildOfSession = !hasPriorBuild;
@@ -8352,7 +8404,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
   // Merge user keys with any server-persisted secrets (caller-scoped visibility).
   const diskSecrets = loadedSecrets.filter((k) =>
-    isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null }, turnOwnerKey),
+    isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, turnOwnerKey, turnGoogleSub),
   );
   const allKeysMap = new Map<string, KeyConfig>();
   for (const k of diskSecrets) {
@@ -8376,7 +8428,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // drops stats for ids absent from the list, which would evict other
   // pairings' keys from the shared in-memory map.)
   for (const k of userKeys) {
-    const st = await getPersistedKeyState(k.provider, k.apiKey).catch(() => null);
+    const st = await getPersistedKeyState(k.provider, k.apiKey, turnGoogleSub ?? undefined).catch(() => null);
     if (!st) continue;
     if (st.status === 'disabled') {
       allKeysMap.delete(k.id);

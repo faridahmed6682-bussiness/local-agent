@@ -495,7 +495,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // misleading "trying <next model>" error (live QA 2026-11-27).
   // Phase 6: the gate takes the request's lease holder, so a parallel
   // run holding every key still sees its own keys as selectable.
-  if (!(await hasAnyRouterKey(req.leaseHolder, req.ownerKey))) {
+  if (!(await hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub))) {
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   const task = taskOfRequest(req);
@@ -511,7 +511,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey })).length) keyedProviders.add(p);
+    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub })).length) keyedProviders.add(p);
   }
   const ordered: string[] = [];
   const seenModels = new Set<string>();
@@ -561,7 +561,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   for (const chainModel of ordered) {
     model = chainModel;
     const provider = providerOfModel(model);
-    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey });
+    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub });
     if (!keysForModel.length) continue;
     // Parallel-build key pin: a worker's sticky key is tried FIRST for
     // models of its provider, then the rest in normal order (deduped).
@@ -595,7 +595,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // both send. A failed send refunds the reservation below; a
       // success is recorded with alreadyReserved so the use is counted
       // exactly once.
-      const reserved = await reserveDailyUse(provider, key.key);
+      // Health state is namespaced by the key's own Google sub
+      // (key.googleSub) — an env key stays in the shared namespace.
+      const reserved = await reserveDailyUse(provider, key.key, key.googleSub ?? undefined);
       if (!reserved) {
         lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
         continue;
@@ -604,7 +606,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const res = await callProvider(provider, model, req, key.key);
         if (res.ok) {
           recordModelSuccess(model);
-          await recordRouterKeySuccess(key.id, { alreadyReserved: true });
+          await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
           // Phase 7 (byKey): attribute the turn to the serving key — its
           // 12-char fingerprint prefix only, never the key value.
           const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
@@ -632,8 +634,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const errText = await res.text().catch(() => '');
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
-        await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
-        await refundDailyUse(provider, key.key);
+        await recordRouterKeyFailure(key.id, res.status, retryAfter, errText, key.googleSub ?? req.googleSub ?? undefined, key.key);
+        await refundDailyUse(provider, key.key, key.googleSub ?? undefined);
         // R5 M1: errText is the unparsed upstream body — a provider 5xx
         // echoing the key would ride verbatim into the thrown error and
         // out through the /v1 mount catch below. Scrub at the throw
@@ -649,7 +651,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // instantly anyway) instead of recording a 408 against each
         // of them. The reservation is still refunded below.
         if (req.signal?.aborted) {
-          await refundDailyUse(provider, key.key);
+          await refundDailyUse(provider, key.key, key.googleSub ?? undefined);
           throw err;
         }
         // AbortSignal.timeout aborts with a TimeoutError, not an
@@ -658,8 +660,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const errMsg = err instanceof Error ? err.message : '';
         const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
         recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
-        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg);
-        await refundDailyUse(provider, key.key);
+        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
+        await refundDailyUse(provider, key.key, key.googleSub ?? undefined);
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }
@@ -667,14 +669,14 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   throw lastErr;
 }
 
-export async function routerStatus(ownerKey?: string): Promise<{
+export async function routerStatus(ownerKey?: string, googleSub?: string | null): Promise<{
   keys: Awaited<ReturnType<typeof routerKeyStatus>>;
   models: ReturnType<typeof modelChainStatus>;
   usage: Awaited<ReturnType<typeof routerUsageSummary>>;
   catalogTotal: number;
 }> {
   return {
-    keys: await routerKeyStatus(ownerKey),
+    keys: await routerKeyStatus(ownerKey, googleSub),
     models: modelChainStatus(),
     // SEC-L2: the per-key fingerprint ledger is owner-only.
     usage: await routerUsageSummary(isOwnerKey(ownerKey ?? '')),

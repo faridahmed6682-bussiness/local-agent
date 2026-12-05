@@ -148,8 +148,99 @@ export function getProviderPreset(provider: ApiProviderId): ProviderPresetInfo {
 }
 
 export function getLocalKeys(): KeyConfig[] {
+  return readKeyList(STORAGE_KEY);
+}
+
+// ---- Per-account key pool (Google sign-in, 2026-12-06) ------------------
+// Signed in, the SecretsModal pool is the SIGNED-IN ACCOUNT's pool, not
+// the shared browser pool: same KeyConfig rows, same server sync
+// (POST /api/secrets — the server scopes it by the verified Google
+// identity), but the browser mirror lives under a per-account key so two
+// accounts on one browser never see each other's keys. The signed-out
+// path (STORAGE_KEY above) is untouched and stays the signed-out pool.
+// The account id is the stable Google `sub` when the session carries it,
+// else the lowercased email — the value only ever names a localStorage
+// key, never an identity decision (the server decides the account).
+export function accountStorageKey(accountId: string): string {
+  return `${STORAGE_KEY}:google:${accountId}`;
+}
+
+export function accountIdForUser(user: { sub?: string; email?: string } | null | undefined): string | null {
+  if (!user) return null;
+  const id = (user.sub || user.email || '').trim().toLowerCase();
+  return id || null;
+}
+
+export function getAccountKeys(accountId: string): KeyConfig[] {
+  return readKeyList(accountStorageKey(accountId));
+}
+
+export function saveAccountKeys(accountId: string, keys: KeyConfig[]): void {
+  persistKeyList(accountStorageKey(accountId), keys);
+}
+
+export async function saveAccountKeysAndSync(
+  accountId: string,
+  keys: KeyConfig[],
+): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
+  return persistKeyListAndSync(accountStorageKey(accountId), keys);
+}
+
+export function addAccountKey(accountId: string, keyData: Partial<KeyConfig>): KeyConfig {
+  return addKeyTo(accountStorageKey(accountId), keyData);
+}
+
+export function updateAccountKey(accountId: string, id: string, patch: Partial<KeyConfig>): void {
+  const current = readKeyList(accountStorageKey(accountId));
+  const updated = current.map(k => k.id === id ? { ...k, ...patch } : k);
+  persistKeyList(accountStorageKey(accountId), updated);
+}
+
+export function removeAccountKey(accountId: string, id: string): void {
+  const current = readKeyList(accountStorageKey(accountId));
+  const filtered = current.filter(k => k.id !== id);
+  persistKeyList(accountStorageKey(accountId), filtered);
+}
+
+export function toggleAccountKeyActive(accountId: string, id: string): void {
+  const current = readKeyList(accountStorageKey(accountId));
+  const updated = current.map(k => k.id === id ? { ...k, isActive: !k.isActive } : k);
+  persistKeyList(accountStorageKey(accountId), updated);
+}
+
+// Signed-in badge count: the server's per-account pool (GET /api/secrets
+// is scoped by the signed-in Google identity server-side) — count the
+// account's own active keys, never the env keys and never the local
+// browser pool. Returns null when the fetch fails so the caller keeps
+// the previous count instead of flashing 0.
+export async function fetchServerAccountKeysCount(): Promise<number | null> {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const res = await fetch('/api/secrets');
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    const data: unknown = await res.json().catch(() => null);
+    if (typeof data !== 'object' || data === null) return null;
+    const keys: unknown = (data as { keys?: unknown }).keys;
+    if (!Array.isArray(keys)) return null;
+    let count = 0;
+    for (const k of keys) {
+      if (typeof k !== 'object' || k === null) continue;
+      const id = (k as { id?: unknown }).id;
+      const isActive = (k as { isActive?: unknown }).isActive;
+      if (typeof id === 'string' && !id.startsWith('env-') && id !== 'env-freellmapi' && isActive !== false) count += 1;
+    }
+    return count;
+  } catch {
+    return null;
+  }
+}
+
+// Internal storage-key-parameterised implementations — the get/save/add
+// exports above delegate here so the signed-out and per-account paths
+// cannot drift apart.
+function readKeyList(storageKey: string): KeyConfig[] {
+  try {
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -165,19 +256,31 @@ export function getLocalKeys(): KeyConfig[] {
   }
 }
 
-export function normalizeClientKeyGroup(value: string): { ok: true; group?: string } | { ok: false; reason: string } {
-  const trimmed = value.trim();
-  if (!trimmed) return { ok: true, group: undefined };
-  if (trimmed.length > 64) return { ok: false, reason: 'Gmail/group নাম সর্বোচ্চ ৬৪ অক্ষরের হতে হবে।' };
-  if (!/^[A-Za-z0-9._@-]+$/.test(trimmed)) {
-    return { ok: false, reason: 'Gmail/group নামে শুধু অক্ষর, সংখ্যা, ".", "_", "@", "-" ব্যবহার করা যাবে।' };
-  }
-  return { ok: true, group: trimmed };
+function addKeyTo(storageKey: string, keyData: Partial<KeyConfig>): KeyConfig {
+  const current = readKeyList(storageKey);
+  const provider = keyData.provider || 'gemini';
+  const preset = getProviderPreset(provider);
+  const normGroup = keyData.group ? normalizeClientKeyGroup(keyData.group) : { ok: true as const, group: undefined };
+  const newKey: KeyConfig = {
+    id: `key_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
+    provider,
+    name: keyData.name || `${provider.toUpperCase()} Free Key`,
+    apiKey: (keyData.apiKey || '').trim(),
+    model: (keyData.model || preset.models[0]?.id || 'gemini-3.8-flash').trim(),
+    baseUrl: keyData.baseUrl?.trim() || preset.defaultBaseUrl,
+    isActive: keyData.isActive !== false,
+    rpmLimit: keyData.rpmLimit || 15,
+    status: 'healthy',
+    ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
+  };
+  current.push(newKey);
+  persistKeyList(storageKey, current);
+  return newKey;
 }
 
-export function saveLocalKeys(keys: KeyConfig[]): void {
+function persistKeyList(storageKey: string, keys: KeyConfig[]): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
+    localStorage.setItem(storageKey, JSON.stringify(keys));
     fetch('/api/secrets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -188,16 +291,11 @@ export function saveLocalKeys(keys: KeyConfig[]): void {
   }
 }
 
-export interface SyncRejectedItem {
-  provider?: string;
-  name?: string;
-  reason?: string;
-}
-
-export async function saveLocalKeysAndSync(
+async function persistKeyListAndSync(
+  storageKey: string,
   keys: KeyConfig[],
 ): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
+  localStorage.setItem(storageKey, JSON.stringify(keys));
   try {
     const res = await fetch('/api/secrets', {
       method: 'POST',
@@ -234,6 +332,32 @@ export async function saveLocalKeysAndSync(
   }
 }
 
+export function normalizeClientKeyGroup(value: string): { ok: true; group?: string } | { ok: false; reason: string } {
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, group: undefined };
+  if (trimmed.length > 64) return { ok: false, reason: 'Gmail/group নাম সর্বোচ্চ ৬৪ অক্ষরের হতে হবে।' };
+  if (!/^[A-Za-z0-9._@-]+$/.test(trimmed)) {
+    return { ok: false, reason: 'Gmail/group নামে শুধু অক্ষর, সংখ্যা, ".", "_", "@", "-" ব্যবহার করা যাবে।' };
+  }
+  return { ok: true, group: trimmed };
+}
+
+export function saveLocalKeys(keys: KeyConfig[]): void {
+  persistKeyList(STORAGE_KEY, keys);
+}
+
+export interface SyncRejectedItem {
+  provider?: string;
+  name?: string;
+  reason?: string;
+}
+
+export async function saveLocalKeysAndSync(
+  keys: KeyConfig[],
+): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
+  return persistKeyListAndSync(STORAGE_KEY, keys);
+}
+
 // Self-heal after a server redeploy wiped the server's key stores
 // (.secrets.json + data/router-keys.json are ephemeral on Render): if this
 // browser still holds keys locally but the server's synced pool is empty,
@@ -251,7 +375,14 @@ export async function saveLocalKeysAndSync(
 //   and the next app load retries.
 const RESTORE_RETRY_MS = 5000;
 
-export async function restoreServerKeysFromLocal(): Promise<boolean> {
+export async function restoreServerKeysFromLocal(opts?: { signedIn?: boolean }): Promise<boolean> {
+  // Google sign-in gate (2026-12-06): while signed in, this restore
+  // must NEVER run — it would re-send one browser's local keys into the
+  // signed-in account's pool (and, before per-account scoping, into the
+  // shared pool). Signed-out behaviour is unchanged: the deploy-wipe
+  // self-heal. App also gates the call on the session probe; this
+  // early-return is the second lock for any other caller.
+  if (opts?.signedIn) return false;
   let local: KeyConfig[];
   try {
     local = getLocalKeys().filter((k) => (k.apiKey || '').trim());
@@ -303,43 +434,25 @@ export async function restoreServerKeysFromLocal(): Promise<boolean> {
 }
 
 export function addLocalKey(keyData: Partial<KeyConfig>): KeyConfig {
-  const current = getLocalKeys();
-  const provider = keyData.provider || 'gemini';
-  const preset = getProviderPreset(provider);
-  const normGroup = keyData.group ? normalizeClientKeyGroup(keyData.group) : { ok: true as const, group: undefined };
-  const newKey: KeyConfig = {
-    id: `key_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
-    provider,
-    name: keyData.name || `${provider.toUpperCase()} Free Key`,
-    apiKey: (keyData.apiKey || '').trim(),
-    model: (keyData.model || preset.models[0]?.id || 'gemini-3.8-flash').trim(),
-    baseUrl: keyData.baseUrl?.trim() || preset.defaultBaseUrl,
-    isActive: keyData.isActive !== false,
-    rpmLimit: keyData.rpmLimit || 15,
-    status: 'healthy',
-    ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
-  };
-  current.push(newKey);
-  saveLocalKeys(current);
-  return newKey;
+  return addKeyTo(STORAGE_KEY, keyData);
 }
 
 export function updateLocalKey(id: string, patch: Partial<KeyConfig>): void {
-  const current = getLocalKeys();
+  const current = readKeyList(STORAGE_KEY);
   const updated = current.map(k => k.id === id ? { ...k, ...patch } : k);
-  saveLocalKeys(updated);
+  persistKeyList(STORAGE_KEY, updated);
 }
 
 export function removeLocalKey(id: string): void {
-  const current = getLocalKeys();
+  const current = readKeyList(STORAGE_KEY);
   const filtered = current.filter(k => k.id !== id);
-  saveLocalKeys(filtered);
+  persistKeyList(STORAGE_KEY, filtered);
 }
 
 export function toggleKeyActive(id: string): void {
-  const current = getLocalKeys();
+  const current = readKeyList(STORAGE_KEY);
   const updated = current.map(k => k.id === id ? { ...k, isActive: !k.isActive } : k);
-  saveLocalKeys(updated);
+  persistKeyList(STORAGE_KEY, updated);
 }
 
 export function getPreferOnlyCustomKeys(): boolean {

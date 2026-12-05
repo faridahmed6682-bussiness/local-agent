@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { ApiProviderId, KeyConfig } from '../types/secrets';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { GoogleSignInButton } from './GoogleSignInButton';
+import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import {
   PROVIDER_CATALOG,
   ModelPreset,
@@ -31,12 +33,25 @@ import {
   setLastSuccessfulKeyId,
   normalizeClientKeyGroup,
   saveLocalKeysAndSync,
+  getAccountKeys,
+  addAccountKey,
+  updateAccountKey,
+  removeAccountKey,
+  toggleAccountKeyActive,
+  saveAccountKeysAndSync,
+  accountIdForUser,
+  accountStorageKey,
 } from '../lib/secretsManager';
 
 interface SecretsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onKeysUpdated?: () => void;
+  /** Google sign-in session (user order 2026-12-06 ~00:02): the shared
+   * useGoogleAuth state from App. Signed in, this modal edits the
+   * account's pool; signed out (or unset), it edits the local browser
+   * pool exactly as before. */
+  googleAuth?: GoogleAuthState;
   /** R4 S05 L3: focus-return fallback order, per mode. The hook tries
    * these in order and takes the first that resolves to a laid-out
    * element, so the FIRST entry must be a mounted element in the
@@ -189,8 +204,64 @@ async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Res
   return doPost();
 }
 
-export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector }) => {
+export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector, googleAuth }) => {
+  // Google sign-in pool routing (2026-12-06): signed in, every read and
+  // write below goes through the SIGNED-IN ACCOUNT's pool
+  // (per-account localStorage mirror + POST /api/secrets, which the
+  // server scopes by the verified Google identity); signed out, the
+  // local browser pool is the pool, exactly as before. The account list
+  // is NEVER auto-merged with the local list — the first sign-in offers
+  // a one-time import (see the banner below), nothing more.
+  const signedIn = !!googleAuth?.user;
+  const accountId = accountIdForUser(googleAuth?.user);
+  const readPoolKeys = (): KeyConfig[] => (signedIn && accountId ? getAccountKeys(accountId) : getLocalKeys());
+  const poolStorageKey = (): string => (signedIn && accountId ? accountStorageKey(accountId) : 'nexus_api_keys_pool');
+  const savePoolKeysAndSync = (keys: KeyConfig[]) => (signedIn && accountId
+    ? saveAccountKeysAndSync(accountId, keys)
+    : saveLocalKeysAndSync(keys));
+  const addPoolKey = (keyData: Partial<KeyConfig>): KeyConfig => (signedIn && accountId
+    ? addAccountKey(accountId, keyData)
+    : addLocalKey(keyData));
+  const updatePoolKey = (id: string, patch: Partial<KeyConfig>): void => {
+    if (signedIn && accountId) updateAccountKey(accountId, id, patch);
+    else updateLocalKey(id, patch);
+  };
+  const removePoolKey = (id: string): void => {
+    if (signedIn && accountId) removeAccountKey(accountId, id);
+    else removeLocalKey(id);
+  };
+  const togglePoolKeyActive = (id: string): void => {
+    if (signedIn && accountId) toggleAccountKeyActive(accountId, id);
+    else toggleKeyActive(id);
+  };
+  // One-time import offer: this browser's local pool into the account
+  // pool. Shown only while signed in, the account pool is empty and the
+  // local pool is not — and only when the user taps it. Copy, never
+  // move: the local list stays so signing out still shows it.
+  const [importDismissed, setImportDismissed] = useState(false);
+  const [importDone, setImportDone] = useState(false);
   const [keys, setKeys] = useState<KeyConfig[]>([]);
+  const localPoolCount = getLocalKeys().filter((k) => (k.apiKey || '').trim()).length;
+  const showImportOffer = signedIn && !!accountId && !importDismissed && !importDone
+    && keys.length === 0 && localPoolCount > 0;
+  const handleImportLocalPool = async () => {
+    if (!accountId) return;
+    const local = getLocalKeys().filter((k) => (k.apiKey || '').trim());
+    const seen = new Set<string>();
+    const toImport = local.filter((k) => {
+      if (seen.has(k.apiKey)) return false;
+      seen.add(k.apiKey);
+      return true;
+    });
+    const sync = await saveAccountKeysAndSync(accountId, toImport);
+    if (!sync.ok) {
+      // Keep the offer visible — the import did not land.
+      return;
+    }
+    setImportDone(true);
+    loadKeys();
+    onKeysUpdated?.();
+  };
   const [newKeyName, setNewKeyName] = useState('');
   const [newApiKey, setNewApiKey] = useState('');
   const [newProvider, setNewProvider] = useState<ApiProviderId>('gemini');
@@ -250,7 +321,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     setBulkBusy(true);
     setBulkResults([]);
 
-    const existing = getLocalKeys();
+    const existing = readPoolKeys();
     const seen = new Set(existing.map((k) => k.apiKey));
     const results: BulkResult[] = [];
     const pendingEntries: Array<{ resultIdx: number; entry: KeyConfig }> = [];
@@ -318,9 +389,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     }
 
     if (pendingEntries.length > 0) {
-      const sync = await saveLocalKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
+      const sync = await savePoolKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
       if (!sync.ok) {
-        localStorage.setItem('nexus_api_keys_pool', JSON.stringify(existing));
+        localStorage.setItem(poolStorageKey(), JSON.stringify(existing));
         for (const p of pendingEntries) {
           results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: sync.error || 'সার্ভারে সেভ করা যায়নি' };
         }
@@ -338,7 +409,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             keptEntries.push(p.entry);
           }
         }
-        localStorage.setItem('nexus_api_keys_pool', JSON.stringify([...existing, ...keptEntries]));
+        localStorage.setItem(poolStorageKey(), JSON.stringify([...existing, ...keptEntries]));
       }
     }
 
@@ -350,7 +421,10 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const loadKeys = () => {
-    const local = getLocalKeys();
+    // Signed in: the account pool. Signed out: the local browser pool.
+    // The pool-status fetch below is server-scoped by the same identity,
+    // so the Server pool section shows the account's server keys too.
+    const local = readPoolKeys();
     setKeys(local);
     setPreferOnlyFreeKeys(getPreferOnlyCustomKeys());
     setStickyKeyId(getLastSuccessfulKeyId());
@@ -385,8 +459,13 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (isOpen) {
       loadKeys();
       setTestResult(null);
+      setImportDismissed(false);
+      setImportDone(false);
     }
-  }, [isOpen]);
+    // loadKeys is re-created every render; the modal reloads on open and
+    // on sign-in/out while open (googleAuth.user below), not on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, googleAuth?.user]);
 
   // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
   // open + focus return on close, like the other seven dialogs.
@@ -466,7 +545,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     const chosenModel = useCustomModelInput ? customModelId.trim() : newModel;
     if (!chosenModel) return;
 
-    addLocalKey({
+    addPoolKey({
       name: newKeyName.trim() || `${newProvider.toUpperCase()} (${chosenModel.split('/').pop() ?? chosenModel})`,
       apiKey: newApiKey.trim(),
       provider: newProvider,
@@ -484,7 +563,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const handleUpdateKeyModel = (id: string, model: string) => {
-    updateLocalKey(id, { model });
+    updatePoolKey(id, { model });
     loadKeys();
     onKeysUpdated?.();
   };
@@ -493,13 +572,13 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     // C-LOW-17: confirm before a destructive delete — a key delete is
     // irreversible and one stray tap used to wipe it silently.
     if (!window.confirm('Delete this API key? This cannot be undone.')) return;
-    removeLocalKey(id);
+    removePoolKey(id);
     loadKeys();
     onKeysUpdated?.();
   };
 
   const handleToggleKey = (id: string) => {
-    toggleKeyActive(id);
+    togglePoolKeyActive(id);
     loadKeys();
     onKeysUpdated?.();
   };
@@ -602,6 +681,48 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
         {/* Content */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
+          {/* Signed-in account line (Google sign-in, 2026-12-06): who this
+              pool belongs to. Signed out, the same row is the sign-in
+              prompt — the pool below is the local browser pool then. */}
+          {googleAuth && (
+            <div className="flex items-center justify-between gap-2 px-1">
+              <GoogleSignInButton auth={googleAuth} variant="inline" />
+              {signedIn && (
+                <span className="text-[10px] text-slate-500 flex-shrink-0">আপনার অ্যাকাউন্টের key pool</span>
+              )}
+              {!signedIn && (
+                <span className="text-[10px] text-slate-500 flex-shrink-0">সাইন ইন করলে আপনার key pool দেখাবে</span>
+              )}
+            </div>
+          )}
+
+          {/* First sign-in import offer (2026-12-06): this browser's local
+              pool into the account pool — offered, NEVER auto-merged. The
+              local list is copied, not moved, so signing out still shows it. */}
+          {showImportOffer && (
+            <div className="p-3 bg-indigo-500/10 border border-indigo-500/30 rounded-xl space-y-2">
+              <p className="text-[11px] text-indigo-200 leading-relaxed">
+                এই ব্রাউজারে {localPoolCount}টি key আছে — আপনার Google অ্যাকাউন্টে ({googleAuth?.user?.email || 'signed-in account'}) নিতে চান?
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleImportLocalPool()}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  অ্যাকাউন্টে নিন
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setImportDismissed(true); }}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg font-semibold cursor-pointer"
+                >
+                  পরে
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Add Key + Model Selection Form */}
           <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-xl space-y-3">
             <div className="flex items-center justify-between">
@@ -888,7 +1009,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
             {keys.length === 0 ? (
               <div className="p-4 bg-slate-900/40 border border-dashed border-slate-800 rounded-xl text-center text-slate-500 text-xs">
-                এখনো কোনো কাস্টম কী যুক্ত করা হয়নি। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।
+                {signedIn
+                  ? `এই অ্যাকাউন্টের (${googleAuth?.user?.email || 'signed-in account'}) জন্য এখনো কোনো key নেই। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।`
+                  : 'এখনো কোনো কাস্টম কী যুক্ত করা হয়নি। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।'}
               </div>
             ) : (
               keys.map((k) => {
