@@ -16,6 +16,8 @@ import { chatOnce, chatChain } from './llmClient.ts';
 import { decideWithGemini, topChoice } from './decisionApi.ts';
 import { buildBasePrompt, defaultSnapshot, loadPersona } from './persona.ts';
 import { loadPerChatMemory, buildPerChatMemoryBlock } from './perChatMemory.ts';
+import { isKeyPoolReadFailed } from './userKeyPools.ts';
+import { isGoogleIdentityReadError } from './googleSignIn.ts';
 
 export type Intent = 'casual' | 'task' | 'unclear';
 
@@ -461,14 +463,25 @@ export async function classifyWithDecision(prompt: string, ownerKey?: string): P
     if (pick === 'casual') return 'casual';
     if (pick === 'task') return 'task';
     return null;
-  } catch {
+  } catch (err) {
+    // F12c: a coded pool/identity read failure is honest infrastructure
+    // news, never a "no confident answer" — do not swallow it into null
+    // (the caller would then run the chat classifier and swallow it
+    // again as 'task'). Today the Decision path cannot produce one (it
+    // never reads the pool with a googleSub), but the contract must
+    // hold if that changes. Any other failure still returns null.
+    if (isKeyPoolReadFailed(err) || isGoogleIdentityReadError(err)) throw err;
     return null;
   }
 }
 
 /** One fast-model classification call (chat chain, ~10 tokens out). Only used
  * when the local check is unclear. Any failure -> 'task' (safe default: run
- * the loop rather than refuse a task). */
+ * the loop rather than refuse a task) — EXCEPT a coded key-pool or Google
+ * identity read failure (KEY_POOL_READ_FAILED / GOOGLE_IDENTITY_READ_FAILED,
+ * F12c): that is honest infrastructure news, not a classification miss, so
+ * it is rethrown and the turn surfaces it ("could not read your key pool")
+ * instead of classifying as 'task' and failing later as "no API key". */
 export async function classifyWithFastModel(prompt: string, ownerKey?: string, googleSub?: string | null): Promise<'casual' | 'task'> {
   // Decision-1 fast path first (see classifyWithDecision): on any failure
   // it returns null and the cheap-model classifier below runs exactly as
@@ -496,7 +509,14 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string, g
     if (first.startsWith('casual')) return 'casual';
     if (first.startsWith('task')) return 'task';
     return 'task';
-  } catch {
+  } catch (err) {
+    // F12c: a coded pool/identity read failure must NOT fall back to
+    // 'task' — the turn would then fail later as "no API key" for a
+    // pool that exists. Rethrow it; the turn's error path surfaces the
+    // honest "could not read your key pool" message (apiOrchestrator's
+    // outer catch sends the thrown message). Any other router error
+    // still falls back to 'task' as before.
+    if (isKeyPoolReadFailed(err) || isGoogleIdentityReadError(err)) throw err;
     return 'task';
   }
 }
@@ -505,7 +525,11 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string, g
  * R2 N4: the ownerKey threads through to the Decision 1 call (and the
  * cheap-model fallback) — without it every unclear turn spent a
  * Decision call on the unfiltered pool's first key(s), which may
- * belong to another pairing (R1 M2 residual). */
+ * belong to another pairing (R1 M2 residual).
+ * F12c: a coded key-pool / Google identity read failure thrown by the
+ * fast-model classifier propagates out of here unchanged — callers
+ * (the chat turn, the voice bridge) must let it reach the turn's
+ * error path, never treat it as a classification. */
 export async function decideIntent(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState, ownerKey?: string, googleSub?: string | null): Promise<'casual' | 'task'> {
   const local = classifyIntentLocal(prompt, history, state);
   if (local !== 'unclear') return local;
