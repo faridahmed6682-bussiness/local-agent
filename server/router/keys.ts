@@ -983,9 +983,16 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   // rows (masked — values are decrypted in memory only to overlay the
   // persisted health state, and never returned). Without a verified uid
   // there is no pool to list.
+  // F12a: a transient pool-read failure throws KEY_POOL_READ_FAILED
+  // (after retries in readPool) and is NOT caught here: swallowing it
+  // made the Keys tab show no pool keys while the pool exists. An
+  // empty pool still yields [] naturally (readPool returns null for a
+  // missing doc). Callers surface the coded error honestly (GET
+  // /api/router/keys answers 500 with the coded message via the
+  // Express error handler) instead of a list that lies about "no keys".
   if (googleSub) {
     for (const provider of USER_KEY_PROVIDERS) {
-      for (const row of await readPoolKeysForCall(googleSub, provider).catch(() => [])) {
+      for (const row of await readPoolKeysForCall(googleSub, provider)) {
         const overlay = await persistedOverlay(provider, row.apiKey, { cooldownUntil: 0, uses: 0, invalid: false }, googleSub);
         const cd = overlay.cooldownUntil;
         const gateLabel = await gateLabelFor(provider, row.apiKey, googleSub).catch(() => null);
