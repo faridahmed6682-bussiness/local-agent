@@ -602,20 +602,69 @@ export async function listMaskedPools(uid: string | null | undefined): Promise<M
  * the cloud store is unavailable (fail closed) or the pool is genuinely
  * empty. A pool READ failure is NOT an empty pool: readPool throws the
  * coded KEY_POOL_READ_FAILED error after retries, and this propagates
- * it unchanged. A key that cannot be decrypted is skipped (logged without values). */
-export async function readPoolKeysForCall(uid: string | null | undefined, provider: UserKeyProvider): Promise<PoolKeyForCall[]> {
+ * it unchanged. A key that cannot be decrypted is skipped — but the
+ * skip is VISIBLE, never silent (F4): every undecryptable entry is
+ * logged with its provider + key id + first-4 hint ONLY (never the
+ * value, never ciphertext), the per-provider counts are reported, and
+ * when ALL of a provider's enabled keys are undecryptable the report
+ * carries `allUndecryptable: true` plus a distinct log line — so a pool
+ * that lists "35/35 ACTIVE" (the `isActive` flag on masked rows) can
+ * never hide the fact that none of its keys can actually be used.
+ * Decryption itself is unchanged: same candidate keys, same
+ * tryDecrypt, same skip — only the visibility around the skip. */
+export interface PoolKeysForCallReport {
+  keys: PoolKeyForCall[];
+  provider: UserKeyProvider;
+  /** Enabled entries attempted (disabled entries are not attempted). */
+  attempted: number;
+  /** Enabled entries that decrypted successfully. */
+  decrypted: number;
+  /** Enabled entries skipped because no decryption key could open them. */
+  undecryptable: number;
+  /** Ids (never values) of the undecryptable entries, for the log/UI. */
+  undecryptableIds: string[];
+  /** True when the pool held enabled keys but NONE of them decrypted —
+   * the pool looks populated/active yet yields no usable key. False for
+   * a genuinely empty pool. */
+  allUndecryptable: boolean;
+}
+
+/** Same read as readPoolKeysForCall, plus the decryption report above.
+ * Callers that need to surface an all-dead pool (Keys page, gate,
+ * turn summary) should use this instead of the bare array. */
+export async function readPoolKeysForCallDetailed(uid: string | null | undefined, provider: UserKeyProvider): Promise<PoolKeysForCallReport> {
   const doc = await readPool(uid, provider);
-  if (!doc) return [];
+  const report: PoolKeysForCallReport = {
+    keys: [],
+    provider,
+    attempted: 0,
+    decrypted: 0,
+    undecryptable: 0,
+    undecryptableIds: [],
+    allUndecryptable: false,
+  };
+  if (!doc) return report;
   const keys = await getDecryptionKeys();
-  const out: PoolKeyForCall[] = [];
   for (const entry of doc.keys) {
     if (entry.disabled) continue;
+    report.attempted += 1;
     const value = tryDecrypt(entry.encrypted, keys);
     if (value === null) {
-      console.error('[user-key-pools] A stored pool key could not be decrypted — it must be re-added.');
+      report.undecryptable += 1;
+      report.undecryptableIds.push(entry.id);
+      // Structured, greppable, no key material: provider + stable id +
+      // the first-4 hint the masked rows already expose. The hint lets
+      // the owner tell WHICH key is dead (e.g. a pre-encryption-key
+      // rotation entry) without ever printing a value or ciphertext.
+      console.error('[user-key-pools] pool key undecryptable', JSON.stringify({
+        provider,
+        keyId: entry.id,
+        hint: entry.hint,
+      }));
       continue;
     }
-    out.push({
+    report.decrypted += 1;
+    report.keys.push({
       id: entry.id,
       provider,
       apiKey: value,
@@ -624,7 +673,21 @@ export async function readPoolKeysForCall(uid: string | null | undefined, provid
       ...(entry.group ? { group: entry.group } : {}),
     });
   }
-  return out;
+  if (report.attempted > 0 && report.decrypted === 0) {
+    report.allUndecryptable = true;
+    // Distinct line so an all-dead pool is unmissable in Render logs:
+    // a masked "35/35 ACTIVE" list must never be the last word.
+    console.error('[user-key-pools] ALL pool keys undecryptable', JSON.stringify({
+      provider,
+      attempted: report.attempted,
+      undecryptable: report.undecryptable,
+    }));
+  }
+  return report;
+}
+
+export async function readPoolKeysForCall(uid: string | null | undefined, provider: UserKeyProvider): Promise<PoolKeyForCall[]> {
+  return (await readPoolKeysForCallDetailed(uid, provider)).keys;
 }
 
 /** Mark a pool key disabled (401) or re-enable it. Only the owner uid
