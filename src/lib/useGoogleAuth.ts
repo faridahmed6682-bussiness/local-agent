@@ -95,6 +95,31 @@ async function parseJsonSafe(res: Response): Promise<unknown> {
   }
 }
 
+/** Fresh Firebase ID token for the signed-in user, for Bearer auth on
+ * API calls made outside this hook (e.g. the chat POST in gemini.ts,
+ * which is not a React component and cannot call the hook).
+ *
+ * NEVER throws and NEVER logs the token: undefined when signed out,
+ * unconfigured, or the refresh fails — callers then send no
+ * Authorization header and the server falls back to the pairing-slot
+ * identity. The token is never stored anywhere. `getIdToken()` returns
+ * the cached token while it is still valid and refreshes it when it
+ * has expired. */
+export async function getFreshGoogleIdToken(): Promise<string | undefined> {
+  try {
+    const auth = getFirebaseAuth();
+    const fbUser = auth?.currentUser ?? null;
+    if (!fbUser) return undefined;
+    try {
+      return await fbUser.getIdToken();
+    } catch {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /** GET /api/google/connection with the Firebase ID token as the Bearer
     token when one is available. Returns the server profile when the
     session is connected, null otherwise. */
@@ -141,16 +166,7 @@ export function useGoogleAuth(): GoogleAuthState {
   // clears the session (signed out on first load).
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      const auth = getFirebaseAuth();
-      const fbUser = auth?.currentUser ?? null;
-      let idToken: string | undefined;
-      if (fbUser) {
-        try {
-          idToken = await fbUser.getIdToken();
-        } catch {
-          idToken = undefined;
-        }
-      }
+      const idToken = await getFreshGoogleIdToken();
       setUser(await fetchConnection(idToken));
     } catch {
       setUser(null);
@@ -240,12 +256,7 @@ export function useGoogleAuth(): GoogleAuthState {
         setUser(null);
         return;
       }
-      let idToken: string | undefined;
-      try {
-        idToken = await fbUser.getIdToken();
-      } catch {
-        idToken = undefined;
-      }
+      const idToken = await getFreshGoogleIdToken();
       const res = await fetch(
         '/api/google/disconnect',
         {

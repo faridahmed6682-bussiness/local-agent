@@ -46,6 +46,7 @@ import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS } fro
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
+import { isKeyPoolReadFailed } from './userKeyPools.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
@@ -483,7 +484,13 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  */
 export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string, googleSub?: string | null): Promise<RouterKey[]> {
   const googleSubOpt = googleSub ?? undefined;
-  const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch(() => [] as RouterKey[]);
+  const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch((err: unknown) => {
+    // A pool READ failure is not "no keys" — rethrow the coded error so
+    // the turn fails honestly instead of coding with no pool keys. Any
+    // other list failure still reads as an empty list, as before.
+    if (isKeyPoolReadFailed(err)) throw err;
+    return [] as RouterKey[];
+  });
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
   const usedGroups = new Set<string>();
@@ -510,7 +517,10 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   const fallbackProviders: RouterProvider[] = ['groq', 'openrouter'];
   for (const provider of fallbackProviders) {
     if (assigned.length >= partCount) break;
-    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch(() => [] as RouterKey[]);
+    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch((err: unknown) => {
+      if (isKeyPoolReadFailed(err)) throw err;
+      return [] as RouterKey[];
+    });
     if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
     while (assigned.length < partCount) {
       const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups);
@@ -746,7 +756,10 @@ export async function assignSpareKeys(
 
   for (const provider of providers) {
     if (spares.length >= count) break;
-    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSub ?? undefined }).catch(() => [] as RouterKey[]);
+    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSub ?? undefined }).catch((err: unknown) => {
+      if (isKeyPoolReadFailed(err)) throw err;
+      return [] as RouterKey[];
+    });
     while (spares.length < count) {
       const freshBoth: RouterKey[] = [];
       const freshFromFailed: RouterKey[] = [];

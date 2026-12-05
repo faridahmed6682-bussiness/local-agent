@@ -201,19 +201,57 @@ function identityDocRef(db: Firestore, uid: string, pairingId: string | null) {
     .doc(pairingId ?? 'legacy');
 }
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function readIdentityFromFirestore(pairingId: string | null): Promise<GoogleIdentity | null> {
   const handle = getCloudHandle();
   if (!handle) return null;
-  try {
-    const snap = await identityDocRef(handle.db, handle.uid, pairingId).get();
-    if (!snap.exists) return null;
-    const data: unknown = snap.data();
-    if (!isGoogleIdentity(data)) return null;
-    return withRole(data);
-  } catch (err) {
-    console.error('[google-signin] Failed to read Google identity from Firestore:', err);
-    return null;
+  // HIGH #1 (2026-12-06): a transient Firestore read failure used to
+  // return null — "signed out" — so the turn ran without the caller's
+  // pool ("no API key added") while the Keys page still showed it live.
+  // Retry the read (exponential backoff ~150ms, then ~300ms); only a
+  // missing doc or an invalid shape reads as absent. A failure after
+  // retries throws a coded error so callers surface an honest 500
+  // instead of a silent signed-out.
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const snap = await identityDocRef(handle.db, handle.uid, pairingId).get();
+      if (!snap.exists) return null;
+      const data: unknown = snap.data();
+      if (!isGoogleIdentity(data)) return null;
+      return withRole(data);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) await sleep(150 * 2 ** attempt);
+    }
   }
+  console.error('[google-signin] Failed to read Google identity from Firestore after 3 attempts:', lastErr);
+  throw googleIdentityReadError();
+}
+
+/** Coded error for a Firestore identity read that failed after retries.
+ * Shared contract with the pool-read half (slice A): a transient read
+ * failure throws this; not-found returns null. Callers map the code to
+ * an honest 500 — never to a silent null / 403. */
+export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
+
+export function googleIdentityReadError(): Error {
+  const e = new Error('Failed to read Google identity — please try again.');
+  (e as unknown as { code: string }).code = GOOGLE_IDENTITY_READ_FAILED;
+  return e;
+}
+
+/** True when the error is a failed Firestore identity read after
+ * retries (see googleIdentityReadError). Routes use this to tell a
+ * transient read failure ("could not verify sign-in — try again")
+ * apart from a genuinely signed-out caller. */
+export function isGoogleIdentityReadError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: unknown }).code === GOOGLE_IDENTITY_READ_FAILED
+  );
 }
 
 async function writeIdentityToFirestore(identity: GoogleIdentity, pairingId: string | null): Promise<void> {
@@ -252,6 +290,17 @@ async function deleteIdentityFromFirestore(pairingId: string | null): Promise<bo
 // Store / read / delete (Firestore first, local file fallback)
 // ---------------------------------------------------------------------------
 
+/** True when running on a deployed host, where data/ is wiped on every
+ * redeploy — so a file-only identity cannot survive. Render sets
+ * RENDER_EXTERNAL_URL on every service (server.ts already reads it at
+ * boot); NODE_ENV=production is the server's own production gate
+ * (server.ts D11 fail-loud block). Local dev and the test suite set
+ * neither, so the file fallback stays available there. Both signals
+ * are read from code that already uses them — no new signal invented. */
+function isDeployedEnvironment(): boolean {
+  return Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production';
+}
+
 async function persistIdentity(identity: GoogleIdentity, pairingId?: string | null): Promise<GoogleIdentity> {
   const pairing = normalizePairingId(pairingId ?? null);
   const stored = withRole(identity);
@@ -275,9 +324,18 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
       throw new Error('Could not save your Google sign-in — please try again.');
     }
   }
-  // No cloud store configured (local dev / tests): the file fallback
-  // is the only store. Loud warning — on Render this must never
-  // happen; a file-only identity will not survive a redeploy.
+  // No cloud store configured. On a deployed host the file fallback is
+  // a trap, not a store: data/ is wiped on every Render redeploy, so a
+  // file-only identity dies at the next deploy and the next turn/test
+  // sees a signed-out caller ("no API key added") while the Keys page
+  // still shows the pool live. MEDIUM #4 (2026-12-06): fail loud with
+  // the same clean retryable error as the Firestore-write failure.
+  // Local dev / tests (neither deployed signal set) keep the file
+  // fallback — test-google-signin.ts relies on it with no cloud handle.
+  if (isDeployedEnvironment()) {
+    console.error('[google-signin] No cloud store configured on a deployed host — refusing file-only identity (data/ is wiped on redeploy).');
+    throw new Error('Could not save your Google sign-in — please try again.');
+  }
   console.warn('[google-signin] No cloud store configured — identity is file-only and will not survive a redeploy.');
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(identityFileFor(pairing), JSON.stringify(stored, null, 2), { mode: 0o600 });
@@ -286,6 +344,10 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
 
 async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
   const pairing = normalizePairingId(pairingId ?? null);
+  // A failed Firestore read THROWS (coded GOOGLE_IDENTITY_READ_FAILED)
+  // out of here — it is not "absent", so it must never fall through to
+  // the local file below. Only a null cloud read (no handle, missing
+  // doc, invalid shape) reaches the file fallback.
   const cloud = await readIdentityFromFirestore(pairing);
   if (cloud) return cloud;
   try {

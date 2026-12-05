@@ -41,6 +41,15 @@ export interface Job {
    * to the owner ('legacy'). A pairing can only see/cancel its own jobs,
    * and a job's turn runs with its owner's pairing (token + memory). */
   pairingId?: string | null;
+  /** Firebase `uid` of the account that queued the job (slice B/C,
+   * 2026-12-06): server-written from a VERIFIED Firebase ID token at
+   * queue time (POST /api/jobs verifies the Bearer token best-effort),
+   * never client-supplied — same trust level as pairingId. A headless
+   * job turn has no live token and no request cookie, so without this
+   * a job queued under pairing X / legacy re-reads the old slot at run
+   * time even after the user signs in minting a NEW pairing. Null when
+   * no verified token was presented at queue time. */
+  googleSub?: string | null;
   status: JobStatus;
   createdAt: number;
   startedAt?: number;
@@ -157,13 +166,14 @@ async function saveJobs(): Promise<void> {
  * Date.now()+Math.random() (~26 bits + timestamp, sprayable within a
  * time window) — the owner check on GET/cancel is the only thing that
  * stood between enumerable ids and cross-pairing job reads. */
-export async function createJob(prompt: string, sessionId: string, pairingId?: string | null): Promise<Job> {
+export async function createJob(prompt: string, sessionId: string, pairingId?: string | null, googleSub?: string | null): Promise<Job> {
   await loadJobs();
   const job: Job = {
     id: `job_${crypto.randomUUID().replace(/-/g, '')}`,
     prompt: (prompt || '').trim().slice(0, 2000),
     sessionId: sessionId || newSessionId(),
     pairingId: pairingId ?? null,
+    googleSub: googleSub ?? null,
     status: 'queued',
     createdAt: Date.now(),
   };

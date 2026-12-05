@@ -57,8 +57,13 @@
 //
 // Fail closed like cloud memory: when Firestore is unavailable there are
 // NO keys for that user — never another user's pool, never a silent
-// fallback to env keys. After the Render env keys are removed, a
-// signed-out visitor has no keys at all (NO_PROVIDER_KEYS, intended).
+// fallback to env keys. A transient read failure is RETRIED, then
+// reported honestly as a coded KEY_POOL_READ_FAILED error — it is never
+// reported as "no keys" (that lie is what the 2026-12-06 live incident
+// was: the first pool read after boot failed and the turn said "no API
+// key added" for a pool holding 35 keys). After the Render env keys are
+// removed, a signed-out visitor has no keys at all (NO_PROVIDER_KEYS,
+// intended).
 // There is NO server-side env→Firestore migration: the user adds his
 // keys via the Keys page UI himself (bulk upload). No key value is ever
 // printed, logged, or stored outside Firestore.
@@ -199,10 +204,61 @@ export function isUserKeyPoolsAvailable(uid: string | null | undefined): boolean
  * hold pool keys. This is a STORE-level fact, not a per-user one: the
  * model catalog seeder has no acting user, so it cannot ask "does THIS
  * user have keys", and it must never read key material to answer a
- * catalog question. False = fail closed (no seeding), never a fallback. */
+ * catalog question. False = fail closed (no seeding), never a fallback.
+ *
+ * CONFIG-PRESENCE ONLY — it does NOT prove Firestore is reachable.
+ * A live read can still fail after boot (first-read transient); see
+ * probeKeyPoolStore() for the real reachability check. */
 export function isPoolStoreAvailable(): boolean {
   if (cloudOverride) return true;
   return getFirestoreDb() !== null;
+}
+
+/** Code carried by a pool-read failure after retries (see readPool).
+ * A read failure is NOT an empty pool: callers must never report it as
+ * "no keys" — they either propagate it (per-turn paths) or degrade
+ * explicitly (listing paths). The message carries no key material. */
+export const KEY_POOL_READ_FAILED_CODE = 'KEY_POOL_READ_FAILED';
+
+export function isKeyPoolReadFailed(err: unknown): boolean {
+  return !!err && typeof err === 'object' && (err as { code?: unknown }).code === KEY_POOL_READ_FAILED_CODE;
+}
+
+function keyPoolReadFailedError(): Error {
+  const e = new Error('Failed to read key pool — please try again.');
+  (e as { code?: string }).code = KEY_POOL_READ_FAILED_CODE;
+  return e;
+}
+
+/** Delays between pool-read attempts: initial try, then 150 ms, 300 ms,
+ * 600 ms — 4 attempts total. Transient Firestore failures on the first
+ * read after boot are the usual case (2026-12-06 live incident: the
+ * first pool read failed and the gate reported "no API key added"). */
+const POOL_READ_RETRY_DELAYS_MS = [150, 300, 600];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Cheap Firestore reachability probe for boot: one short-timeout read
+ * of the pool collection (limit 1, no doc data read, nothing logged).
+ * True = Firestore answered; false = unreachable, timed out, or the
+ * Admin SDK is not initialised. Never throws. This is the check
+ * isPoolStoreAvailable() cannot do (config-presence only). Wiring is
+ * NOT in this file — see the implementation report for the one-line
+ * server.ts boot call. */
+export async function probeKeyPoolStore(timeoutMs = 2500): Promise<boolean> {
+  const db = getFirestoreDb();
+  if (!db) return false;
+  try {
+    await Promise.race([
+      db.collection('nexus_users').limit(1).get(),
+      sleep(timeoutMs).then(() => { throw new Error('probe timeout'); }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function poolDocRef(db: Firestore, uid: string, provider: UserKeyProvider) {
@@ -376,23 +432,36 @@ function toMasked(entry: UserPoolKeyEntry, provider: UserKeyProvider): MaskedPoo
 
 /** Read one provider's pool doc for this user, or null when absent,
  * unavailable, or owned by someone else (tampered ownerUid reads as
- * not-found, never returned). Never throws. */
+ * not-found, never returned). A missing doc, an invalid doc, or a
+ * wrong ownerUid is NOT an error — null exactly as before. Only a
+ * throw from the read itself is a read failure: the read is retried
+ * with backoff, and on final failure this THROWS a coded
+ * KEY_POOL_READ_FAILED error (never a silent null — a silent null is
+ * what made the gate report "no API key added" for a pool that
+ * exists). */
 export async function readPool(uid: string | null | undefined, provider: UserKeyProvider): Promise<UserKeyPoolDoc | null> {
   const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return null;
   const handle = getCloudHandle(clean);
   if (!handle) return null;
-  try {
-    const snap = await poolDocRef(handle.db, handle.uid, provider).get();
-    if (!snap.exists) return null;
-    const data: unknown = snap.data();
-    if (!isPoolDoc(data)) return null;
-    if (data.ownerUid !== clean) return null;
-    return data;
-  } catch (err) {
-    console.error('[user-key-pools] Failed to read key pool:', err);
-    return null;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= POOL_READ_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const snap = await poolDocRef(handle.db, handle.uid, provider).get();
+      if (!snap.exists) return null;
+      const data: unknown = snap.data();
+      if (!isPoolDoc(data)) return null;
+      if (data.ownerUid !== clean) return null;
+      return data;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < POOL_READ_RETRY_DELAYS_MS.length) {
+        await sleep(POOL_READ_RETRY_DELAYS_MS[attempt]);
+      }
+    }
   }
+  console.error('[user-key-pools] Failed to read key pool after retries:', lastErr);
+  throw keyPoolReadFailedError();
 }
 
 async function writePool(uid: string, provider: UserKeyProvider, doc: UserKeyPoolDoc): Promise<void> {
@@ -494,7 +563,9 @@ export async function addKeysToPool(
 
 /** Delete one key from this user's pool. False when the pool/key does
  * not exist (or belongs to someone else — indistinguishable by design).
- * Only the owner uid can delete: the ref is built from the token uid. */
+ * Only the owner uid can delete: the ref is built from the token uid.
+ * A pool READ failure throws KEY_POOL_READ_FAILED (it is not "not
+ * found") — callers that must not fail the turn catch it explicitly. */
 export async function deletePoolKey(
   uid: string | null | undefined,
   provider: UserKeyProvider,
@@ -526,8 +597,10 @@ export async function listMaskedPools(uid: string | null | undefined): Promise<M
 }
 
 /** Decrypt this user's keys for the LLM call path ONLY. Returns [] when
- * the cloud store is unavailable (fail closed) or the pool is empty.
- * A key that cannot be decrypted is skipped (logged without values). */
+ * the cloud store is unavailable (fail closed) or the pool is genuinely
+ * empty. A pool READ failure is NOT an empty pool: readPool throws the
+ * coded KEY_POOL_READ_FAILED error after retries, and this propagates
+ * it unchanged. A key that cannot be decrypted is skipped (logged without values). */
 export async function readPoolKeysForCall(uid: string | null | undefined, provider: UserKeyProvider): Promise<PoolKeyForCall[]> {
   const doc = await readPool(uid, provider);
   if (!doc) return [];
@@ -553,7 +626,8 @@ export async function readPoolKeysForCall(uid: string | null | undefined, provid
 }
 
 /** Mark a pool key disabled (401) or re-enable it. Only the owner uid
- * can do this — the ref is built from the token uid. */
+ * can do this — the ref is built from the token uid. A pool READ
+ * failure throws KEY_POOL_READ_FAILED (it is not "no such key"). */
 export async function setPoolKeyDisabled(
   uid: string | null | undefined,
   provider: UserKeyProvider,

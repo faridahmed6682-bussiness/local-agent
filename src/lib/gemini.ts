@@ -1,5 +1,6 @@
 import { ActionStep, KeyMetadata } from '../types/secrets';
 import { getLocalKeys, getPreferOnlyCustomKeys, getLastSuccessfulKeyId, setLastSuccessfulKeyId } from './secretsManager';
+import { getFreshGoogleIdToken } from './useGoogleAuth';
 
 export type { KeyMetadata };
 
@@ -414,10 +415,20 @@ export async function chatWithAI(
   const preferOnlyCustomKeys = getPreferOnlyCustomKeys();
   const stickyKeyId = getLastSuccessfulKeyId();
 
+  // Token-based turn identity (2026-12-06): the chat POST carries the
+  // signed-in user's fresh Firebase ID token as Bearer auth, so the
+  // server resolves the turn's uid from the verified token instead of
+  // relying solely on the pairing-cookie slot. getFreshGoogleIdToken
+  // never throws — on any failure (signed out, refresh failed) no
+  // header is sent and the server falls back to the pairing-slot
+  // identity. The token is never logged and never put in the body.
+  const idToken = await getFreshGoogleIdToken();
+
   const response = await fetch('/api/gemini/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
     },
     signal: options?.signal,
     body: JSON.stringify({

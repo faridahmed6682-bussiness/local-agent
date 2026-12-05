@@ -29,7 +29,7 @@ import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } fr
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
-import { addKeysToPool, deletePoolKey, readPoolKeysForCall, USER_KEY_PROVIDERS, type UserKeyProvider } from '../agent/userKeyPools.ts';
+import { addKeysToPool, deletePoolKey, readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, USER_KEY_PROVIDERS, type UserKeyProvider } from '../agent/userKeyPools.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -110,6 +110,17 @@ async function loadKeys(): Promise<void> {
 export const NO_PROVIDER_KEYS_MESSAGE =
   'কোনো API key বসানো হয়নি। Keys ট্যাবে Gemini, Groq বা OpenRouter-এর key বসান, তারপর আবার চেষ্টা করুন।';
 export const NO_PROVIDER_KEYS_CODE = 'NO_PROVIDER_KEYS';
+
+// The pool read itself failed (transient Firestore failure, after
+// retries in readPool) — this is NOT "no keys". The router gate turns
+// this into a RouterCodedError with this message and code
+// KEY_POOL_READ_FAILED (re-exported below), so the turn says "try
+// again" instead of the false "no API key added". Deliberately
+// English: the NO_PROVIDER_KEYS message above is the Bengali
+// no-keys pointer; this one names a different failure.
+export const KEY_POOL_READ_FAILED_MESSAGE =
+  'Could not read your key pool — please try again.';
+export { KEY_POOL_READ_FAILED_CODE };
 
 // ---------------------------------------------------------------------------
 // Synced secrets pool (the "Free API Keys" panel)
@@ -239,12 +250,30 @@ async function persistedOverlay(
  * of the honest NO_PROVIDER_KEYS message pointing at the Keys tab.
  * listRouterKeys already drops disabled + over-budget keys, so the gate
  * mirrors selection exactly. Cooldown-parked keys still count — they go
- * live again when the park expires, and routeChatCompletion tries them. */
+ * live again when the park expires, and routeChatCompletion tries them.
+ *
+ * A pool READ failure (KEY_POOL_READ_FAILED, after retries in readPool)
+ * is NOT "no keys": it is remembered per provider and rethrown at the
+ * end when no provider yielded a key — so the gate fails honestly
+ * instead of returning false. When another provider DOES have a
+ * selectable key the gate still returns true (the turn can proceed on
+ * that key; a later listRouterKeys call re-reads the pool and throws
+ * honestly if it is still failing). */
 export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, googleSub?: string | null): Promise<boolean> {
   await loadKeys();
+  let poolReadFailed: unknown = null;
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub })).length > 0) return true;
+    try {
+      if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub })).length > 0) return true;
+    } catch (err) {
+      if (isKeyPoolReadFailed(err)) {
+        if (!poolReadFailed) poolReadFailed = err;
+        continue;
+      }
+      throw err;
+    }
   }
+  if (poolReadFailed) throw poolReadFailed;
   return false;
 }
 
@@ -539,8 +568,12 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   // Decrypted in memory only, for this call path — values never leave
   // the server. Without a verified uid there is no pool to read (fail
   // closed); env + JSON pools above are unaffected.
+  // A transient pool-read failure throws KEY_POOL_READ_FAILED (after
+  // retries in readPool) and is NOT caught here: swallowing it made
+  // the gate report "no API key added" for a pool that exists. An
+  // empty pool still yields [] naturally.
   if (opts?.googleSub) {
-    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider).catch(() => [])) {
+    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider)) {
       if (seen.has(row.apiKey)) continue;
       seen.add(row.apiKey);
       const overlay = await persistedOverlay(row.provider, row.apiKey, {

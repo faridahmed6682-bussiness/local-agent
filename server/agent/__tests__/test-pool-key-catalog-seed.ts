@@ -132,8 +132,12 @@ async function main(): Promise<void> {
         'test-key gate must require the legacy owner OR an admin identity for this pairing',
       );
       assert.ok(
-        serverText.includes('const identity = pairingId ? await getGoogleIdentity(pairingId) : null;'),
+        serverText.includes('identity = pairingId ? await getGoogleIdentity(pairingId) : null;'),
         'test-key gate must resolve the identity from this request pairing id only, never the legacy null-pairing slot',
+      );
+      assert.ok(
+        serverText.includes("if (isGoogleIdentityReadError(err))"),
+        'test-key gate must map a failed identity read to an honest 500, not a 403 and not a silent null',
       );
       assert.ok(
         !serverText.includes('if (!isOwnerRequest(req) && !googleSub)'),
@@ -145,15 +149,19 @@ async function main(): Promise<void> {
       );
     });
 
-    await check('source: Google sign-in mints a pairing when none is presented, with an owner-claim guard', async () => {
+    await check('source: Google sign-in verifies before minting a pairing, with an owner-claim guard', async () => {
       const testDir = path.dirname(new URL(import.meta.url).pathname);
       const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
+      const verifyAt = serverText.indexOf('const profile = await verifyFirebaseIdToken(idToken);');
+      const mintAt = serverText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res);');
+      assert.ok(verifyAt !== -1, 'sign-in must verify the Firebase ID token first');
+      assert.ok(mintAt !== -1, 'sign-in must mint a pairing id when the browser presents none (pairing via /api/auth/pair is dead since the lock removal)');
       assert.ok(
-        serverText.includes('if (!pairingId) pairingId = setPairingIdCookie(req, res);'),
-        'sign-in must mint a pairing id when the browser presents none (pairing via /api/auth/pair is dead since the lock removal)',
+        verifyAt < mintAt,
+        'sign-in must verify BEFORE minting the pairing cookie, so a failed sign-in leaves no fresh pairing id',
       );
       assert.ok(
-        serverText.includes('signInWithFirebaseIdToken(idToken, pairingId)'),
+        serverText.includes('storeFirebaseIdentity(pairingId, profile)'),
         'sign-in must store the verified identity under the minted pairing, not the legacy null-pairing slot',
       );
       assert.ok(

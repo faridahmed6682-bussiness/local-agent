@@ -65,7 +65,7 @@ import {
   getPreferredModelForTask, providerOf,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
-import { getGoogleIdentity } from './googleSignIn.ts';
+import { getGoogleIdentity, verifyFirebaseIdToken } from './googleSignIn.ts';
 import { readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
@@ -7554,6 +7554,20 @@ export interface OrchestratedChatRequest {
    * owner's legacy token. Set server-side from the request cookie —
    * never accepted from the chat body. */
   pairingId?: string | null;
+  /** Raw Firebase ID token for this turn, set server-side from the
+   * chat request's Authorization: Bearer header — never accepted from
+   * the chat body/query. The turn's uid is resolved from this token
+   * via verifyFirebaseIdToken (see resolveTurnGoogleSub); when absent
+   * or stale the pairing-slot identity is used instead. */
+  idToken?: string;
+  /** Server-trusted Firebase `uid` for this turn, set server-side by
+   * runJobTurn from the job record (job.googleSub — written at queue
+   * time from a VERIFIED token, never client-supplied; same trust
+   * level as pairingId). A headless job turn has no live token and no
+   * request cookie, so this is the only way it can still act as the
+   * account that queued it. resolveTurnGoogleSub prefers it after the
+   * live-token check, before the pairing-slot read. */
+  googleSub?: string | null;
   /** Background job id (S13-H3, 2026-12-02): set server-side by
    * runJobTurn for background-job turns only — never accepted from the
    * chat body. Threaded into the turn's execCtx so the agent loops stop
@@ -7668,6 +7682,75 @@ function summarizeFailedApis(attempts: FailedApiAttempt[]): string {
   return parts.join('; ');
 }
 
+/** Coded error for a transient stored-identity read failure (see
+ * resolveTurnGoogleSub): the turn must fail with an honest error,
+ * never with NO_PROVIDER_KEYS for a read failure. A sibling change to
+ * readStoredIdentity throws this code; this module also throws it so
+ * callers can detect the case either way. */
+export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
+
+/** Token-based turn identity (2026-12-06 audit follow-up, HIGH #2):
+ * resolve the acting account's Firebase `uid` for this turn.
+ *
+ * 1. When `req.idToken` is present, verify it with
+ *    verifyFirebaseIdToken and use the verified uid — the uid comes
+ *    only from the verified token, never from the body/query. A
+ *    verification failure (stale/expired token — it may have expired
+ *    between send and verify) falls through to the pairing slot; the
+ *    turn is NOT failed on a stale token.
+ * 2. Otherwise, when `req.googleSub` is present — the server-trusted
+ *    uid runJobTurn passes from the job record (written at queue time
+ *    from a verified token, never client-supplied) — use it. A
+ *    headless job turn has no live token and no request cookie, so
+ *    this is the only way it still acts as the account that queued it,
+ *    even after the user re-signed-in under a new pairing.
+ * 3. Otherwise (or on token failure) the pairing-slot identity from
+ *    getGoogleIdentity(req.pairingId) is used, as before. Null still
+ *    means signed out (env + JSON pools only).
+ * 4. If the pairing-slot read itself fails transiently — the sibling
+ *    change makes readStoredIdentity THROW with code
+ *    GOOGLE_IDENTITY_READ_FAILED instead of returning null — that
+ *    coded error is re-thrown as an honest, retryable error so the
+ *    turn fails loudly instead of emitting NO_PROVIDER_KEYS for a
+ *    read failure. Any other read error still resolves to null
+ *    (today's shape, before the sibling change lands).
+ *
+ * Called fresh at the top of EVERY handleOrchestratedChat invocation
+ * — live, resumed and job turns alike — so a turn never runs on a
+ * checkpoint-frozen identity: PersistedTurnRecord carries no
+ * googleSub, and the uid is re-read at turn start, not restored from
+ * the checkpoint. Throws only for case 4, before the turn record is
+ * created, so the chat route / job worker surfaces the honest error.
+ * Exported for tests. */
+export async function resolveTurnGoogleSub(req: {
+  pairingId?: string | null;
+  idToken?: string;
+  googleSub?: string | null;
+}): Promise<string | null> {
+  if (req.idToken) {
+    try {
+      const profile = await verifyFirebaseIdToken(req.idToken);
+      return profile.uid;
+    } catch {
+      // Stale/expired/invalid token — fall through to the pairing
+      // slot. The token value is never logged.
+      console.warn('[turn-identity] Firebase ID token verification failed; falling back to pairing-slot identity.');
+    }
+  }
+  if (req.googleSub) return req.googleSub;
+  try {
+    const identity = await getGoogleIdentity(req.pairingId ?? null);
+    return identity?.uid ?? null;
+  } catch (err: unknown) {
+    if (errCodeVal(err) === GOOGLE_IDENTITY_READ_FAILED) {
+      const honest = new Error('Could not read your Google sign-in — please try again.') as Error & { code?: string };
+      honest.code = GOOGLE_IDENTITY_READ_FAILED;
+      throw honest;
+    }
+    return null;
+  }
+}
+
 export async function handleOrchestratedChat(
   req: OrchestratedChatRequest,
   res: OrchestratedChatResponse
@@ -7696,12 +7779,14 @@ export async function handleOrchestratedChat(
     ? req.resumeCheckpoint.ownerKey
     : ownerKeyForPairing(req.pairingId ?? null);
   // Google sign-in (2026-12-06, Firebase Auth): the acting account's
-  // Firebase `uid`, resolved server-side from this browser's pairing
-  // slot — never from the chat body. Null when signed out (env + JSON
-  // pools only).
-  const turnGoogleSub = await getGoogleIdentity(req.pairingId ?? null)
-    .then((identity) => identity?.uid ?? null)
-    .catch(() => null);
+  // Firebase `uid`, resolved server-side — from the verified Firebase
+  // ID token when the chat request carried one (see resolveTurnGoogleSub),
+  // else from this browser's pairing slot. Never from the chat body.
+  // Null when signed out (env + JSON pools only). A transient
+  // identity-read failure throws GOOGLE_IDENTITY_READ_FAILED here and
+  // fails the turn honestly (before any turn record is created) —
+  // never NO_PROVIDER_KEYS for a read failure.
+  const turnGoogleSub = await resolveTurnGoogleSub(req);
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
   const initialPromptPreview = (() => {
@@ -9835,6 +9920,15 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
       end() {},
     };
     console.log(`[turnState] Resuming interrupted turn ${cp.turnId} for session ${cp.sessionId}`);
+    // Token-based turn identity (2026-12-06): no live ID token exists
+    // for a headless resume, so the turn re-resolves its identity FRESH
+    // inside handleOrchestratedChat (resolveTurnGoogleSub reads the
+    // pairing slot at turn start) — the checkpoint carries no googleSub
+    // (PersistedTurnRecord has none) and no frozen value is restored.
+    // A sign-in that minted a NEW pairing after this turn checkpointed
+    // still resumes under the old slot; fixing that needs the queue-time
+    // uid capture (server.ts patch — see slice-B report), not a change
+    // here: no token or request cookie is available at resume time.
     void handleOrchestratedChat(
       {
         messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],

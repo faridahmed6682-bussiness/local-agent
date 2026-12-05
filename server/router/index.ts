@@ -36,7 +36,8 @@ import {
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
-import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
+import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
+import { isKeyPoolReadFailed } from '../agent/userKeyPools.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
@@ -495,7 +496,22 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // misleading "trying <next model>" error (live QA 2026-11-27).
   // Phase 6: the gate takes the request's lease holder, so a parallel
   // run holding every key still sees its own keys as selectable.
-  if (!(await hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub))) {
+  // A pool READ failure is not "no keys" (2026-12-06 live incident: a
+  // transient first-read failure was reported as "no API key added"
+  // for a pool holding 35 keys): hasAnyRouterKey throws
+  // KEY_POOL_READ_FAILED, and the gate answers with an honest
+  // "could not read your key pool — try again" error under a distinct
+  // code (never NO_PROVIDER_KEYS_CODE).
+  let hasKey: boolean;
+  try {
+    hasKey = await hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub);
+  } catch (err) {
+    if (isKeyPoolReadFailed(err)) {
+      throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+    }
+    throw err;
+  }
+  if (!hasKey) {
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   const task = taskOfRequest(req);

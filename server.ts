@@ -32,8 +32,8 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
-import { isGoogleSignInConfigured, signInWithFirebaseIdToken, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity } from './server/agent/googleSignIn.ts';
-import { canRestoreServerKeys, isPoolStoreAvailable } from './server/agent/userKeyPools.ts';
+import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED } from './server/agent/googleSignIn.ts';
+import { canRestoreServerKeys, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -1068,7 +1068,18 @@ async function startServer() {
         res.status(403).json({ error: 'This chat belongs to another browser.' });
         return;
       }
-      await handleOrchestratedChat({ ...parsed, pairingId }, res);
+      // Token threading (slice C, 2026-12-06): forward the caller's
+      // Firebase ID token to the orchestrator as `idToken` so a turn
+      // can resolve the acting account even when the stored identity
+      // read is stale — verification happens in apiOrchestrator
+      // (sibling B), never here, and the token is never logged. Only a
+      // Bearer token is forwarded, only when present; the field is
+      // omitted entirely when absent.
+      const authHeader = req.headers.authorization;
+      const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : undefined;
+      await handleOrchestratedChat({ ...parsed, pairingId, ...(bearerToken ? { idToken: bearerToken } : {}) }, res);
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", scrubKeyMaterial(errMsg(err)));
       if (!res.headersSent) {
@@ -2273,7 +2284,18 @@ async function startServer() {
     try {
       const identity = await getGoogleIdentity(resolvePairingId(req));
       return identity ? identity.uid : null;
-    } catch {
+    } catch (err: unknown) {
+      // HIGH #1: a failed Firestore identity read is NOT "signed out" —
+      // swallowing it as null ran turns / listed keys without the
+      // caller's pool ("no API key added") while the Keys page still
+      // showed it live. Map the coded read failure to an honest
+      // 500-style error ("could not verify sign-in — try again"), never
+      // a silent null. Any other read error still reads as signed out.
+      if (isGoogleIdentityReadError(err)) {
+        const e = new Error('Could not verify sign-in — please try again.');
+        (e as unknown as { code: string }).code = GOOGLE_IDENTITY_READ_FAILED;
+        throw e;
+      }
       return null;
     }
   }
@@ -2406,7 +2428,19 @@ async function startServer() {
       // (reenableIfDisabled is namespaced by ownerUid). Draft tests
       // never re-enable. Anonymous callers still get the 403.
       const pairingId = resolvePairingId(req);
-      const identity = pairingId ? await getGoogleIdentity(pairingId) : null;
+      // HIGH #1: a failed Firestore identity read is NOT "signed out"
+      // and must never fall through to the 403 below — a transient
+      // read failure gets an honest 500 ("could not verify sign-in —
+      // try again"), not a 403 and not a silent null.
+      let identity: Awaited<ReturnType<typeof getGoogleIdentity>> = null;
+      try {
+        identity = pairingId ? await getGoogleIdentity(pairingId) : null;
+      } catch (err: unknown) {
+        if (isGoogleIdentityReadError(err)) {
+          return res.status(500).json({ success: false, error: 'Could not verify sign-in — please try again.' });
+        }
+        throw err;
+      }
       const googleSub = identity ? identity.uid : null;
       if (!isOwnerRequest(req) && !(identity && identity.role === 'admin')) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
@@ -3948,9 +3982,14 @@ service cloud.firestore {
       // HttpOnly cookie). setPairingIdCookie keeps an existing id, so
       // already-paired browsers are unaffected. The identity stored
       // under the new pairing still comes only from the verified token.
+      // LOW #5 (2026-12-06): verify the token FIRST — a failed sign-in
+      // must leave no fresh pairing id behind. The cookie is minted
+      // only after successful verification, and the verified profile is
+      // then stored under the minted pairing.
+      const profile = await verifyFirebaseIdToken(idToken);
       let pairingId = resolvePairingId(req);
       if (!pairingId) pairingId = setPairingIdCookie(req, res);
-      const identity = await signInWithFirebaseIdToken(idToken, pairingId);
+      const identity = await storeFirebaseIdentity(pairingId, profile);
       // Owner-claim guard: registerPairing is first-pair-wins — when
       // no owner is recorded yet, registration claims isOwner. Only
       // claim that power when an owner already exists (a known pairing
@@ -4345,7 +4384,27 @@ service cloud.firestore {
     if (!ensureSessionAccess(sessionId, owner)) {
       return res.status(403).json({ error: 'This chat belongs to another browser.' });
     }
-    const job = await createJob(prompt, sessionId, resolvePairingId(req));
+    // Job-turn identity (slice B/C, 2026-12-06): stamp the job with the
+    // queuing account's Firebase `uid`, verified server-side from the
+    // request's Bearer token — never from the body. Best-effort: no
+    // token / an unverifiable token queues the job with null (it runs
+    // with the pairing-slot identity, as before). The token value is
+    // never logged. The stored uid lets the headless job turn act as
+    // the account that queued it even after the user re-signs-in under
+    // a new pairing.
+    let jobGoogleSub: string | null = null;
+    const jobAuthHeader = req.headers.authorization;
+    if (typeof jobAuthHeader === 'string' && jobAuthHeader.startsWith('Bearer ')) {
+      const jobToken = jobAuthHeader.slice('Bearer '.length).trim();
+      if (jobToken) {
+        try {
+          jobGoogleSub = (await verifyFirebaseIdToken(jobToken)).uid;
+        } catch {
+          jobGoogleSub = null;
+        }
+      }
+    }
+    const job = await createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub);
     res.status(202).json(job);
   }));
   app.get('/api/jobs', toAsyncHandler(async (req, res) => {
@@ -5502,7 +5561,12 @@ service cloud.firestore {
       // (its GitHub token + its memory + its session) — a job queued by
       // one pairing must never run with another pairing's identity. Jobs
       // queued before pairing stamps existed run as the legacy owner.
-      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null, jobId: job.id }, fakeRes).catch((e: unknown) => {
+      // Job-turn identity (slice B/C): pass the uid verified at queue
+      // time (job.googleSub) so the headless turn still acts as the
+      // queuing account even after the user re-signed-in under a new
+      // pairing — there is no live token and no request cookie at run
+      // time. Null for jobs queued without a verified token.
+      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null, googleSub: job.googleSub ?? null, jobId: job.id }, fakeRes).catch((e: unknown) => {
         if (!finished) { finished = true; reject(e instanceof Error ? e : new Error(errMsg(e))); }
       });
     });
@@ -5590,6 +5654,11 @@ service cloud.firestore {
   // read failure. A false here means signed-in turns will see no keys
   // until the store recovers.
   console.log(`[startup] Per-login key pool store available: ${String(isPoolStoreAvailable())}`);
+  // Boot probe (slice A helper, wired by slice C): isPoolStoreAvailable
+  // is config-presence only — this probe is the real reachability
+  // check (one short-timeout nexus_users limit-1 read). A false here
+  // means signed-in turns will see no keys until the store recovers.
+  console.log(`[startup] Per-login key pool store reachable: ${String(await probeKeyPoolStore())}`);
   wireNexusScheduler();
   startJobWorker(runJobTurn);
   void resumeInterruptedChatTurns().catch((e: unknown) => {
