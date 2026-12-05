@@ -1137,6 +1137,13 @@ export async function runParallelCoders(opts: {
       new Map(part.files.map((f) => [f, { status: 'pending' as PerFileStatus }])),
     );
 
+    /** L1: the retry runs on the cheap CHAT chain with a spare key — the
+     * key each retried part's retry actually used, so the completion
+     * line attributes attempt-2 writes to the retry (chat + spare key),
+     * not to the first attempt's engine/key. Populated in the retry
+     * pass below; empty until a retry settles. */
+    const retryKeyByPart = new Map<number, { provider: string; id: string }>();
+
     /** Per-file list for the step's details box: one line per file with
      * its status, line count when done, error when failed, and what the
      * file is FOR (the per-file contract from the plan, when the plan
@@ -1189,10 +1196,18 @@ export async function runParallelCoders(opts: {
       const writtenTotal = part.files.filter((f) => writtenSet.has(f)).length;
       const failed = part.files.filter((f) => states.get(f)?.status === 'failed');
       const missing = part.files.filter((f) => !writtenSet.has(f) && states.get(f)?.status !== 'failed');
-      const key = keys[i];
+      // L1: attempt 2 ran on the cheap CHAT chain with a spare key — name
+      // THAT engine/key, not the first attempt's (an Antigravity first
+      // attempt whose retry wrote the files must not be credited to
+      // antigravity + the first key). Attempt 1 keeps the assigned
+      // engine/key as before. Only provider/id are ever emitted — never
+      // key values.
+      const retryKey = attempt > 1 ? retryKeyByPart.get(i) : undefined;
+      const engine = retryKey ? 'chat' : (opts.coderEngine ?? 'chat');
+      const key = retryKey ?? keys[i];
       const lines = [
         `wrote ${String(writtenTotal)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`,
-        `Engine: ${opts.coderEngine ?? 'chat'} · Assigned key: ${key.provider}/${key.id}`,
+        `Engine: ${engine} · Assigned key: ${key.provider}/${key.id}`,
       ];
       if (failed.length > 0) {
         lines.push(`Failed: ${failed.map((f) => `${f} (${states.get(f)?.error ?? 'write failed'})`).join('; ')}`);
@@ -1419,6 +1434,21 @@ export async function runParallelCoders(opts: {
           if (fileState && fileState.status !== 'done') {
             fileState.status = 'done';
             fileState.note = 'written by another coder';
+            // L3: a file that failed on a prior attempt carries a stale
+            // error — done clears it.
+            delete fileState.error;
+            // L2: every done file carries a line count — this part did
+            // not write the file, so count the lines of the content on
+            // disk (falling back to this attempt's own parsed copy when
+            // the disk read fails); a done file without a count is a
+            // spec gap.
+            try {
+              const onDisk = await fs.readFile(path.join(process.cwd(), sessionTargetFile(f)), 'utf-8');
+              fileState.lines = onDisk.split('\n').length;
+            } catch {
+              const own = parsed.get(f);
+              if (own !== undefined) fileState.lines = own.split('\n').length;
+            }
           }
           continue;
         }
@@ -1526,6 +1556,10 @@ export async function runParallelCoders(opts: {
             if (fileState) {
               fileState.status = 'done';
               fileState.lines = content.split('\n').length;
+              // L3: clear a prior attempt's error — a file that failed
+              // on attempt 1 and is written by the retry is done, and
+              // a done file carries no error.
+              delete fileState.error;
             }
             emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
           }
@@ -1739,6 +1773,24 @@ export async function runParallelCoders(opts: {
           });
         });
       }
+      // L1: record which key each retried part's retry actually ran
+      // under — the retryCoderFn's reported key wins; else the pinned
+      // spare (the retry was pinned to it, so it is the key the attempt
+      // ran under even when the call itself failed). renderCompletionOutput
+      // reads this for attempt 2, so the completion line names chat +
+      // the spare key, not the first attempt's engine/key.
+      failedIdx.forEach((i, p) => {
+        const spare = spareKeys[p];
+        if (spare) retryKeyByPart.set(i, { provider: spare.provider, id: spare.id });
+      });
+      retrySettled.forEach((rs, p) => {
+        if (rs.status !== 'fulfilled') return;
+        const v = rs.value;
+        const i = failedIdx[p];
+        if (v.keyId) {
+          retryKeyByPart.set(i, { provider: v.provider ?? spareKeys[p]?.provider ?? keys[i].provider, id: v.keyId });
+        }
+      });
       // Stop: a retry that finished after the user stopped the turn has
       // its output discarded, never merged (same round-boundary
       // semantics as the main loops).
@@ -1755,7 +1807,11 @@ export async function runParallelCoders(opts: {
             i,
             `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${parts[i].title}`,
             'error',
-            `Cancelled before retry merge — retry output discarded.\n${renderCompletionOutput(i, 2)}`,
+            // L4: the retry was cancelled before merging, so its output
+            // wrote nothing — render the completion as attempt 1 (the
+            // files on disk are the first attempt's), never claiming
+            // "after retry".
+            `Cancelled before retry merge — retry output discarded.\n${renderCompletionOutput(i, 1)}`,
             Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
           );
           continue;

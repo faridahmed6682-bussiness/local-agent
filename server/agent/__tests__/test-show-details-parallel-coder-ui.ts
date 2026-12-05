@@ -14,8 +14,9 @@
  *       per-file list on the SAME step
  *     → ActionHistoryAccordion renders `step.details` / `step.output`
  *       only inside the Show-details-gated block; with Show details
- *       off (and the step neither running nor manually expanded) only
- *       the step label shows.
+ *       off (and the step not manually expanded) only the step label
+ *       shows — a running step shows NO details either: running
+ *       status alone must never expand a step (H1).
  *
  * The live behaviour (open Show details mid-build and watch the list
  * move) is covered by the server test's step sequence
@@ -74,13 +75,20 @@ check('accordion: details/output render only inside the gated block', () => {
   }
 });
 
-// Expansion requires Show details (or a running / manually expanded step);
-// the per-file list is never rendered unconditionally.
+// Expansion requires Show details (or a manual click on the step);
+// the per-file list is never rendered unconditionally, and a running
+// step does NOT auto-expand: with Show details off it shows its label
+// only, like every other step (H1 — the old line expanded running
+// steps, which contradicted the labels-only standing rule).
 check('accordion: expansion is gated on showDetails', () => {
   assertPresent(
     ACCORDION,
-    "const isExpanded = showDetails || step.status === 'running' || isManuallyExpanded;",
+    'const isExpanded = showDetails || isManuallyExpanded;',
     'ActionHistoryAccordion',
+  );
+  assert.ok(
+    !ACCORDION.includes("step.status === 'running' || isManuallyExpanded"),
+    'a running step must not auto-expand its details with Show details off',
   );
   assertPresent(ACCORDION, 'const hasDetailsContent = Boolean(step.details || step.output || step.filePath);', 'ActionHistoryAccordion');
 });
@@ -111,7 +119,11 @@ check('plumbing: App upserts steps by id, merging new detail/output in', () => {
 check('server: coder steps carry the per-file detail and output on the stable id', () => {
   assertPresent(PARALLEL, 'const stepIds = parts.map((_, i) => `parallel_coder_${String(i)}_${String(startedAt)}`);', 'parallelBuild.ts');
   assertPresent(PARALLEL, 'detail: renderFileDetail(i),', 'parallelBuild.ts');
-  assertPresent(PARALLEL, "Engine: ${opts.coderEngine ?? 'chat'} · Assigned key: ${key.provider}/${key.id}", 'parallelBuild.ts');
+  // L1: the completion line is rendered per attempt — attempt 2 names
+  // the retry's engine/key (chat + spare key), never the first
+  // attempt's.
+  assertPresent(PARALLEL, 'const retryKey = attempt > 1 ? retryKeyByPart.get(i) : undefined;', 'parallelBuild.ts');
+  assertPresent(PARALLEL, "Engine: ${engine} · Assigned key: ${key.provider}/${key.id}", 'parallelBuild.ts');
   assertPresent(PARALLEL, 'Missing (not produced by the coder):', 'parallelBuild.ts');
 });
 

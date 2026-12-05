@@ -43,8 +43,10 @@ const NAV = "import React from 'react';\n\nexport default function Navbar() {\n 
 const HERO = "import React from 'react';\n\nexport default function Hero() {\n  return <section>Welcome</section>;\n}";
 const MENU = "export default function Menu() { return <section>Menu</section>; }";
 const ABOUT = "export default function About() { return <section>About</section>; }";
+// 3 lines — the file two parts share in scenario G (L2).
+const SHARED = 'export const a = 1;\n\nexport const b = 2;';
 const bodyFor = (f: string): string =>
-  f.includes('Navbar') ? NAV : f.includes('Hero') ? HERO : f.includes('Menu') ? MENU : ABOUT;
+  f.includes('Shared') ? SHARED : f.includes('Navbar') ? NAV : f.includes('Hero') ? HERO : f.includes('Menu') ? MENU : ABOUT;
 const strictFor = (files: string[]): string =>
   files.map((f) => `--- FILE: ${f} ---\n${bodyFor(f)}\n--- END FILE ---`).join('\n');
 
@@ -70,23 +72,26 @@ function check(name: string, fn: () => void): void {
   console.log(`ok - ${name}`);
 }
 
-async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
+async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void; parts?: typeof PARTS; planText?: string; isCancelled?: () => boolean } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'show-details-parallel-coder-'));
   process.chdir(tmpDir);
   opts.setup?.();
   const sessionId = opts.sessionId;
+  const parts = opts.parts ?? PARTS;
+  const planText = opts.planText ?? PLAN_TEXT;
   const steps: Step[] = [];
-  const callCounts = [0, 0];
+  const callCounts = parts.map(() => 0);
   const coderFn = async (o: { system: string; user: string; chain: string[]; pinKeyId?: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string }> => {
-    const partIndex = o.user.includes('Nav + Hero') ? 0 : 1;
+    const found = parts.findIndex((p) => o.user.includes(p.title));
+    const partIndex = found >= 0 ? found : 1;
     const callNo = ++callCounts[partIndex];
     return { text: script(partIndex, callNo), model: 'test-coding-model' };
   };
   const result = await runParallelCoders({
     task: 'Build a small complete landing page for a tea shop in Rangpur',
     architecture: 'Cha-Bari Rangpur, mobile-first 360px',
-    planText: PLAN_TEXT,
-    parts: PARTS,
+    planText,
+    parts,
     keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'groq')],
     spareKeys: [fakeKey('spare-key-1', 'groq'), fakeKey('spare-key-2', 'openrouter')],
     sessionId,
@@ -96,6 +101,7 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
     },
     coderFn,
     ...(opts.coderEngine ? { coderEngine: opts.coderEngine } : {}),
+    ...(opts.isCancelled ? { isCancelled: opts.isCancelled } : {}),
   });
   checks++;
   console.log(`ok - ${name}`);
@@ -216,7 +222,11 @@ const lineFor = (s: Step, file: string): string | undefined =>
   const completion = coder0[coder0.length - 1];
   assert.strictEqual(completion.label, 'Parallel coder 1/2 wrote 2/2 file(s) after retry');
   assert.ok(completion.output?.includes('wrote 2/2 file(s) after retry'), `completion must report wrote 2/2 after retry, got: ${completion.output}`);
-  assert.ok(completion.output?.includes('Engine: chat · Assigned key: gemini/test-key-1'), `completion must carry the engine/key line, got: ${completion.output}`);
+  // L1: the retry ran on the cheap CHAT chain with the spare key — the
+  // completion line credits chat + groq/spare-key-1, NOT the first
+  // attempt's gemini/test-key-1.
+  assert.ok(completion.output?.includes('Engine: chat · Assigned key: groq/spare-key-1'), `retry completion must carry the retry engine/key line, got: ${completion.output}`);
+  assert.ok(!completion.output?.includes('test-key-1'), `retry completion must not credit the first attempt's key, got: ${completion.output}`);
   assert.ok(!completion.output?.includes('Missing'), `nothing is missing after the retry, got: ${completion.output}`);
   assert.strictEqual(result.parts[0].status, 'done');
   assert.strictEqual(result.parts[0].retried, true);
@@ -254,6 +264,93 @@ const lineFor = (s: Step, file: string): string | undefined =>
   const completion = coder0[coder0.length - 1];
   assert.strictEqual(completion.label, 'Parallel coder 1/2 wrote 2/2 file(s) after retry');
   assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[0].retried, true);
+}
+
+// --- F. L1: Antigravity first attempt, retry writes — credit chat + spare ---
+{
+  const { steps } = await runScenario(
+    'F: antigravity first attempt, retry writes on chat + spare key',
+    (partIndex, callNo) => (callNo === 1 ? '' : strictFor(PARTS[partIndex].files)),
+    { sessionId: 'show-details-f', coderEngine: 'antigravity' },
+  );
+  const coder0 = stepsForCoder(steps, 0);
+  // Attempt 1 wrote nothing — its own completion line names the first
+  // attempt's engine/key (antigravity + test-key-1).
+  const firstCompletion = coder0.find((s) => s.label.includes('wrote nothing'));
+  assert.ok(firstCompletion, 'a wrote-nothing step must be emitted for the empty first attempt');
+  assert.ok(firstCompletion.output?.includes('Engine: antigravity · Assigned key: gemini/test-key-1'), `first-attempt completion must name antigravity + first key, got: ${firstCompletion.output}`);
+  // The retry wrote the files — its completion line must credit the
+  // retry (chat + spare key), NOT the first attempt.
+  const completion = coder0[coder0.length - 1];
+  assert.strictEqual(completion.label, 'Parallel coder 1/2 wrote 2/2 file(s) after retry');
+  assert.ok(completion.output?.includes('wrote 2/2 file(s) after retry'), `completion must report wrote 2/2 after retry, got: ${completion.output}`);
+  assert.ok(completion.output?.includes('Engine: chat · Assigned key: groq/spare-key-1'), `retry completion must credit chat + spare key, got: ${completion.output}`);
+  assert.ok(!completion.output?.includes('antigravity'), `retry completion must not credit antigravity, got: ${completion.output}`);
+  assert.ok(!completion.output?.includes('test-key-1'), `retry completion must not credit the first key, got: ${completion.output}`);
+}
+
+// --- G. L2: file written by another coder carries its line count --------
+{
+  const OVERLAP_PARTS = [
+    { title: 'Shared + Nav', files: ['src/components/Shared.tsx', 'src/components/Navbar.tsx'] },
+    { title: 'Shared + Hero', files: ['src/components/Shared.tsx', 'src/components/Hero.tsx'] },
+  ];
+  const OVERLAP_PLAN = [
+    'FILE OPERATIONS:',
+    'src/components/Shared.tsx — shared bits.',
+    'src/components/Navbar.tsx — dark nav, Bengali links.',
+    'src/components/Hero.tsx — dark hero, Bengali copy.',
+    'PARTS:',
+    '1. Shared + Nav — src/components/Shared.tsx, src/components/Navbar.tsx.',
+    '2. Shared + Hero — src/components/Shared.tsx, src/components/Hero.tsx.',
+  ].join('\n');
+  const { steps, result } = await runScenario(
+    'G: file written by another coder still carries its line count',
+    (partIndex) => strictFor(OVERLAP_PARTS[partIndex].files),
+    { sessionId: 'show-details-g', parts: OVERLAP_PARTS, planText: OVERLAP_PLAN },
+  );
+  const coder1 = stepsForCoder(steps, 1);
+  const completion = coder1[coder1.length - 1];
+  assert.strictEqual(completion.status, 'done');
+  // Part 1 wrote Hero itself (1 new file); Shared was already written
+  // by part 0 — done with the on-disk line count, never re-credited.
+  assert.strictEqual(completion.label, 'Parallel coder 2/2 wrote 1/2 file(s)');
+  assert.strictEqual(
+    lineFor(completion, 'src/components/Shared.tsx'),
+    'src/components/Shared.tsx — done (3 lines) — written by another coder — shared bits',
+  );
+  assert.strictEqual(
+    lineFor(completion, 'src/components/Hero.tsx'),
+    'src/components/Hero.tsx — done (5 lines) — dark hero, Bengali copy',
+  );
+  assert.strictEqual(result.writtenFiles.length, 3);
+  assert.strictEqual(result.parts[1].status, 'done');
+}
+
+// --- H. L4: retry cancelled before merge never claims "after retry" -----
+{
+  let cancelAfterRetryStarts = false;
+  const { steps, result } = await runScenario(
+    'H: retry cancelled before merge does not claim "after retry"',
+    (partIndex, callNo) => {
+      if (partIndex === 0 && callNo === 2) cancelAfterRetryStarts = true;
+      return partIndex === 0 && callNo === 1 ? '' : strictFor(PARTS[partIndex].files);
+    },
+    {
+      sessionId: 'show-details-h',
+      isCancelled: () => cancelAfterRetryStarts,
+    },
+  );
+  const coder0 = stepsForCoder(steps, 0);
+  const cancelled = coder0.find((s) => s.label.includes('cancelled —'));
+  assert.ok(cancelled, 'a cancelled step must be emitted for the stopped retry');
+  assert.ok(cancelled.output?.startsWith('Cancelled before retry merge — retry output discarded.'), `cancelled output must name the discard, got: ${cancelled.output}`);
+  assert.ok(!cancelled.output?.includes('after retry'), `cancelled retry must not claim "after retry", got: ${cancelled.output}`);
+  // The files on disk are the first attempt's — the engine/key line is
+  // attempt 1's, not the retry's.
+  assert.ok(cancelled.output?.includes('Engine: chat · Assigned key: gemini/test-key-1'), `cancelled output must carry the first attempt's engine/key line, got: ${cancelled.output}`);
+  assert.strictEqual(result.parts[0].status, 'failed');
   assert.strictEqual(result.parts[0].retried, true);
 }
 

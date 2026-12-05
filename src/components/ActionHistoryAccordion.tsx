@@ -187,7 +187,13 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
               {steps.map((step, idx) => {
                 const stepKey = step.id || `step-${String(idx)}`;
                 const isManuallyExpanded = expandedStepIds.has(stepKey);
-                const isExpanded = showDetails || step.status === 'running' || isManuallyExpanded;
+                // Show-details gating (standing rule): with Show details
+                // OFF the step list is labels-only — no details of any
+                // kind for ANY step, including running ones. A running
+                // step used to auto-expand its details/output here; that
+                // contradicted the rule, so only Show details or a
+                // manual click expands a step now.
+                const isExpanded = showDetails || isManuallyExpanded;
                 const hasDetailsContent = Boolean(step.details || step.output || step.filePath);
 
                 return (
