@@ -230,11 +230,11 @@ function keyPoolReadFailedError(): Error {
   return e;
 }
 
-/** Delays between pool-read attempts: initial try, then 150 ms, 300 ms,
- * 600 ms — 4 attempts total. Transient Firestore failures on the first
+/** Delays between pool-read attempts: initial try, then 150 ms, 300 ms
+ * — exactly 3 attempts total. Transient Firestore failures on the first
  * read after boot are the usual case (2026-12-06 live incident: the
  * first pool read failed and the gate reported "no API key added"). */
-const POOL_READ_RETRY_DELAYS_MS = [150, 300, 600];
+const POOL_READ_RETRY_DELAYS_MS = [150, 300];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
