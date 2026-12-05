@@ -19,6 +19,7 @@ import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./history
 import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
+import { hasAnyRouterKey } from "../router/keys.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
 import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./planFile.ts";
 import { listJobs } from "./jobs.ts";
@@ -30,6 +31,7 @@ import {
   getActiveTurnForSession,
   loadTurnCheckpoint,
   listInterruptedTurnCheckpoints,
+  saveTurnCheckpoint,
   syncTurnCheckpointData,
   recordTurnFailedApi,
   recordTurnFailedFile,
@@ -7585,10 +7587,12 @@ export interface OrchestratedChatRequest {
   /** Server-trusted Firebase `uid` for this turn, set server-side by
    * runJobTurn from the job record (job.googleSub — written at queue
    * time from a VERIFIED token, never client-supplied; same trust
-   * level as pairingId). A headless job turn has no live token and no
-   * request cookie, so this is the only way it can still act as the
-   * account that queued it. resolveTurnGoogleSub prefers it after the
-   * live-token check, before the pairing-slot read. */
+   * level as pairingId) or by resumeInterruptedChatTurns from the
+   * checkpointed uid the turn verified at turn start (see F5a). A
+   * headless job turn has no live token and no request cookie, so this
+   * is the only way it can still act as the account that queued it.
+   * resolveTurnGoogleSub prefers it after the live-token check, before
+   * the pairing-slot read. */
   googleSub?: string | null;
   /** Background job id (S13-H3, 2026-12-02): set server-side by
    * runJobTurn for background-job turns only — never accepted from the
@@ -7711,6 +7715,23 @@ function summarizeFailedApis(attempts: FailedApiAttempt[]): string {
  * callers can detect the case either way. */
 export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
 
+/** F5a (2026-12-06): the verified Firebase `uid` checkpointed with a
+ * turn record. PersistedTurnRecord carries no `googleSub` field, so
+ * the live turn's resolved uid rides as an extra own property on the
+ * record object: sanitizeRecordForDisk spreads the record, so it
+ * survives to disk, and the checkpoint loaders cast parsed JSON, so
+ * it reads back on resume. A uid is an account identifier, not key
+ * material — it is never logged. */
+type TurnRecordWithGoogleSub = PersistedTurnRecord & { googleSub?: string | null };
+
+/** Read the verified uid a previous turn start checkpointed, if any.
+ * Absent (pre-fix checkpoints, or a turn that started signed out)
+ * reads as null — never trusted as an identity on its own. */
+function checkpointedGoogleSub(cp: PersistedTurnRecord | null | undefined): string | null {
+  const v = (cp as TurnRecordWithGoogleSub | null | undefined)?.googleSub;
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
 /** Token-based turn identity (2026-12-06 audit follow-up, HIGH #2):
  * resolve the acting account's Firebase `uid` for this turn.
  *
@@ -7722,10 +7743,14 @@ export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
  *    turn is NOT failed on a stale token.
  * 2. Otherwise, when `req.googleSub` is present — the server-trusted
  *    uid runJobTurn passes from the job record (written at queue time
- *    from a verified token, never client-supplied) — use it. A
- *    headless job turn has no live token and no request cookie, so
- *    this is the only way it still acts as the account that queued it,
- *    even after the user re-signed-in under a new pairing.
+ *    from a verified token, never client-supplied), or the uid
+ *    resumeInterruptedChatTurns passes from the checkpoint the turn
+ *    verified at turn start (F5a) — use it. A headless job/resumed
+ *    turn has no live token and no request cookie, so this is the only
+ *    way it still acts as the account that queued/started it, even
+ *    after the user re-signed-in under a new pairing. The checkpointed
+ *    uid is preferred over the frozen pairing slot: a uid survives a
+ *    re-sign-in, a pairing slot does not.
  * 3. Otherwise (or on token failure) the pairing-slot identity from
  *    getGoogleIdentity(req.pairingId) is used — but ONLY when a
  *    pairing id is present. A null pairingId does NOT fall back to
@@ -7747,9 +7772,9 @@ export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
  *
  * Called fresh at the top of EVERY handleOrchestratedChat invocation
  * — live, resumed and job turns alike — so a turn never runs on a
- * checkpoint-frozen identity: PersistedTurnRecord carries no
- * googleSub, and the uid is re-read at turn start, not restored from
- * the checkpoint. Throws only for case 4, before the turn record is
+ * checkpoint-frozen pairing: the uid is re-resolved at turn start,
+ * and a resumed turn prefers the verified uid its own turn start
+ * checkpointed. Throws only for case 4, before the turn record is
  * created, so the chat route / job worker surfaces the honest error.
  * Exported for tests. */
 export async function resolveTurnGoogleSub(req: {
@@ -7868,6 +7893,18 @@ export async function handleOrchestratedChat(
   });
   const turnId = activeTurn.record.turnId;
 
+  // F5a: persist the live turn's resolved uid into the checkpoint
+  // record at turn start — and persist the record itself immediately —
+  // so a restart mid-turn resumes under this verified uid instead of
+  // the frozen pairing slot. The uid is written on every turn start
+  // (null when the turn resolved none), so a stale checkpointed uid
+  // can never outlive the turn that verified it. The await is safe:
+  // saveTurnCheckpoint never throws (a failed write only warns).
+  // Side benefit: a turn interrupted before its first sync now has a
+  // checkpoint at all — previously it left no record on disk.
+  (activeTurn.record as TurnRecordWithGoogleSub).googleSub = turnGoogleSub;
+  await saveTurnCheckpoint(activeTurn.record);
+
   // Browser reload/close ONLY detaches the SSE viewer — it NEVER cancels
   // the turn. Explicit Stop / Take over cancels via /api/gemini/cancel or
   // /api/jobs/:id/cancel.
@@ -7900,6 +7937,36 @@ export async function handleOrchestratedChat(
   // Same for the parallel build: a fresh turn may run its parallel coders
   // once, even if a previous turn already did.
   clearParallelBuildForSession(sessionId);
+
+  // F5a: a resumed turn must never silently run under a stale/empty slot
+  // and report NO_PROVIDER_KEYS while the user is signed in. When no
+  // identity could be resolved at resume time (no checkpointed uid and
+  // the frozen pairing slot now reads empty) AND no fallback key exists
+  // (env / JSON stores — the pool is unreachable without a uid, and
+  // hasAnyRouterKey with a null uid reads exactly those stores, the
+  // same predicate the gate uses), the turn would hit the gate's
+  // NO_PROVIDER_KEYS with certainty — so fail it here with the honest
+  // cause instead. The checkpoint finalizes as an error, so the user
+  // sees the real reason and the turn is not retried as 'running' on
+  // the next restart. When a fallback key DOES exist the turn proceeds
+  // (signed-out resumes keep working).
+  if (req.resumeFromRestart && !turnGoogleSub) {
+    let hasFallbackKey = true;
+    try {
+      hasFallbackKey = await hasAnyRouterKey(undefined, turnOwnerKey, null);
+    } catch {
+      // Key-store read failure: do not block the resume on it — the
+      // gate surfaces the honest pool-read error downstream.
+      hasFallbackKey = true;
+    }
+    if (!hasFallbackKey) {
+      const identityMsg = 'Could not resolve your Google sign-in for this resumed turn, and no other API keys are configured — please sign in again (or add a key in the Keys tab) and retry.';
+      console.error(`[turn-identity] Resumed turn ${turnId} for session ${effectiveSessionId} has no resolvable identity and no fallback keys; failing honestly instead of NO_PROVIDER_KEYS.`);
+      sendEvent({ type: 'error', error: identityMsg });
+      await finishTurn({ status: 'error', finalError: identityMsg });
+      return;
+    }
+  }
 
   if (messages.length === 0 && !req.resumeCheckpoint) {
     const emptyMsg = "অনুগ্রহ করে একটি বৈধ প্রম্পট বা মেসেজ পাঠান (messages array is empty or missing)।";
@@ -9964,20 +10031,23 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
       end() {},
     };
     console.log(`[turnState] Resuming interrupted turn ${cp.turnId} for session ${cp.sessionId}`);
-    // Token-based turn identity (2026-12-06): no live ID token exists
-    // for a headless resume, so the turn re-resolves its identity FRESH
-    // inside handleOrchestratedChat (resolveTurnGoogleSub reads the
-    // pairing slot at turn start) — the checkpoint carries no googleSub
-    // (PersistedTurnRecord has none) and no frozen value is restored.
-    // A sign-in that minted a NEW pairing after this turn checkpointed
-    // still resumes under the old slot; fixing that needs the queue-time
-    // uid capture (server.ts patch — see slice-B report), not a change
-    // here: no token or request cookie is available at resume time.
+    // F5a: no live ID token exists for a headless resume, so identity
+    // is re-resolved fresh inside handleOrchestratedChat — but the
+    // frozen pairing slot alone is no longer trusted. The turn start
+    // checkpointed the verified uid it resolved (see the turn-start
+    // stamp in handleOrchestratedChat), and that uid is passed through
+    // here: resolveTurnGoogleSub prefers it over the pairing slot, so
+    // a re-sign-in that minted a NEW pairing cannot strand the resume
+    // under the old slot. When no uid was checkpointed the slot is
+    // re-read fresh at turn start as before; and when neither yields
+    // an identity and no fallback key exists, the turn fails honestly
+    // in handleOrchestratedChat instead of reporting NO_PROVIDER_KEYS.
     void handleOrchestratedChat(
       {
         messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],
         sessionId: cp.sessionId,
         pairingId: cp.ownerKey && cp.ownerKey !== 'legacy' ? cp.ownerKey : null,
+        googleSub: checkpointedGoogleSub(cp),
         mode: cp.mode || 'coding',
         selectedModel: cp.selectedModel,
         preferredProvider: cp.preferredProvider,
