@@ -4,6 +4,7 @@ import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
+import { lstatSync, statSync } from 'fs';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { pathToFileURL } from 'url';
@@ -58,9 +59,9 @@ import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secr
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
-import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
+import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
-import { recordKeySuccess, normalizeKeyGroup } from './server/agent/keyState.ts';
+import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
@@ -233,6 +234,25 @@ export function isForbiddenToolWritePath(relativePath: string): boolean {
   return false;
 }
 
+/** Artifacts-explorer scope (2026-12-05): the explorer's "সব ফাইল"
+ * (All files) view must show ONLY the user's own projects — never the
+ * site's own source (server/, src/, package.json, .github, docs, ...),
+ * which the old workspace-root listing exposed. Explorer calls carry
+ * `explorer: true` in the JSON body; those calls are confined to
+ * projects/ (the directory itself, or anything under it). The agent's
+ * own file tools do NOT send the flag and keep their existing scoping,
+ * so agent behaviour is untouched. A `..` traversal out of projects/
+ * canonicalizes outside it and is refused, exactly like any other
+ * out-of-scope path. Exported for tests. */
+export function isWithinProjectsDir(relativePath: string): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  return rel === 'projects' || rel.startsWith('projects/');
+}
+
+export function isExplorerScopedRequest(body: unknown): boolean {
+  return isRecord(body) && body.explorer === true;
+}
+
 /** R1 C-1/C-2 (2026-12-02): ownership-aware readability for the file
  * tools (file-read, grep, glob). True when `ownerKey` may read `rel`:
  * - data/chats/<session>.json and .memory.json: only the session's
@@ -244,8 +264,13 @@ export function isForbiddenToolWritePath(relativePath: string): boolean {
  * - every other data/ path: nobody's through these tools (jobs, usage,
  *   session-owners, tokens, Firebase config — the scoped accessors own them).
  * - projects/<session>/...: only that session's owner.
- * - everything else (repo source, docs): readable by any pairing, as
- *   before — the agent needs its own code, and no pairing data lives there.
+ * - everything else (repo source, docs): the OWNER only (legacy or a
+ *   recorded owner pairing). A non-owner pairing may read only its own
+ *   projects/<session>/ files through these tools — the old fallback
+ *   (`return true`) let any paired browser read the site's own source
+ *   (similar-bugs H5/H6/M1/M2: file-read, glob, grep, analyze-project,
+ *   debug-analyze). The agent's own model tools do not go through this
+ *   function for repo source.
  * Exported for tests. */
 export function isToolPathReadableByOwner(relativePath: string, ownerKey: string): boolean {
   const rel = (relativePath || '').replace(/\\/g, '/');
@@ -270,7 +295,9 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   if (projectMatch) {
     return ownerMatches(getSessionOwner(projectMatch[1]) ?? 'legacy', ownerKey);
   }
-  return true;
+  // Similar-bugs H5: repo source / docs / anything else is owner-only.
+  // A non-owner pairing reads only its own projects/<session>/ files.
+  return isOwnerKey(ownerKey);
 }
 
 /** R3 S01 C-1/M-6 (2026-12-02): owner-only gates use isOwnerRequest
@@ -331,6 +358,16 @@ export function repoSourceWriteDenied(relativePath: string, req: Request): boole
   const rel = (relativePath || '').replace(/\\/g, '/');
   if (rel === 'data' || rel.startsWith('data/')) return false;
   return !rel.startsWith('projects/');
+}
+
+/** Similar-bugs M4: the session project dir for a Firebase rules/status
+ * call. The session id is sanitized to a single path segment, so the
+ * result always stays inside projects/ — the repo-root
+ * firestore.rules / src/lib/firebase.ts are never the target. Callers
+ * still check ensureSessionAccess on the raw id first. Exported for tests. */
+export function sessionProjectDir(sessionId: string): string {
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.resolve(process.cwd(), 'projects', safeId);
 }
 
 function bodyRecord(req: Request): Record<string, unknown> {
@@ -609,6 +646,15 @@ export async function verifyRouterKey(
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
+  // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
+  // is 10 min, each round up to 120 s) — the SSE stream was cut off
+  // mid-turn with no error event. Disable the request timeout (the
+  // turn's own budget + round aborts are the bound) and set
+  // headersTimeout explicitly above the 60 s keep-alive window so a
+  // slow header send cannot trip it either.
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 65_000;
   const PORT = resolvePort();
 
   await fs.mkdir(path.join(process.cwd(), 'projects'), { recursive: true }).catch(() => {});
@@ -1048,7 +1094,7 @@ async function startServer() {
       }
       await handleOrchestratedChat({ ...parsed, pairingId }, res);
     } catch (err: unknown) {
-      console.error("Orchestrated chat error:", err);
+      console.error("Orchestrated chat error:", scrubKeyMaterial(errMsg(err)));
       if (!res.headersSent) {
         // R5 M1: same boundary as the global /api handler below — this
         // route-level catch bypasses it, so scrub here too. errMsg is
@@ -2422,18 +2468,47 @@ async function startServer() {
 
   // --- Tool Endpoints ---
 
-  // Project Download (ZIP) — the whole workspace source. S18-H5: it
-  // includes every pairing's projects/, so only the legacy owner may
-  // download it. (Per-project downloads are /api/projects/:id/download.)
-  // R3 MEMORY M1: streamed with StreamingZipWriter instead of AdmZip's
-  // toBuffer() — the old code held every file's Buffer plus the final
-  // archive copy (~2× the workspace, no per-file cap at all). The
-  // stream holds one file at a time (≤ 5 MB); oversized files are
-  // listed in _skipped-large-files.txt instead of being read.
+  // Project Download (ZIP) — one session project only, never the repo
+  // root. Similar-bugs M5: this used to zip the whole workspace source
+  // (process.cwd()) whenever the caller had no active project, so a
+  // "download project" click with no project handed out the site's own
+  // code. Now a sessionId query (?sessionId=<id>) is required: without
+  // one there is no project to download (404), and with one only that
+  // session's project dir is zipped (ownership-checked, like
+  // /api/projects/:id/download below). The repo root is never zipped
+  // from this route. R3 MEMORY M1: streamed with StreamingZipWriter
+  // instead of AdmZip's toBuffer() — the old code held every file's
+  // Buffer plus the final archive copy (~2× the workspace, no per-file
+  // cap at all). The stream holds one file at a time (≤ 5 MB);
+  // oversized files are listed in _skipped-large-files.txt instead of
+  // being read.
   app.get('/api/project/download', toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'This download belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
+      // Similar-bugs M5: no session project, no download — never fall
+      // back to zipping the repo root.
+      const downloadSessionId = queryStr(req.query.sessionId);
+      if (!downloadSessionId) {
+        return res.status(404).json({ error: 'No project to download — build a project first, then download it from that project.' });
+      }
+      if (!ownerMatches(getSessionOwner(downloadSessionId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const downloadProjectsDir = path.resolve(process.cwd(), 'projects');
+      const downloadSafeId = downloadSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const projectDir = path.resolve(downloadProjectsDir, downloadSafeId);
+      if (!isPathInside(downloadProjectsDir, projectDir)) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      try {
+        const downloadStat = await fs.stat(projectDir);
+        if (!downloadStat.isDirectory()) {
+          return res.status(404).json({ error: 'No project to download — build a project first, then download it from that project.' });
+        }
+      } catch {
+        return res.status(404).json({ error: 'No project to download — build a project first, then download it from that project.' });
       }
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // CRITICAL bug fix: the ZIP used to include the secret stores
@@ -2475,8 +2550,8 @@ async function startServer() {
       };
 
       res.set('Content-Type', 'application/zip');
-      res.set('Content-Disposition', 'attachment; filename=nexus-project.zip');
-      await addFilesToZip(process.cwd(), "", true);
+      res.set('Content-Disposition', `attachment; filename=project-${downloadSafeId}.zip`);
+      await addFilesToZip(projectDir, "", true);
       if (skipped.length > 0) {
         await zip.addBuffer(
           '_skipped-large-files.txt',
@@ -2505,9 +2580,10 @@ async function startServer() {
   }));
 
   // S2 (AI Studio parity): Per-project Download (ZIP) — GET /api/projects/:id/download
-  // Zips ONLY projects/<id>/ — the endpoint above zips the whole repo, which
-  // is the wrong scope for handing a single built site to someone (or to the
-  // Nexus app's site-build client). R3 MEMORY M1: streamed with
+  // Zips ONLY projects/<id>/ — the sibling /api/project/download route
+  // above zips one named session project too (never the repo root since
+  // similar-bugs M5); this one takes the id in the path instead of a
+  // query. R3 MEMORY M1: streamed with
   // StreamingZipWriter (one file ≤ 5 MB at a time) instead of AdmZip's
   // toBuffer(), with the same per-file cap the whole-repo endpoint has. Exclusion logic mirrors the whole-repo
   // endpoint exactly: node_modules/dist/.git/.next skipped, secret files
@@ -2765,11 +2841,16 @@ async function startServer() {
   }));
 
   // File Read
+  // ERR-L1: cap single-file reads — the tool used to read an unbounded
+  // file into memory (a multi-GB log or data file could OOM the server).
+  // Stat first; refuse anything over the cap instead of reading it.
+  const TOOL_FILE_READ_MAX_BYTES = 1 * 1024 * 1024; // 1 MB
   app.post('/api/tools/file-read', toAsyncHandler(async (req, res) => {
     try {
-      const filePath = strVal(bodyRecord(req).filePath);
+      const body = bodyRecord(req);
+      const filePath = strVal(body.filePath);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
-      
+
       // A20-H2: canonicalize before ANY check — a symlink
       // projects/<own>/leak -> data/ must be judged as data/, not as
       // the caller's own project.
@@ -2782,6 +2863,13 @@ async function startServer() {
       // the server token itself (data/.server-auth-token). Never serve
       // secret/key files through this tool.
       const relativePath = path.relative(process.cwd(), absolutePath);
+      // Artifacts-explorer scope (2026-12-05): explorer calls are
+      // confined to projects/ — the site's own source is unreachable
+      // from the explorer even if a stale tab or crafted path asks for
+      // it. Non-explorer callers keep the existing rules.
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (isForbiddenToolFile(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2793,6 +2881,10 @@ async function startServer() {
         return res.status(403).json({ error: 'Access denied' });
       }
 
+      const st = await fs.stat(absolutePath);
+      if (st.size > TOOL_FILE_READ_MAX_BYTES) {
+        return res.status(413).json({ error: `File too large to read (${String(st.size)} bytes exceeds the ${String(TOOL_FILE_READ_MAX_BYTES)} byte limit).` });
+      }
       const content = await fs.readFile(absolutePath, 'utf-8');
       res.json({ content });
     } catch (error: unknown) {
@@ -2832,6 +2924,12 @@ async function startServer() {
       // chats, memory — the server writes those itself, never through
       // this route).
       const relativePath = path.relative(process.cwd(), absolutePath);
+      // Artifacts-explorer scope (2026-12-05): explorer edits are
+      // confined to projects/ — the site's own source is uneditable
+      // from the explorer. Non-explorer callers keep the existing rules.
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2910,6 +3008,11 @@ async function startServer() {
       // S18 wave: same secret/protected deny-list as file-read, and the
       // whole data/ directory is off-limits (see file-write).
       const relativePath = path.relative(process.cwd(), absolutePath);
+      // Artifacts-explorer scope (2026-12-05): confined to projects/,
+      // same as file-write (see above).
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2922,6 +3025,10 @@ async function startServer() {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
+      const st = await fs.stat(absolutePath);
+      if (st.size > TOOL_FILE_READ_MAX_BYTES) {
+        return res.status(413).json({ error: `File too large to edit through this route (${String(st.size)} bytes exceeds the ${String(TOOL_FILE_READ_MAX_BYTES)} byte limit).` });
+      }
       const content = await fs.readFile(absolutePath, 'utf-8');
       if (!content.includes(oldText)) {
         return res.status(400).json({ error: 'Target text not found in file.' });
@@ -2941,17 +3048,53 @@ async function startServer() {
   // pattern. The pattern is one argv to -name, so shell metacharacters are
   // inert. A pattern starting with '-' is still just -name's argument.
   app.post('/api/tools/glob', toAsyncHandler(async (req, res) => {
+    // L2 (audit follow-up, 2026-12-05): find on a missing projects/
+    // exits 1 — the catch below must know this was an explorer call
+    // to answer { files: [] } instead of a 500.
+    let explorerScoped = false;
     try {
-      const pattern = bodyRecord(req).pattern;
+      const body = bodyRecord(req);
+      const pattern = body.pattern;
       if (!pattern || typeof pattern !== 'string') return res.status(400).json({ error: 'pattern is required' });
-      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 });
+      // Artifacts-explorer scope (2026-12-05): an explorer search runs
+      // inside projects/ only, so the site's own filenames are never
+      // even enumerated for it. Non-explorer callers search the whole
+      // workspace as before.
+      explorerScoped = isExplorerScopedRequest(body);
+      const searchRoot = explorerScoped ? 'projects' : '.';
+      const { stdout } = await execFilePromise('find', [searchRoot, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 });
       // R1 C-2: never enumerate secret/token filenames or another
       // pairing's data — filter every hit through the same ownership +
       // deny-list rules as file-read.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => isToolPathReadableByOwner(f, owner) && !isForbiddenToolFile(f));
+      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => {
+        if (!isToolPathReadableByOwner(f, owner) || isForbiddenToolFile(f)) return false;
+        if (!explorerScoped) return true;
+        if (!isWithinProjectsDir(f)) return false;
+        // L1 (audit follow-up, 2026-12-05): find enumerates a symlink
+        // FILE inside projects/ pointing at site source, leaking its
+        // name even though opening it is refused. Judge the canonical
+        // target (A20-H2), not the lexical path — and drop a broken
+        // symlink, which has no target to show. A symlink to another
+        // real file inside projects/ still passes.
+        const abs = path.resolve(process.cwd(), f);
+        try {
+          if (lstatSync(abs).isSymbolicLink()) statSync(abs);
+        } catch {
+          return false;
+        }
+        const canonicalRel = path.relative(process.cwd(), canonicalizePath(abs));
+        return isWithinProjectsDir(canonicalRel);
+      });
       res.json({ files });
     } catch (error: unknown) {
+      // L2 (audit follow-up, 2026-12-05): projects/ is created at
+      // startup, but if it is deleted while the server runs, find exits
+      // 1 with ENOENT — an explorer search over an empty workspace,
+      // not a 500.
+      if (explorerScoped && error instanceof Error && error.message.includes('No such file or directory')) {
+        return res.json({ files: [] });
+      }
       res.status(500).json({ error: errMsg(error) });
     }
   }));
@@ -2988,7 +3131,7 @@ async function startServer() {
         const { stdout } = await execFilePromise(
           'grep',
           ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchRoot],
-          { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
+          { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
         );
         const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100)
           // R1 C-2: drop any match that landed in a secret file or in
@@ -3009,7 +3152,7 @@ async function startServer() {
   }));
 
   // Bash Execution — owner-only (R1 C-3).
-  app.post('/api/tools/bash', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/bash', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R1 C-3: an unrestricted shell as the server user nullifies every
       // file guard and all S18 isolation (one `cat` reads any pairing's
@@ -3021,7 +3164,7 @@ async function startServer() {
       }
       const command = strVal(bodyRecord(req).command);
       if (!command) return res.status(400).json({ error: 'command is required' });
-      const { stdout, stderr } = await execPromise(command, { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise(command, { cwd: process.cwd(), timeout: 120_000 });
       res.json({ stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stdout: strField(error, 'stdout'), stderr: strField(error, 'stderr') });
@@ -3081,6 +3224,38 @@ async function startServer() {
     entry.count += 1;
     return entry.count <= SEARCH_THROTTLE_MAX;
   }
+  // ERR-L7: the same lightweight per-pairing throttle for the heavy
+  // exec routes (bash / tsc / npm install / npm audit / claw / OmO /
+  // lazycodex / verify-build) — an accidental (or malicious) loop used
+  // to run unbounded shell work per pairing. 10/min is plenty for the
+  // human Tools-modal flows these routes serve; the agent's own turns
+  // run their tools in-process, not through these HTTP routes.
+  const execThrottle = new Map<string, { windowStart: number; count: number }>();
+  const EXEC_THROTTLE_MAX = 10;
+  const EXEC_THROTTLE_WINDOW_MS = 60_000;
+  function execRouteAllowed(req: Request): boolean {
+    const key = resolvePairingId(req) || req.ip || 'unknown';
+    const now = Date.now();
+    if (execThrottle.size > 1000) {
+      for (const [k, v] of execThrottle) {
+        if (now - v.windowStart > EXEC_THROTTLE_WINDOW_MS) execThrottle.delete(k);
+      }
+    }
+    const entry = execThrottle.get(key);
+    if (!entry || now - entry.windowStart > EXEC_THROTTLE_WINDOW_MS) {
+      execThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= EXEC_THROTTLE_MAX;
+  }
+  function execThrottleGuard(req: Request, res: Response, next: NextFunction): void {
+    if (!execRouteAllowed(req)) {
+      res.status(429).json({ error: 'Too many exec requests — please wait a minute and try again.' });
+      return;
+    }
+    next();
+  }
   app.post('/api/tools/web-search', toAsyncHandler(async (req, res) => {
     const query = strVal(bodyRecord(req).query);
     try {
@@ -3101,7 +3276,7 @@ async function startServer() {
       if (errMsg(error).includes('too long')) {
         return res.status(400).json({ error: errMsg(error) });
       }
-      console.error('Search error:', error);
+      console.error('Search error:', scrubKeyMaterial(errMsg(error)));
       res.status(500).json({
         error: "Search failed. You can use the direct link below.",
         searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
@@ -3137,8 +3312,28 @@ async function startServer() {
   // files never appear), and only the caller's readable files are read.
   app.post('/api/tools/analyze-project', toAsyncHandler(async (req, res) => {
     try {
-      const analysisType = bodyRecord(req).type;
+      const analysisBody = bodyRecord(req);
+      const analysisType = analysisBody.type;
       const owner = ownerKeyForPairing(resolvePairingId(req));
+      const requestedSessionId = strVal(analysisBody.sessionId);
+      let analyzeRoot = process.cwd();
+      if (requestedSessionId) {
+        if (!ensureSessionAccess(requestedSessionId, owner)) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
+        const safeSessionId = requestedSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const projectsRoot = path.resolve(process.cwd(), 'projects');
+        analyzeRoot = path.resolve(projectsRoot, safeSessionId);
+        if (!isPathInside(projectsRoot, analyzeRoot)) {
+          return res.status(400).json({ error: 'Invalid project id.' });
+        }
+        try {
+          const stat = await fs.stat(analyzeRoot);
+          if (!stat.isDirectory()) return res.json({ files: [], analysisType });
+        } catch {
+          return res.json({ files: [], analysisType });
+        }
+      }
       const getFilesRecursively = async (dir: string): Promise<string[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const files = await Promise.all(entries.map(async (entry) => {
@@ -3148,7 +3343,7 @@ async function startServer() {
         }));
         return files.flat();
       };
-      const allFiles = await getFilesRecursively(process.cwd());
+      const allFiles = await getFilesRecursively(analyzeRoot);
       const relevantFiles = allFiles
         .map((f) => path.relative(process.cwd(), f))
         .filter((rel) => (rel.endsWith('.html') || rel.endsWith('.tsx') || rel.endsWith('.ts') || rel.endsWith('.css'))
@@ -3184,7 +3379,7 @@ async function startServer() {
       if (readError) return res.json({ configured: false, error: readError });
       const token = resolved?.token;
       if (!token) return res.json({ configured: false });
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
       res.json({
         configured: true,
@@ -3207,7 +3402,7 @@ async function startServer() {
       }
       const token = strVal(bodyRecord(req).token);
       if (!token) return res.status(400).json({ error: 'Token is required' });
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
       res.json({
         valid: true,
@@ -3255,7 +3450,7 @@ async function startServer() {
       if (!rawRepo) return res.status(400).json({ error: 'Repository name is required.' });
       const commitMessage = (bodyCommitMessage || bodyMessage).trim() || 'Sync project from Nexus AI';
 
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
 
       const repoParts = rawRepo.split('/').filter(Boolean);
@@ -3291,32 +3486,32 @@ async function startServer() {
       // interpolated user.name / user.email / commitMessage / the token
       // remote URL into shell strings (only quotes escaped), so $(...) /
       // backticks in any of them executed as shell.
-      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd() }).catch(() => {});
+      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
       try {
-        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd() });
+        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd(), timeout: 60_000 });
       } catch {
-        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd() });
+        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd(), timeout: 60_000 });
       }
-      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd() });
-      await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd() });
+      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd(), timeout: 60_000 });
+      await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd(), timeout: 60_000 });
 
       // Stage files and commit — never projects/ (every pairing's built
       // sites) or public/generated/ (generated assets): a sync used to
       // force-push all of them into the caller's repo (A20-H39).
-      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd() });
+      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd(), timeout: 60_000 });
       // R1 L5: defence in depth — the same staged-secret check
       // git-commit does. .gitignore covers the secret files, but a
       // secret force-added to the index earlier (or a removed
       // .gitignore entry) would otherwise be staged and force-pushed.
       // Unstage + refuse instead of pushing.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
-        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd() }).catch(() => {});
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
         return res.status(400).json({ error: `Refusing to sync: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd() }).catch(() => { /* nothing to commit */ });
+      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd(), timeout: 60_000 }).catch(() => { /* nothing to commit */ });
 
       // Configure remote and push. A20-H39: the token NEVER persists in
       // .git/config (the old code embedded it in the remote URL, readable
@@ -3324,9 +3519,9 @@ async function startServer() {
       // through a one-shot credential helper fed from the child-process
       // env — the token travels in memory only, never in a file or argv.
       const remoteUrl = `https://github.com/${targetOwner}/${targetRepo}.git`;
-      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd() }).catch(() => {});
-      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd() });
-      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), env: { ...process.env, GIT_SYNC_TOKEN: token } });
+      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
+      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd(), timeout: 60_000 });
+      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), timeout: 120_000, env: { ...process.env, GIT_SYNC_TOKEN: token } });
 
       res.json({
         success: true,
@@ -3336,22 +3531,36 @@ async function startServer() {
         stderr
       });
     } catch (error: unknown) {
-      console.error('GitHub Sync Error:', error);
+      // ERR-M2: scrub — a GitHub error can embed a token.
+      console.error('GitHub Sync Error:', scrubKeyMaterial(errMsg(error)));
       res.status(500).json({ error: errMsg(error, 'Failed to sync to GitHub.') });
     }
   }));
 
   // Firebase Status (legacy shape, now sourced from the encrypted store —
   // projectId/authDomain only, never the API key)
-  app.get('/api/firebase/status', toAsyncHandler(async (_req, res) => {
+  // Similar-bugs M4: hasRules/hasSdk describe the CALLER'S session
+  // project (projects/<session>/firestore.rules and
+  // src/lib/firebase.ts there — the files addFirebaseToProject writes
+  // and deployFirebaseHosting deploys), never the repo root. Pass
+  // ?sessionId=<id>; without one there is no project to report on, so
+  // both are false instead of reporting on the site's own wiring.
+  app.get('/api/firebase/status', toAsyncHandler(async (req, res) => {
     try {
       const status = await getFirebaseStatus();
-      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
-      const libPath = path.resolve(process.cwd(), 'src/lib/firebase.ts');
+      const statusSessionId = queryStr(req.query.sessionId);
       let hasRules = false;
       let hasSdk = false;
-      try { await fs.access(rulesPath); hasRules = true; } catch { /* absent */ }
-      try { await fs.access(libPath); hasSdk = true; } catch { /* absent */ }
+      if (statusSessionId) {
+        if (!ensureSessionAccess(statusSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
+        const projectDir = sessionProjectDir(statusSessionId);
+        const rulesPath = path.join(projectDir, 'firestore.rules');
+        const libPath = path.join(projectDir, 'src', 'lib', 'firebase.ts');
+        try { await fs.access(rulesPath); hasRules = true; } catch { /* absent */ }
+        try { await fs.access(libPath); hasSdk = true; } catch { /* absent */ }
+      }
       res.json({
         configured: status.connected,
         config: status.connected ? { projectId: status.projectId, authDomain: status.authDomain, storageBucket: status.storageBucket } : null,
@@ -3497,10 +3706,33 @@ async function startServer() {
   }));
 
 
-  // Get firestore.rules
-  app.get('/api/firebase/rules', toAsyncHandler(async (_req, res) => {
+  // Get firestore.rules — Similar-bugs M4: reads the CALLER'S session
+  // project rules (projects/<session>/firestore.rules, via
+  // ?sessionId=<id>), never the repo-root file. Without a sessionId
+  // there is no project file to read, so the default template is
+  // returned (as before when the file was absent).
+  app.get('/api/firebase/rules', toAsyncHandler(async (req, res) => {
     try {
-      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+      const rulesSessionId = queryStr(req.query.sessionId);
+      if (!rulesSessionId) {
+        return res.json({
+          rules: `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+    match /{document=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}`
+        });
+      }
+      if (!ensureSessionAccess(rulesSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const rulesPath = path.join(sessionProjectDir(rulesSessionId), 'firestore.rules');
       const content = await fs.readFile(rulesPath, 'utf-8');
       res.json({ rules: content });
     } catch {
@@ -3521,14 +3753,25 @@ service cloud.firestore {
   }));
 
   // Save / Deploy firestore.rules — R2 S01 H-3: legacy-only (see
-  // /api/firebase/connect). Reading the rules stays open (GET above):
-  // it is a repo file with no key material, like the other repo sources.
+  // /api/firebase/connect). Reading the rules stays open to any pairing
+  // for its OWN project (GET above, session-scoped).
+  // Similar-bugs M4: writes the CALLER'S session project rules
+  // (projects/<session>/firestore.rules — the file the deploy reads),
+  // never the repo-root file. sessionId is required.
   app.post('/api/firebase/rules', toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
-      const rules = bodyRecord(req).rules;
+      const rulesBody = bodyRecord(req);
+      const rules = rulesBody.rules;
       if (typeof rules !== 'string' || !rules) return res.status(400).json({ error: 'Rules content is required' });
-      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+      const rulesSessionId = strVal(rulesBody.sessionId);
+      if (!rulesSessionId) return res.status(400).json({ error: 'sessionId is required — Firebase rules belong to a project.' });
+      if (!ensureSessionAccess(rulesSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const projectDir = sessionProjectDir(rulesSessionId);
+      const rulesPath = path.join(projectDir, 'firestore.rules');
+      await fs.mkdir(projectDir, { recursive: true });
       await fs.writeFile(rulesPath, rules, 'utf-8');
       res.json({ success: true, message: 'firestore.rules updated and validated!' });
     } catch (err: unknown) {
@@ -4091,18 +4334,30 @@ service cloud.firestore {
         try {
           r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now()))) });
         } catch (err: unknown) {
-          // Network/timeout failure — try the next key.
+          // Network/timeout failure — record it (60 s cooldown, like
+          // any other provider failure) and try the next key.
+          // SEC-M3: transcription used to be invisible to key accounting.
+          await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }).catch(() => { /* accounting must never fail the transcription */ });
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
           continue;
         }
         const j: unknown = await r.json().catch(() => null);
         if (r.ok) {
+          // SEC-M3: a transcription is a real Groq use — record it so
+          // the daily-budget gate and the Keys tab see voice traffic.
+          await recordKeySuccess('groq', groqKey).catch(() => { /* accounting must never fail the transcription */ });
           return res.json({
             text: isRecord(j) && typeof j.text === 'string' ? j.text : '',
             language: isRecord(j) && typeof j.language === 'string' ? j.language : 'bn',
           });
         }
-        const jErr = isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '';
+        // SEC-M3: the provider error text reaches the client verbatim
+        // below — scrub key-shaped material first (a provider 5xx can
+        // echo the key that was sent). recordKeyFailure also stores the
+        // failure (401 disables the key, 429 parks it) so a dead Groq
+        // key is not retried on every transcription call.
+        const jErr = scrubKeyMaterial(isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '');
+        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }).catch(() => { /* accounting must never fail the transcription */ });
         // 429 / 5xx: the key (or Groq) is throttled — try the next key.
         if (r.status === 429 || r.status >= 500) {
           lastError = { status: r.status, message: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` };
@@ -4115,8 +4370,8 @@ service cloud.firestore {
       if (Date.now() >= transcribeDeadline) {
         return res.status(502).json({ error: 'Groq Whisper timed out (30 s failover deadline).' });
       }
-      return res.status(lastError?.status === 429 ? 429 : 502).json({ error: lastError?.message || 'Groq Whisper failed on every configured key.' });
-    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+      return res.status(lastError?.status === 429 ? 429 : 502).json({ error: scrubKeyMaterial(lastError?.message || 'Groq Whisper failed on every configured key.') });
+    } catch (err: unknown) { res.status(500).json({ error: scrubKeyMaterial(errMsg(err)) }); }
   }));
 
   // ---- Voice reply (free Gemini TTS, Slice 1 of voice calling) -----------
@@ -4201,16 +4456,17 @@ service cloud.firestore {
   // List Directory
   app.post('/api/tools/list-dir', toAsyncHandler(async (req, res) => {
     try {
-      const dirPath = strVal(bodyRecord(req).dirPath, '.') || '.';
+      const body = bodyRecord(req);
+      const dirPath = strVal(body.dirPath, '.') || '.';
       // A20-H2: canonicalize before ANY check (see file-read) — a
       // symlinked dir must be judged as its target (data/ is refused).
-      const targetDir = canonicalizePath(path.resolve(process.cwd(), dirPath));
+      let targetDir = canonicalizePath(path.resolve(process.cwd(), dirPath));
       if (!isPathInside(process.cwd(), targetDir)) return res.status(403).json({ error: 'Access denied' });
       // S18 wave: the data/ directory holds every key/token store plus
       // chats and memory — its listing would enumerate per-pairing token
       // files and other pairings' session ids. Never list it (the model
       // has list_chats / list_projects / read_memory for those).
-      const relDir = path.relative(process.cwd(), targetDir);
+      let relDir = path.relative(process.cwd(), targetDir);
       if (relDir === 'data' || relDir.startsWith('data/')) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -4218,7 +4474,42 @@ service cloud.firestore {
       // /api/files/list — listing a foreign session dir is refused, and
       // listing projects/ itself only names the caller's own sessions.
       const listOwner = ownerKeyForPairing(resolvePairingId(req));
-      const relSlash = relDir.replace(/\\/g, '/');
+      let relSlash = relDir.replace(/\\/g, '/');
+      // Similar-bugs M1: the workspace root (dirPath '.') is owner-only
+      // — it used to enumerate the site's whole source tree to any
+      // pairing (the reconnaissance step for H5/H6). A non-owner caller
+      // that passes its sessionId gets that session's project dir
+      // instead; without one the root listing is refused. Any other
+      // repo-source dir (src/, server/, docs/, ...) is owner-only too.
+      if (relDir === '') {
+        if (isOwnerKey(listOwner)) {
+          // Owner: root listing as before.
+        } else {
+          const listSessionId = strVal(body.sessionId);
+          if (!listSessionId || !ensureSessionAccess(listSessionId, listOwner)) {
+            return res.status(403).json({ error: 'Access denied — listing the workspace root belongs to the owner; pass sessionId to list your project.' });
+          }
+          const safeListSessionId = listSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          targetDir = path.resolve(process.cwd(), 'projects', safeListSessionId);
+          relDir = `projects/${safeListSessionId}`;
+          relSlash = relDir;
+          try {
+            const listStat = await fs.stat(targetDir);
+            if (!listStat.isDirectory()) return res.json({ items: [] });
+          } catch {
+            return res.json({ items: [] });
+          }
+        }
+      } else if (relSlash !== 'projects' && !relSlash.startsWith('projects/') && !isOwnerKey(listOwner)) {
+        return res.status(403).json({ error: 'Access denied — only the owner browser may list files outside projects/' });
+      }
+      // Artifacts-explorer scope (2026-12-05): explorer listings are
+      // confined to projects/ — the workspace root ('.' / '') and every
+      // site directory are refused, so "সব ফাইল" can never list the
+      // site's own source. Non-explorer callers keep the existing rules.
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relSlash)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (relSlash.startsWith('projects/')) {
         const sessionId = relSlash.split('/')[1];
         if (sessionId && !ownerMatches(getSessionOwner(sessionId) ?? 'legacy', listOwner)) {
@@ -4307,7 +4598,7 @@ service cloud.firestore {
   // with @version); anything else is rejected before it reaches npm, so
   // `; rm -rf` / $(...) / flags like --ignore-scripts can never be smuggled
   // in. The old code interpolated it straight into a shell string.
-  app.post('/api/tools/install-package', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/install-package', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: an npm install runs the package's preinstall/install/
       // postinstall scripts as the server user — one call with a
@@ -4329,7 +4620,7 @@ service cloud.firestore {
         return res.status(400).json({ error: 'Invalid package name.' });
       }
       const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), packageName];
-      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd() });
+      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000 });
       res.json({ success: true, message: `Installed ${packageName}`, stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stderr: strField(error, 'stderr') });
@@ -4337,7 +4628,7 @@ service cloud.firestore {
   }));
 
   // Compile / Build Project
-  app.post('/api/tools/compile-project', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/compile-project', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: the fixed tsc binary still runs as the server user, and
       // a planted node_modules/.bin/tsc would execute instead — owner-
@@ -4346,7 +4637,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Compiling the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000 });
       res.json({ success: true, message: 'Compilation succeeded with 0 errors.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -4360,7 +4651,7 @@ service cloud.firestore {
   }));
 
   // Lint Project
-  app.post('/api/tools/lint-project', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/lint-project', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: this used to run `npm run lint`, i.e. the "lint" script
       // from package.json — and package.json was writable by any pairing
@@ -4372,7 +4663,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Linting the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000 });
       res.json({ success: true, message: 'Lint passed successfully.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -4386,19 +4677,23 @@ service cloud.firestore {
   }));
 
   // Restart Dev Server
+  // ERR-M7: this used to return a fake success ("refreshed and ready")
+  // while doing nothing — the production server never restarts itself,
+  // so the client believed a restart had happened. Answer honestly: a
+  // redeploy is required (same honest-501 pattern as geminiService's
+  // restart handling).
   app.post('/api/tools/restart-server', (_req, res) => {
-    try {
-      res.json({ success: true, message: 'Development server refreshed and ready.' });
-    } catch (error: unknown) {
-      res.status(500).json({ error: errMsg(error) });
-    }
+    res.status(501).json({
+      success: false,
+      error: 'Server restart is not available from the running server — redeploy the service (e.g. push to main and let Render rebuild) to pick up the new code.',
+    });
   });
 
   // Git Status
   app.post('/api/tools/git-status', toAsyncHandler(async (req, res) => {
     try {
-      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
-      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
+      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), timeout: 60_000 });
+      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), timeout: 60_000 });
       // R3 S01 M-1: git status is repo-wide — filter to the caller's own
       // paths so a pairing never learns another pairing's session ids or
       // changed files (the legacy owner sees the full output).
@@ -4427,7 +4722,7 @@ service cloud.firestore {
       // A20-M84: refuse to stage secret files — `git add .` would
       // otherwise stage .secrets.json.corrupt-*, *.pem, *.key,
       // google-services.json and friends (see .gitignore).
-      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const changed = statusOut.split('\n')
         .map((l) => l.slice(3).trim().replace(/^"(.+)"$/, '$1'))
         .filter(Boolean)
@@ -4436,17 +4731,17 @@ service cloud.firestore {
       if (secret.length > 0) {
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and must never be staged: ${secret.join(', ')}` });
       }
-      await execFilePromise('git', ['add', '.'], { cwd: process.cwd() });
+      await execFilePromise('git', ['add', '.'], { cwd: process.cwd(), timeout: 60_000 });
       // Defence in depth: verify nothing secret actually landed in the
       // index (e.g. a force-add elsewhere) — unstage it and refuse.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
-        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd() }).catch(() => {});
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      const { stdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd() }).catch((e: unknown) => ({ stdout: strField(e, 'stdout') || 'Nothing to commit' }));
+      const { stdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd(), timeout: 60_000 }).catch((e: unknown) => ({ stdout: strField(e, 'stdout') || 'Nothing to commit' }));
       res.json({ success: true, stdout: stdout.trim() });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -4456,7 +4751,7 @@ service cloud.firestore {
   // Git Diff
   app.post('/api/tools/git-diff', toAsyncHandler(async (req, res) => {
     try {
-      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
+      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), timeout: 60_000 });
       // R3 S01 M-1: git diff is repo-wide — drop file sections that belong
       // to another pairing's session project (the legacy owner sees the
       // full diff).
@@ -4575,12 +4870,12 @@ service cloud.firestore {
   // Scan Security Vulnerabilities — R1 M3: owner-only like
   // compile-project (it runs `npm audit` as the server user, and a
   // looped call spawns unbounded npm processes on a 512 MB instance).
-  app.post('/api/tools/scan-vulnerabilities', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/scan-vulnerabilities', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Scanning for vulnerabilities belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd(), timeout: 120_000 });
       res.json({ report: stdout || stderr || 'No vulnerabilities found.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -4698,6 +4993,10 @@ service cloud.firestore {
       // or any key material — data/ is hidden entirely, secret files
       // are never named, and projects/ shows only the caller's own
       // session directories (unclaimed dirs belong to the owner).
+      // Similar-bugs M1: the workspace-root tree itself is owner-only.
+      // A non-owner caller that passes ?sessionId=<id> gets that one
+      // session's project tree instead; without one the listing is
+      // refused rather than enumerating the site's source tree.
       const owner = ownerKeyForPairing(resolvePairingId(req));
       const getFiles = async (dir: string): Promise<FileTreeNode[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -4721,6 +5020,27 @@ service cloud.firestore {
         }));
         return files.filter((f): f is FileTreeNode => f !== null);
       };
+      if (!isOwnerKey(owner)) {
+        const treeSessionId = queryStr(req.query.sessionId);
+        if (!treeSessionId) {
+          return res.status(403).json({ error: 'Access denied — the workspace file listing belongs to the owner; pass ?sessionId=... to list your project.' });
+        }
+        if (!ensureSessionAccess(treeSessionId, owner)) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
+        const safeTreeSessionId = treeSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const treeProjectDir = path.resolve(process.cwd(), 'projects', safeTreeSessionId);
+        try {
+          const treeStat = await fs.stat(treeProjectDir);
+          if (!treeStat.isDirectory()) {
+            return res.status(404).json({ error: 'Project not found.' });
+          }
+        } catch {
+          return res.status(404).json({ error: 'Project not found.' });
+        }
+        const children = await getFiles(treeProjectDir);
+        return res.json([{ name: safeTreeSessionId, path: `projects/${safeTreeSessionId}`, type: 'directory', children }]);
+      }
       const fileTree = await getFiles(process.cwd());
       res.json(fileTree);
     } catch (error: unknown) {
@@ -4761,7 +5081,7 @@ service cloud.firestore {
   // Code Execution Sandbox endpoint — owner-only (R1 C-3, same hole as
   // /api/tools/bash in a different shape: the snippet runs as a real
   // node/python/bash process with full filesystem access).
-  app.post('/api/tools/sandbox', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/sandbox', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Code execution is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
@@ -4783,7 +5103,7 @@ service cloud.firestore {
   // projects/<session>/index.html). A foreign project file is refused
   // here with a 403 before runDebugErrorAnalysis ever sees it (which
   // also guards the same path when the owner is threaded through).
-  app.post('/api/tools/debug-analyze', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/debug-analyze', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const errorMessage = typeof body.errorMessage === 'string' ? body.errorMessage : undefined;
@@ -4791,7 +5111,16 @@ service cloud.firestore {
       const targetFile = typeof body.targetFile === 'string' ? body.targetFile : undefined;
       const filePath = typeof body.filePath === 'string' ? body.filePath : undefined;
       const target = targetFile || filePath;
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
       const owner = ownerKeyForPairing(resolvePairingId(req));
+      // Audit #6 (H3 incomplete): the route never threaded a sessionId,
+      // so the owner debugging via ToolsModal got the repo-root tsc
+      // verdict. Accept sessionId, refuse a foreign session, and pass
+      // it through so runDebugErrorAnalysis type-checks (and previews)
+      // inside the caller's session project.
+      if (sessionId && !ensureSessionAccess(sessionId, owner)) {
+        return res.status(403).json({ error: 'Access denied — this project belongs to another browser.' });
+      }
       if (target) {
         const abs = path.resolve(process.cwd(), target);
         const rel = path.relative(process.cwd(), abs);
@@ -4799,7 +5128,7 @@ service cloud.firestore {
           return res.status(403).json({ error: 'Access denied — this file belongs to another browser.' });
         }
       }
-      const result = await runDebugErrorAnalysis(errorMessage || errorLog, target, owner);
+      const result = await runDebugErrorAnalysis(errorMessage || errorLog, target, owner, { sessionId });
       res.json(result);
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -4827,8 +5156,8 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   });
-  app.get('/api/tools/claw-doctor', clawDoctorHandler);
-  app.post('/api/tools/claw-doctor', clawDoctorHandler);
+  app.get('/api/tools/claw-doctor', execThrottleGuard, clawDoctorHandler);
+  app.post('/api/tools/claw-doctor', execThrottleGuard, clawDoctorHandler);
 
   // Claw Status: Harness runtime state & metrics (GET only)
   app.get('/api/tools/claw-status', toAsyncHandler(async (_req, res) => {
@@ -4852,11 +5181,11 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   };
-  app.get('/api/tools/claw-acp', clawAcpHandler);
-  app.post('/api/tools/claw-acp', clawAcpHandler);
+  app.get('/api/tools/claw-acp', execThrottleGuard, clawAcpHandler);
+  app.post('/api/tools/claw-acp', execThrottleGuard, clawAcpHandler);
 
   // Claw Prompt: Direct task execution harness
-  app.post('/api/tools/claw-prompt', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/claw-prompt', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const prompt = strVal(body.prompt);
@@ -4875,7 +5204,7 @@ service cloud.firestore {
   // (600 max tokens, 30 s timeout) with no throttle, so a looped call
   // burns shared quota; the sibling LLM/compute routes are owner-gated
   // for the same reason.
-  app.post('/api/tools/omo-coordinate', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/omo-coordinate', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Running multi-agent coordination belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
@@ -4895,7 +5224,7 @@ service cloud.firestore {
   }));
 
   // OmX (oh-my-codex): Structured Execution Protocol
-  app.post('/api/tools/omx-protocol', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/omx-protocol', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const goal = strVal(body.goal);
@@ -4922,13 +5251,13 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   };
-  app.get('/api/tools/clawhip', clawHipHandler);
-  app.post('/api/tools/clawhip', clawHipHandler);
+  app.get('/api/tools/clawhip', execThrottleGuard, clawHipHandler);
+  app.post('/api/tools/clawhip', execThrottleGuard, clawHipHandler);
 
   // Gajae-Code / LazyCodex: Autonomous Task Runner with compiler verification
   // R1 M3: owner-only like compile-project — it runs `npx tsc --noEmit`
   // as the server user, with no throttle.
-  app.post('/api/tools/lazycodex', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/lazycodex', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Running LazyCodex belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
@@ -4961,7 +5290,7 @@ service cloud.firestore {
   });
 
   // Dual verification: compile + lint
-  app.post('/api/tools/verify-build', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/verify-build', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: this used to run `npm run build`, i.e. the "build" script
       // from package.json — writable by any pairing through file-write,
@@ -4974,8 +5303,8 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Verifying the build is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
-      const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd() });
+      const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 180_000 });
+      const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd(), timeout: 300_000 });
       res.json({ success: true, lintOutput: lintOut.trim() || 'No TypeScript errors', buildOutput: buildOut.trim() });
     } catch (error: unknown) {
       res.status(500).json({
@@ -5118,7 +5447,7 @@ service cloud.firestore {
   // D11: final error middleware — logs the error and returns JSON for
   // /api/* (instead of Express's default HTML error page).
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    console.error('[api-error]', req.method, req.path, err);
+    console.error('[api-error]', req.method, req.path, scrubKeyMaterial(errMsg(err)));
     if (res.headersSent) { next(err); return; }
     // R2 obs-1: body-parser errors carry their own status (413 entity
     // too large, 400 malformed JSON) — the old code answered 500 for
@@ -5184,24 +5513,52 @@ service cloud.firestore {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[shutdown] ${signal} received — stopping...`);
+    // ERR-M1: arm the forced-exit timer FIRST — a hung cleanup used to
+    // block shutdown forever, because the timer was only armed after
+    // the two awaits below. Each cleanup is also raced against the
+    // grace period so a stuck flush cannot outlive it.
+    const forcedExit = setTimeout(() => {
+      console.error('[shutdown] Forced exit after 10 s grace.');
+      process.exit(0);
+    }, 10000);
+    forcedExit.unref();
+    const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | undefined> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => {
+              console.error(`[shutdown] ${label} timed out — continuing shutdown.`);
+              resolve(undefined);
+            }, 8000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
     try {
-      await closeAllVoiceLiveSessions();
+      await withTimeout(closeAllVoiceLiveSessions(), 'close voice live sessions');
     } catch (e) {
       console.error('[shutdown] Failed to close voice live sessions:', e);
     }
     try {
-      await flushStoreSave();
+      await withTimeout(flushStoreSave(), 'flush nexus store');
     } catch (e) {
       console.error('[shutdown] Failed to flush nexus store:', e);
+    }
+    // MEM-L6: flush the persisted usage ledger too, or the last turns'
+    // usage never reaches disk on a clean shutdown.
+    try {
+      await withTimeout(flushPersistedUsage(), 'flush persisted usage');
+    } catch (e) {
+      console.error('[shutdown] Failed to flush persisted usage:', e);
     }
     httpServer.close(() => {
       console.log('[shutdown] HTTP server closed.');
       process.exit(0);
     });
-    setTimeout(() => {
-      console.error('[shutdown] Forced exit after 10 s grace.');
-      process.exit(0);
-    }, 10000).unref();
   };
   process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
@@ -5244,13 +5601,20 @@ service cloud.firestore {
     });
 }
 
-// D8: never let an unhandled rejection / uncaught exception die silently
-// (and never crash the process without a log line explaining why).
+// D8: never let an unhandled rejection / uncaught exception die silently.
+// ERR-M5: log first, then exit(1) — a process that keeps serving after a
+// fatal process error is in an unknown state (a half-dead server that
+// still accepts turns is worse than a clean restart).
 process.on('unhandledRejection', (reason) => {
-  console.error('[unhandledRejection]', reason);
+  // ERR-M2 + ERR-M5: scrub the reason, then exit — a process that
+  // keeps serving after an unhandled rejection is in an unknown state.
+  console.error('[unhandledRejection]', scrubKeyMaterial(errMsg(reason)));
+  process.exit(1);
 });
 process.on('uncaughtException', (err) => {
-  console.error('[uncaughtException]', err);
+  // ERR-M2 + ERR-M5: scrub, then exit — same unknown-state rule.
+  console.error('[uncaughtException]', scrubKeyMaterial(errMsg(err)));
+  process.exit(1);
 });
 
 // Phase 4A: only boot the HTTP server when this file is the entry point
@@ -5262,7 +5626,7 @@ const isMainModule = Boolean(process.argv[1])
   && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMainModule) {
   startServer().catch((err: unknown) => {
-    console.error('[startup] Fatal server error:', err);
+    console.error('[startup] Fatal server error:', scrubKeyMaterial(errMsg(err)));
     process.exit(1);
   });
 }
