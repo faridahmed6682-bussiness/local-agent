@@ -2379,23 +2379,36 @@ async function startServer() {
   // Secrets: Test an API key connectivity — R2 S01 M-3: this was a
   // key-validity oracle for any pairing (submit any candidate key, learn
   // live whether it is valid — and a successful test re-enables a
-  // disabled pool key). Legacy-only now: the owner can still test a new
-  // key here before saving, and every pairing's save flow (POST
-  // /api/secrets, POST /api/router/keys) already verifies new keys and
-  // reports the result — so no pairing loses the ability to check its own
-  // key, only the free-standing oracle goes away.
+  // disabled pool key). Gate (2026-12-06 fix): the legacy owner OR an
+  // admin-signed-in user WITH a pairing id — all three of (a) a non-null
+  // pairing id, (b) a stored identity for that pairing, (c) that
+  // identity's role is 'admin'. Anonymous callers get the 403 below, and
+  // so does any signed-in non-admin account: a cookie-less visitor must
+  // never inherit the identity stored in the legacy (null-pairing) slot,
+  // and a signed-in account must never be able to probe arbitrary keys.
+  // Every pairing's save flow (POST /api/secrets, POST /api/router/keys)
+  // already verifies new keys and reports the result — so no pairing
+  // loses the ability to check its own key, only the free-standing
+  // oracle goes away.
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
-      // Google sign-in (2026-12-06): a signed-in user may test their own
-      // keys. The legacy-owner gate predates per-login pools and blocks
-      // every signed-in user from the Test button. The uid is resolved
-      // server-side from the pairing's stored identity (never from the
-      // body); the live call uses only the key the caller submitted, and
-      // a successful non-draft test re-enables only keys in the caller's
-      // own pool (reenableIfDisabled is namespaced by ownerUid). Draft
-      // tests never re-enable. Anonymous callers still get the 403.
-      const googleSub = await googleSubForRequest(req);
-      if (!isOwnerRequest(req) && !googleSub) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
+      // Google sign-in (2026-12-06): an admin-signed-in user may test
+      // their own keys. The legacy-owner gate predates per-login pools
+      // and blocks every signed-in user from the Test button. The
+      // identity is resolved server-side from THIS request's pairing id
+      // only — never from the legacy (null-pairing) slot and never from
+      // the body — so a cookie-less visitor cannot inherit whoever
+      // signed in last, and a signed-in non-admin account cannot use
+      // this route as a key-validity oracle. The role is derived
+      // server-side from the identity's email (isAdmin). The live call
+      // uses only the key the caller submitted, and a successful
+      // non-draft test re-enables only keys in the caller's own pool
+      // (reenableIfDisabled is namespaced by ownerUid). Draft tests
+      // never re-enable. Anonymous callers still get the 403.
+      const pairingId = resolvePairingId(req);
+      const identity = pairingId ? await getGoogleIdentity(pairingId) : null;
+      const googleSub = identity ? identity.uid : null;
+      if (!isOwnerRequest(req) && !(identity && identity.role === 'admin')) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
       const provider = strVal(body.provider);
       const apiKey = strVal(body.apiKey);
