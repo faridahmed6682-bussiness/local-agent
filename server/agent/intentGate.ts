@@ -469,7 +469,7 @@ export async function classifyWithDecision(prompt: string, ownerKey?: string): P
 /** One fast-model classification call (chat chain, ~10 tokens out). Only used
  * when the local check is unclear. Any failure -> 'task' (safe default: run
  * the loop rather than refuse a task). */
-export async function classifyWithFastModel(prompt: string, ownerKey?: string): Promise<'casual' | 'task'> {
+export async function classifyWithFastModel(prompt: string, ownerKey?: string, googleSub?: string | null): Promise<'casual' | 'task'> {
   // Decision-1 fast path first (see classifyWithDecision): on any failure
   // it returns null and the cheap-model classifier below runs exactly as
   // before — the Decision path can never change the outcome, only skip
@@ -487,6 +487,10 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string): 
       timeoutMs: 15000,
       // R1 M2: same owner scoping as the Decision call above.
       ownerKey,
+      // 2026-12-06: the router draws the caller's Firestore pool keys
+      // only when the uid is threaded through; without it the pool is
+      // invisible and the gate throws NO_PROVIDER_KEYS.
+      googleSub: googleSub ?? undefined,
     });
     const first = (text || '').trim().toLowerCase();
     if (first.startsWith('casual')) return 'casual';
@@ -502,10 +506,10 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string): 
  * cheap-model fallback) — without it every unclear turn spent a
  * Decision call on the unfiltered pool's first key(s), which may
  * belong to another pairing (R1 M2 residual). */
-export async function decideIntent(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState, ownerKey?: string): Promise<'casual' | 'task'> {
+export async function decideIntent(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState, ownerKey?: string, googleSub?: string | null): Promise<'casual' | 'task'> {
   const local = classifyIntentLocal(prompt, history, state);
   if (local !== 'unclear') return local;
-  return classifyWithFastModel(prompt, ownerKey);
+  return classifyWithFastModel(prompt, ownerKey, googleSub);
 }
 
 /** Casual-turn rule appended after the persona base prompt: plain chat,

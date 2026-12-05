@@ -2481,6 +2481,9 @@ export async function executeToolWithLiveEvents(
       isCancelled: () => isTurnCancelledFor(execCtx),
       usageLedger: execCtx.usageLedger,
       coderEngine: execCtx.coderEngine,
+      // 2026-12-06: the coders' router calls draw the caller's own
+      // Firestore pool keys only when the uid is threaded through.
+      googleSub: execCtx.googleSub ?? null,
     });
     if (pb && pb.ran && !pb.cancelled) {
       const summary = {
@@ -8144,7 +8147,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   if (!isConversationalPrompt && !browserWork && !req.resumeFromRestart) {
     // R2 N4: thread the caller's owner key — the Decision 1 call inside
     // decideIntent must draw the caller's own keys, not the pool's.
-    const intent = await decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey);
+    // 2026-12-06: also thread the Firebase uid — without it the router
+    // sees only env + JSON keys and throws NO_PROVIDER_KEYS.
+    const intent = await decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey, turnGoogleSub);
     isConversationalPrompt = intent === 'casual';
   }
 
@@ -8837,6 +8842,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // C4 (2026-12-02): whose GitHub token this turn's agent tools
           // use — from the chat request's pairing cookie (null = legacy).
           pairingId: req.pairingId ?? null,
+          // 2026-12-06: the signed-in account's Firebase uid, resolved
+          // once per turn (turnGoogleSub). The OmO planner + parallel
+          // coders forward it so the router draws the caller's own
+          // Firestore pool keys. Null = signed out (fail-closed).
+          googleSub: turnGoogleSub ?? null,
           // S4 visual QA: the request origin resolves the public preview
           // URL for the remote browser worker's screenshot.
           origin: req.origin,

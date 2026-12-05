@@ -96,6 +96,12 @@ export interface AntigravityCoderDeps {
    * UNFILTERED pool — another pairing's key, held up to the 10-minute
    * Antigravity timeout. Threaded by runParallelCoders. */
   ownerKey?: string;
+  /** 2026-12-06: the acting account's Firebase uid — the default
+   * listGeminiKeys passes it to listRouterKeys so the pool is the
+   * caller's own Firestore pool. Without it the pool is invisible and
+   * the Antigravity coder leases nothing. Threaded by
+   * runParallelCoders. Null = signed out (fail-closed). */
+  googleSub?: string | null;
   /** Injectable lease (defaults to the real keyState lease). */
   leaseKeyFn?: (apiKey: string, holder: string) => Promise<boolean>;
   /** Injectable release (defaults to the real keyState release). */
@@ -186,7 +192,7 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
   const budgetTokens = deps.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
   const listGeminiKeys =
     deps.listGeminiKeys ??
-    ((holder: string, ownerKey?: string) => listRouterKeys("gemini", { leaseHolder: holder, ownerKey }));
+    ((holder: string, ownerKey?: string) => listRouterKeys("gemini", { leaseHolder: holder, ownerKey, googleSub: deps.googleSub ?? undefined }));
   const leaseKeyFn =
     deps.leaseKeyFn ??
     ((apiKey: string, holder: string) => leaseKey("gemini", apiKey, holder));

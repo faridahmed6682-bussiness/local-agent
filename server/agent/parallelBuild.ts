@@ -447,8 +447,9 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  * Gemini-only. An unlabeled key is its own unit
  * (`key:<fingerprint>`), so unlabeled keys never block each other.
  */
-export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string): Promise<RouterKey[]> {
-  const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
+export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string, googleSub?: string | null): Promise<RouterKey[]> {
+  const googleSubOpt = googleSub ?? undefined;
+  const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch(() => [] as RouterKey[]);
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
   const usedGroups = new Set<string>();
@@ -475,7 +476,7 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   const fallbackProviders: RouterProvider[] = ['groq', 'openrouter'];
   for (const provider of fallbackProviders) {
     if (assigned.length >= partCount) break;
-    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
+    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch(() => [] as RouterKey[]);
     if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
     while (assigned.length < partCount) {
       const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups);
@@ -565,6 +566,12 @@ export type CoderFn = (opts: {
    * draw only the caller's own keys (+ shared env keys). Custom
    * coderFns may ignore it; defaultCoderFn forwards it to chatOnce. */
   ownerKey?: string;
+  /** 2026-12-06: the acting account's Firebase uid — the coder's
+   * router calls draw the caller's own Firestore pool keys only when
+   * it is threaded through (listRouterKeys reads the pool only when
+   * googleSub is set). Null = signed out (fail-closed). Custom
+   * coderFns may ignore it; defaultCoderFn forwards it to chatOnce. */
+  googleSub?: string | null;
   maxTokens: number;
   timeoutMs: number;
 }) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
@@ -596,6 +603,7 @@ const defaultCoderFn: CoderFn = (opts) =>
     pinKeyFingerprint: opts.pinKeyFingerprint,
     leaseHolder: opts.leaseHolder,
     ownerKey: opts.ownerKey,
+    googleSub: opts.googleSub,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
   });
@@ -693,6 +701,9 @@ export async function assignSpareKeys(
   holder: string,
   ownerKey?: string,
   excludeGroups: Set<string> = new Set(),
+  // 2026-12-06: the caller's Firebase uid — without it listRouterKeys
+  // never reads the Firestore pool and spares are always empty.
+  googleSub?: string | null,
 ): Promise<RouterKey[]> {
   const spares: RouterKey[] = [];
   const pickedIds = new Set<string>(excludeIds);
@@ -701,7 +712,7 @@ export async function assignSpareKeys(
 
   for (const provider of providers) {
     if (spares.length >= count) break;
-    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
+    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSub ?? undefined }).catch(() => [] as RouterKey[]);
     while (spares.length < count) {
       const freshBoth: RouterKey[] = [];
       const freshFromFailed: RouterKey[] = [];
@@ -1031,6 +1042,11 @@ export async function runParallelCoders(opts: {
    * runParallelCoders releases every lease it holds under this holder in
    * a finally, so a throw or a stop can never leave a key leased. */
   leaseHolder?: string;
+  /** 2026-12-06: the acting account's Firebase uid — threaded from
+   * tryRunParallelBuild (or execCtx.googleSub). Every key selection and
+   * coder call below draws the caller's own Firestore pool keys only
+   * when it is set; null = signed out (fail-closed). */
+  googleSub?: string | null;
   /** Spare keys for the one-retry pass (a different key per failed
    * coder). When absent, runParallelCoders assigns them lazily with
    * assignSpareKeys only when a retry is actually needed. Tests pass
@@ -1062,6 +1078,10 @@ export async function runParallelCoders(opts: {
   // R1 M2: the run's owner — every key selection and coder call below
   // draws only this pairing's keys (+ shared env keys).
   const runOwnerKey = ownerKeyForPairing(opts.execCtx.pairingId ?? null);
+  // 2026-12-06: the run's Firebase uid — every key selection and coder
+  // call below draws the caller's own Firestore pool keys only when it
+  // is set (listRouterKeys reads the pool only when googleSub is set).
+  const runGoogleSub = opts.googleSub ?? opts.execCtx.googleSub ?? null;
   const leasedKeys: RouterKey[] = [];
   for (const key of keys) {
     const leased = await leaseKey(key.provider, key.key, leaseHolder).catch(() => false);
@@ -1075,7 +1095,7 @@ export async function runParallelCoders(opts: {
       // pinned key failed (R1 M2 residual). The per-part call below
       // also passes ownerKey in opts; the construction-time value is
       // the one the adapter's key list uses.
-      (opts.coderEngine === 'antigravity' ? antigravityCoderFn({ ownerKey: runOwnerKey }) : defaultCoderFn);
+      (opts.coderEngine === 'antigravity' ? antigravityCoderFn({ ownerKey: runOwnerKey, googleSub: runGoogleSub }) : defaultCoderFn);
     // The retry below always runs on the cheap CHAT chain
     // (retryCoderFn), never a second Antigravity interaction — even
     // when the first attempt ran on Antigravity, the fallback is the
@@ -1132,6 +1152,7 @@ export async function runParallelCoders(opts: {
           pinKeyFingerprint: keyFingerprint(keys[i].key),
           leaseHolder,
           ownerKey: runOwnerKey,
+          googleSub: runGoogleSub,
           // H13: the cap scales with part size — a flat 8000 truncated
           // any part over ~2 files deterministically.
           maxTokens: parallelCoderMaxTokensForPart(part.files.length),
@@ -1480,6 +1501,7 @@ export async function runParallelCoders(opts: {
         leaseHolder,
         runOwnerKey,
         new Set(keys.map((k) => routerKeyGroup(k))),
+        runGoogleSub,
       );
       for (const sk of spareKeys) if (sk) leasedKeys.push(sk);
       failedIdx.forEach((i, p) => {
@@ -1537,6 +1559,7 @@ export async function runParallelCoders(opts: {
             pinKeyFingerprint: spare ? keyFingerprint(spare.key) : undefined,
             leaseHolder,
             ownerKey: runOwnerKey,
+            googleSub: runGoogleSub,
             maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
           });
@@ -1741,6 +1764,11 @@ export async function tryRunParallelBuild(opts: {
   /** Coder engine for the first attempt ('chat' default) — threaded
    * into runParallelCoders; the retry stays on the cheap chat chain. */
   coderEngine?: CoderEngine;
+  /** 2026-12-06: the acting account's Firebase uid — threaded into
+   * key assignment + runParallelCoders so the coders draw the caller's
+   * own Firestore pool keys. Falls back to execCtx.googleSub when
+   * absent; null = signed out (fail-closed). */
+  googleSub?: string | null;
   usageLedger?: TurnUsage;
 }): Promise<ParallelBuildResult | null> {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
@@ -1750,7 +1778,9 @@ export async function tryRunParallelBuild(opts: {
   // under it, runParallelCoders releases under it in its finally.
   const leaseHolder = parallelBuildLeaseHolder(opts.sessionId);
   // R1 M2: assign only the queuing pairing's keys (+ shared env keys).
-  const keys = await assignDistinctKeys(parts.length, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null));
+  // 2026-12-06: without the uid the pool is invisible to the coders.
+  const runGoogleSub = opts.googleSub ?? opts.execCtx.googleSub ?? null;
+  const keys = await assignDistinctKeys(parts.length, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null), runGoogleSub);
   if (keys.length < 2) {
     // A run that never starts must not hold leases until the TTL.
     await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));
@@ -1783,6 +1813,7 @@ export async function tryRunParallelBuild(opts: {
     coderEngine: opts.coderEngine,
     usageLedger: opts.usageLedger ?? opts.execCtx.usageLedger,
     leaseHolder,
+    googleSub: runGoogleSub,
   });
   if (result.ran && !result.cancelled) {
     markParallelBuildDone(opts.sessionId);

@@ -55,6 +55,13 @@ export interface ToolExecutionContext {
    * token with it — without it every agent GitHub action runs as the
    * owner's legacy token. Set by the orchestrator from the chat request. */
   pairingId?: string | null;
+  /** Google sign-in (2026-12-06): the acting account's verified Firebase
+   * uid (historically named `googleSub`). Set by the orchestrator from
+   * the turn's pairing identity; the OmO planner + parallel coders
+   * forward it to the embedded router so their key selection draws the
+   * caller's own Firestore pool keys (+ shared env keys). Null = signed
+   * out — pool keys stay invisible (fail-closed), never another user's. */
+  googleSub?: string | null;
   /** Page origin the user is on (sent by the frontend with the chat
    * request) — S4 visual QA resolves the live-preview screenshot URL
    * against it, since the remote browser worker cannot load a relative
@@ -2875,6 +2882,9 @@ export async function runOmoCoordinate(
       // R1 M2: the planner runs on the calling pairing's own keys (+
       // shared env keys), like every other turn-scoped router call.
       ownerKey: modelToolOwnerKey(execCtx),
+      // 2026-12-06: without googleSub the router sees only env + JSON
+      // keys (both empty after env removal) and throws NO_PROVIDER_KEYS.
+      googleSub: execCtx?.googleSub ?? undefined,
     });
     planText = text.trim() || null;
     if (planText) console.log(`[OmO] planner call used cheap model ${model} (max_tokens=${String(OMO_PLAN_MAX_TOKENS)})`);
