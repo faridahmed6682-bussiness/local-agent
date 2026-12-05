@@ -1202,12 +1202,21 @@ export async function runParallelCoders(opts: {
       // antigravity + the first key). Attempt 1 keeps the assigned
       // engine/key as before. Only provider/id are ever emitted — never
       // key values.
+      // R-L1: the retry ALWAYS runs the chat chain, so attempt 2 is
+      // 'chat' unconditionally — the old `retryKey ? 'chat' : ...`
+      // fell back to the first attempt's engine whenever no retry key
+      // was recorded. And when no retry key IS recorded (no spare
+      // existed, and the production chat retry returns no keyId), the
+      // retry ran unpinned — say so, never assert the first attempt's
+      // key for a retry that ran under different pinning.
       const retryKey = attempt > 1 ? retryKeyByPart.get(i) : undefined;
-      const engine = retryKey ? 'chat' : (opts.coderEngine ?? 'chat');
-      const key = retryKey ?? keys[i];
+      const engine = attempt > 1 ? 'chat' : (opts.coderEngine ?? 'chat');
+      const keyLabel = attempt > 1
+        ? (retryKey ? `${retryKey.provider}/${retryKey.id}` : 'unpinned')
+        : `${keys[i].provider}/${keys[i].id}`;
       const lines = [
         `wrote ${String(writtenTotal)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`,
-        `Engine: ${engine} · Assigned key: ${key.provider}/${key.id}`,
+        `Engine: ${engine} · Assigned key: ${keyLabel}`,
       ];
       if (failed.length > 0) {
         lines.push(`Failed: ${failed.map((f) => `${f} (${states.get(f)?.error ?? 'write failed'})`).join('; ')}`);

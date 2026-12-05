@@ -121,9 +121,12 @@ check('server: coder steps carry the per-file detail and output on the stable id
   assertPresent(PARALLEL, 'detail: renderFileDetail(i),', 'parallelBuild.ts');
   // L1: the completion line is rendered per attempt — attempt 2 names
   // the retry's engine/key (chat + spare key), never the first
-  // attempt's.
+  // attempt's. R-L1: attempt 2 is unconditionally 'chat', and a retry
+  // with no recorded key is honestly 'unpinned', never the first key.
   assertPresent(PARALLEL, 'const retryKey = attempt > 1 ? retryKeyByPart.get(i) : undefined;', 'parallelBuild.ts');
-  assertPresent(PARALLEL, "Engine: ${engine} · Assigned key: ${key.provider}/${key.id}", 'parallelBuild.ts');
+  assertPresent(PARALLEL, "const engine = attempt > 1 ? 'chat' : (opts.coderEngine ?? 'chat');", 'parallelBuild.ts');
+  assertPresent(PARALLEL, 'Engine: ${engine} · Assigned key: ${keyLabel}', 'parallelBuild.ts');
+  assertPresent(PARALLEL, "'unpinned'", 'parallelBuild.ts');
   assertPresent(PARALLEL, 'Missing (not produced by the coder):', 'parallelBuild.ts');
 });
 

@@ -72,7 +72,7 @@ function check(name: string, fn: () => void): void {
   console.log(`ok - ${name}`);
 }
 
-async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void; parts?: typeof PARTS; planText?: string; isCancelled?: () => boolean } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
+async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void; parts?: typeof PARTS; planText?: string; isCancelled?: () => boolean; spareKeys?: Array<ReturnType<typeof fakeKey>> } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'show-details-parallel-coder-'));
   process.chdir(tmpDir);
   opts.setup?.();
@@ -93,7 +93,7 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
     planText,
     parts,
     keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'groq')],
-    spareKeys: [fakeKey('spare-key-1', 'groq'), fakeKey('spare-key-2', 'openrouter')],
+    spareKeys: opts.spareKeys ?? [fakeKey('spare-key-1', 'groq'), fakeKey('spare-key-2', 'openrouter')],
     sessionId,
     execCtx: {
       sessionId,
@@ -351,6 +351,34 @@ const lineFor = (s: Step, file: string): string | undefined =>
   // attempt 1's, not the retry's.
   assert.ok(cancelled.output?.includes('Engine: chat · Assigned key: gemini/test-key-1'), `cancelled output must carry the first attempt's engine/key line, got: ${cancelled.output}`);
   assert.strictEqual(result.parts[0].status, 'failed');
+  assert.strictEqual(result.parts[0].retried, true);
+}
+
+// --- I. R-L1: Antigravity first attempt, retry with NO spare + no-keyId coder — honest chat/unpinned line ---
+{
+  const { steps, result } = await runScenario(
+    'I: antigravity first attempt, unpinned retry names chat + unpinned key',
+    (partIndex, callNo) => (callNo === 1 ? '' : strictFor(PARTS[partIndex].files)),
+    { sessionId: 'show-details-i', coderEngine: 'antigravity', spareKeys: [] },
+  );
+  const coder0 = stepsForCoder(steps, 0);
+  // Attempt 1 wrote nothing — its own completion line names the first
+  // attempt's engine/key (antigravity + test-key-1).
+  const firstCompletion = coder0.find((s) => s.label.includes('wrote nothing'));
+  assert.ok(firstCompletion, 'a wrote-nothing step must be emitted for the empty first attempt');
+  assert.ok(firstCompletion.output?.includes('Engine: antigravity · Assigned key: gemini/test-key-1'), `first-attempt completion must name antigravity + first key, got: ${firstCompletion.output}`);
+  // The retry wrote the files — but no spare existed and the test
+  // coderFn (like production chatOnce) reports no keyId, so the retry
+  // ran on the chat chain UNPINNED. The completion line must say
+  // chat + unpinned — never credit antigravity or the first key.
+  const completion = coder0[coder0.length - 1];
+  assert.strictEqual(completion.label, 'Parallel coder 1/2 wrote 2/2 file(s) after retry');
+  assert.ok(completion.output?.includes('wrote 2/2 file(s) after retry'), `completion must report wrote 2/2 after retry, got: ${completion.output}`);
+  assert.ok(completion.output?.includes('Engine: chat · Assigned key: unpinned'), `unpinned retry completion must name chat + unpinned key, got: ${completion.output}`);
+  assert.ok(!completion.output?.includes('antigravity'), `unpinned retry completion must not credit antigravity, got: ${completion.output}`);
+  assert.ok(!completion.output?.includes('test-key-1'), `unpinned retry completion must not credit the first key, got: ${completion.output}`);
+  assert.ok(!completion.output?.includes('spare-key-1'), `no spare existed, got: ${completion.output}`);
+  assert.strictEqual(result.parts[0].status, 'done');
   assert.strictEqual(result.parts[0].retried, true);
 }
 
