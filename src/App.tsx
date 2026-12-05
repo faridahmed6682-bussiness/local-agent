@@ -270,6 +270,10 @@ export default function App() {
   const lastVoiceTurnRef = useRef(false);
   const lastStreamedTextRef = useRef('');
   const turnFailedRef = useRef(false);
+  // 2026-12-06: one stream-break re-attach attempt per send (see
+  // handleTurnStreamError) — a second break shows the error instead of
+  // looping re-attaches.
+  const streamBreakReattachTriedRef = useRef(false);
   const [isLoading, setIsLoading] = useState(false);
   // Background job running under the current session (Jobs panel, or the
   // agent's queue_job tool). The chat turn's isLoading is FALSE while a job
@@ -1030,6 +1034,29 @@ export default function App() {
       return;
     }
 
+    // 2026-12-06: the reply stream can end without a done event (proxy
+    // cut, long silent tool call) while the turn is still running — or
+    // already settled — on the server. Re-attach through the
+    // refresh-resilient path (fetchTurnStatus + syncAndAttachSessionTurn)
+    // instead of failing the turn with "send the message again". One
+    // attempt per send; a second break (or no turn snapshot at all) falls
+    // through to the normal error display below. Deferred a tick so the
+    // send's finally (finalizeTurnUI) runs first and clears isSendingRef,
+    // which the attach path requires.
+    if (/no done event|reply stream ended/i.test(errMsg) && !streamBreakReattachTriedRef.current) {
+      streamBreakReattachTriedRef.current = true;
+      const sid = currentSessionIdRef.current;
+      queueMicrotask(() => {
+        void (async () => {
+          if (!sid || sid !== currentSessionIdRef.current) { handleTurnStreamError(err); return; }
+          const snap = await fetchTurnStatus(sid);
+          if (!snap) { handleTurnStreamError(err); return; }
+          await syncAndAttachSessionTurn(sid);
+        })();
+      });
+      return;
+    }
+
     if (!turnAckedRef.current && pendingAckDraftRef.current) {
       const draft = pendingAckDraftRef.current;
       pendingAckDraftRef.current = null;
@@ -1382,6 +1409,7 @@ export default function App() {
     lastVoiceTurnRef.current = false;
     lastStreamedTextRef.current = '';
     turnFailedRef.current = false;
+    streamBreakReattachTriedRef.current = false;
 
     const userMessage: ChatMessage = { role: 'user', parts: [{ text: textToSend }] };
     const imageForThisTurn = attachedImage;

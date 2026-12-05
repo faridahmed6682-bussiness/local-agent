@@ -2871,7 +2871,7 @@ export async function runOmoCoordinate(
   // them at the same time on distinct keys. "PARTS: none" (single file, or
   // parts that cannot be independent) keeps the turn on the serial path.
   let planText: string | null = null;
-  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
+  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. For a fresh React/TypeScript build the PARTS split MUST also include the scaffold files (package.json, index.html, src/main.tsx, src/index.css) as their own part — a build without them cannot compile. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
     const { text, model, usage } = await chatOnce({
       system: OMO_PLANNER_SYSTEM,
@@ -6758,8 +6758,29 @@ export async function executeServerTool(
       case 'install_applet_package': {
         const toolArgs = args as Record<string, unknown>;
         const rawPackages: unknown = toolArgs.PackageNames || (toolArgs.packageName ? [toolArgs.packageName] : []);
-        const packages: unknown[] = Array.isArray(rawPackages) ? rawPackages : [];
-        if (packages.length === 0) return { error: "PackageNames is required" };
+        let packages: unknown[] = Array.isArray(rawPackages) ? rawPackages : [];
+        // Resolve the owned dir first: an empty call still needs it to
+        // derive what the project is missing (below).
+        const owned = await ownedSessionProjectDir(execCtx);
+        if ('error' in owned) return { error: owned.error };
+        let derivedInstall = false;
+        if (packages.length === 0) {
+          // 2026-12-06: the cheap model emits install calls with no
+          // PackageNames (twice in the live e-commerce build) and the
+          // bare error taught it nothing, so the turn retried empty and
+          // the build died on unlisted deps. Derive the missing packages
+          // from the project's own imports instead: anything the code
+          // imports but package.json does not declare is exactly what
+          // this install must add. Cached by the checker's fingerprint,
+          // so a compile just before this costs ~0.
+          const checkRes = await checkProjectImportsAndTypes(owned.dir);
+          const derived = checkRes.unlistedDependencies ?? [];
+          if (derived.length > 0) {
+            packages = [...derived];
+            derivedInstall = true;
+          }
+        }
+        if (packages.length === 0) return { error: "PackageNames is required — no package names were given and the project has no unlisted imports to derive them from. Name the packages to install (e.g. PackageNames: ['lucide-react'])." };
         // Bug 4: the old code interpolated package names into a shell
         // string (`npm install ${flag} ${packages.join(' ')}`), so a name
         // like `x; rm -rf /` executed. Validate each name (npm shape) and
@@ -6789,8 +6810,7 @@ export async function executeServerTool(
         // C-1: the owner slot is cookie-absence). Scoping + --ignore-scripts
         // closes both proven limbs (no script execution, no repo-root or
         // cross-pairing install) without breaking the builder flow.
-        const owned = await ownedSessionProjectDir(execCtx);
-        if ('error' in owned) return { error: owned.error };
+        // (owned dir resolved above, before the empty-names derivation.)
         // M6: skip when every requested package is already declared in
         // package.json AND installed in node_modules — a repeated call
         // used to pay a full npm install for packages already present.
@@ -6845,7 +6865,7 @@ export async function executeServerTool(
           return {
             success: true,
             packages: stringPackages,
-            message: `Installed [${stringPackages.join(', ')}] successfully`,
+            message: `Installed [${stringPackages.join(', ')}] successfully${derivedInstall ? ' (names derived from the project\'s unlisted imports — the call named no packages)' : ''}`,
             stdout: stdout.trim()
           };
         } catch (instErr: unknown) {
@@ -6975,9 +6995,20 @@ export async function executeServerTool(
           }
           if (!checkRes.ok) {
             const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            const unlisted = checkRes.unlistedDependencies ?? [];
+            const shown = checkRes.issues.slice(0, 5).map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('; ');
+            // 2026-12-06: the generic message hid WHICH import/file
+            // failed, so the model retried the install with the wrong (or
+            // no) package names. Name the failures in the message itself
+            // — the model acts on the message, and the user-visible log
+            // shows it too — and tell it to install first when deps are
+            // unlisted, so the install succeeds BEFORE the next compile.
+            const installHint = unlisted.length > 0
+              ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then compile again.`
+              : '';
             return {
               success: false,
-              message: 'Build failed with TypeScript/import errors',
+              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}`,
               output,
             };
           }
@@ -7065,9 +7096,14 @@ export async function executeServerTool(
           }
           if (!checkRes.ok) {
             const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            const unlisted = checkRes.unlistedDependencies ?? [];
+            const shown = checkRes.issues.slice(0, 5).map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('; ');
+            const installHint = unlisted.length > 0
+              ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then lint again.`
+              : '';
             return {
               success: false,
-              message: 'Lint/type errors detected',
+              message: `Lint/type errors detected: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}`,
               output,
             };
           }

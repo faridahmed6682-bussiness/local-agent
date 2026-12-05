@@ -42,7 +42,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
-import { planSliceForPart, PROTECTED_FILES, SITE_ASSET_EXTENSIONS } from './planFile.ts';
+import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS } from './planFile.ts';
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
@@ -217,10 +217,14 @@ export function clearParallelBuildForSession(sessionId?: string): void {
 // ---------------------------------------------------------------------------
 // Plan splitting
 // ---------------------------------------------------------------------------
-// R1 L13: PROTECTED_FILES + SITE_ASSET_EXTENSIONS are the single shared
-// sets in planFile.ts — this module imports them instead of keeping its
-// own copies, so a plan naming projects/package.json is refused here
-// exactly as planFile's sanity check flags it there.
+// R1 L13: SITE_ASSET_EXTENSIONS is the single shared set in planFile.ts
+// — this module imports it instead of keeping its own copy. The protected
+// check is the SESSION-AWARE isProtectedWorkspaceFile (same file): a plan
+// naming projects/<session>/package.json is allowed here exactly as
+// planFile's sanity check allows it there, while a bare or repo-root
+// package.json stays refused. The old unconditional PROTECTED_FILES
+// rejection dropped every session package.json before the prefix check
+// and silently left fresh React builds without one.
 
 /** Session-target key for dedupe (M34): two spellings of one file
  * (`src/index.css` vs `projects/<session>/src/index.css`, bare
@@ -246,7 +250,10 @@ function normalizePlanFile(raw: string): string | null {
   const prefix = /^(projects|src)\//i.exec(f);
   if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
   const base = (f.split('/').pop() || '').toLowerCase();
-  if (PROTECTED_FILES.has(base)) return null;
+  // Session-aware: projects/<session>/package.json (and tsconfig.json /
+  // vite.config.ts) pass; bare, repo-root and global projects/<file>
+  // protected names stay refused.
+  if (isProtectedWorkspaceFile(f)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
@@ -307,6 +314,39 @@ function balanceParts(parts: BuildPart[], count: number): BuildPart[] {
   return kept;
 }
 
+/** Mine every file the plan text names (M30 rules: projects//src/-prefixed
+ * paths plus bare site-asset names), normalised + deduped on the session
+ * target. Shared by the fallback chunking below and the PARTS union step
+ * — one mining implementation, so a file the fallback would find is also
+ * found by the union. */
+function minePlanFiles(planText: string, sessionId?: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const collect = (raw: string): void => {
+    const f = normalizePlanFile(raw);
+    if (!f) return;
+    const key = sessionTargetKey(f, sessionId);
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(f);
+  };
+  // M30: widen the extension set (.svg, .xml, .webmanifest, .md, …) and
+  // also match BARE site-asset names (shop.js, posts.json) with no
+  // projects//src/ prefix.
+  const exts = [...SITE_ASSET_EXTENSIONS].join('|');
+  const prefixedRe = new RegExp(`\\b((?:projects\\/|src\\/)[A-Za-z0-9_.\\-/]+\\.(?:${exts}))\\b`, 'g');
+  const bareRe = new RegExp(`\\b([A-Za-z0-9_-]+\\.(?:${exts}))\\b`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = prefixedRe.exec(planText))) collect(m[1]);
+  // Bare names must not be the tail of a longer path (Card.tsx inside
+  // src/components/Card.tsx is the same file, not a second one).
+  while ((m = bareRe.exec(planText))) {
+    if (m.index > 0 && planText[m.index - 1] === '/') continue;
+    collect(m[1]);
+  }
+  return found;
+}
+
 /**
  * Split a planner's plan text into independent build parts (disjoint file
  * sets). Prefers the structured PARTS: section the planner prompt asks for;
@@ -353,30 +393,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
 
   // 2) Fallback: group the plan's file list into contiguous chunks.
   if (parts.length < 2) {
-    const found: string[] = [];
-    const seen = new Set<string>();
-    const collect = (raw: string): void => {
-      const f = normalizePlanFile(raw);
-      if (!f) return;
-      const key = sessionTargetKey(f, sessionId);
-      if (seen.has(key)) return;
-      seen.add(key);
-      found.push(f);
-    };
-    // M30: widen the extension set (.svg, .xml, .webmanifest, .md, …) and
-    // also match BARE site-asset names (shop.js, posts.json) with no
-    // projects//src/ prefix.
-    const exts = [...SITE_ASSET_EXTENSIONS].join('|');
-    const prefixedRe = new RegExp(`\\b((?:projects\\/|src\\/)[A-Za-z0-9_.\\-/]+\\.(?:${exts}))\\b`, 'g');
-    const bareRe = new RegExp(`\\b([A-Za-z0-9_-]+\\.(?:${exts}))\\b`, 'g');
-    let m: RegExpExecArray | null;
-    while ((m = prefixedRe.exec(planText))) collect(m[1]);
-    // Bare names must not be the tail of a longer path (Card.tsx inside
-    // src/components/Card.tsx is the same file, not a second one).
-    while ((m = bareRe.exec(planText))) {
-      if (m.index > 0 && planText[m.index - 1] === '/') continue;
-      collect(m[1]);
-    }
+    const found = minePlanFiles(planText, sessionId);
     if (found.length < 2) return null;
     // M30: group by cohesion — same-directory files stay together, and
     // shared root-level assets (shop.js, shop.css, posts.json) ride with
@@ -419,6 +436,23 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
     if (files.length) deduped.push({ title: p.title, files });
   }
   if (deduped.length < 2) return null;
+  // Union (2026-12-06): files the plan names anywhere (FILE OPERATIONS,
+  // ARCHITECTURE) but no PARTS entry covers must still reach a coder —
+  // otherwise they are silently never written (the live e-commerce build
+  // lost package.json / index.html / src/main.tsx / src/index.css this
+  // way: PARTS parsed cleanly with 17 files, so the fallback above never
+  // ran). Append them as one extra part; the maxParts cap below deals
+  // them evenly when over the cap.
+  const missing: string[] = [];
+  for (const f of minePlanFiles(planText, sessionId)) {
+    const key = sessionTargetKey(f, sessionId);
+    if (seenFiles.has(key)) continue;
+    seenFiles.add(key);
+    missing.push(f);
+  }
+  if (missing.length > 0) {
+    deduped.push({ title: `Scaffold & remaining files: ${missing.join(', ')}`, files: missing });
+  }
   // H13: cap parts by dealing files evenly across them, not by folding
   // extras into the last part (which made one coder carry the whole shop).
   if (deduped.length > maxParts) return balanceParts(deduped, maxParts);

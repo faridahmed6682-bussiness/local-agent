@@ -56,6 +56,11 @@ export interface ProjectCheckResult {
    * verdict exists). Callers must not claim TypeScript was verified
    * when this is set — `ok` is false in that case too. */
   typeCheckError?: string;
+  /** Bare npm packages the code imports but package.json does not
+   * declare (and node_modules does not have) — the exact names an
+   * install call needs. Empty when there is no package.json (nothing
+   * declared means nothing is "unlisted"). */
+  unlistedDependencies?: string[];
 }
 
 interface ExportSummary {
@@ -612,7 +617,7 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   await walk(resolvedDir, '');
   const codeRelFiles = allRelFiles.filter((f) => isCodeFile(f) && !isConfigOrToolFile(f));
   if (codeRelFiles.length === 0) {
-    return { ok: true, filesChecked: 0, issues: [], typeCheckRan: false };
+    return { ok: true, filesChecked: 0, issues: [], typeCheckRan: false, unlistedDependencies: [] };
   }
 
   // M9: share one result across compile_applet / lint_applet /
@@ -643,6 +648,10 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
 
   const issues: ProjectIssue[] = [];
   const seen = new Set<string>();
+  // Bare packages the code imports but package.json does not declare —
+  // collected alongside the UNLISTED_DEP issues so installers can name
+  // exactly what is missing without re-parsing issue text.
+  const unlistedDeps = new Set<string>();
   const pushIssue = (issue: ProjectIssue): void => {
     const key = `${issue.file}:${String(issue.line ?? 0)}:${issue.code}:${issue.message}`;
     if (seen.has(key) || issues.length >= MAX_DIAGNOSTICS) return;
@@ -703,6 +712,7 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
         if (hasPkgJson && !declaredDeps.has(pkgRoot)) {
           const installedInProject = projectHasNodeModules && fsSync.existsSync(path.join(resolvedDir, 'node_modules', ...pkgRoot.split('/')));
           if (!installedInProject) {
+            unlistedDeps.add(pkgRoot);
             pushIssue({
               file: rel,
               line: imp.line,
@@ -736,6 +746,7 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
     filesChecked: codeRelFiles.length,
     issues,
     typeCheckRan,
+    unlistedDependencies: [...unlistedDeps],
     ...(typeCheckError !== undefined ? { typeCheckError } : {}),
   };
   setProjectCheckCache(resolvedDir, { fingerprint, result });
