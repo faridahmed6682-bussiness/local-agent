@@ -229,7 +229,7 @@ await check('M2: listRouterKeys scopes selection by ownerKey', async () => {
 await check('M2: routeChatCompletion threads ownerKey into listRouterKeys', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'router', 'index.ts'), 'utf-8');
   assert.ok(src.includes('ownerKey: req.ownerKey'), 'routeChatCompletion must pass req.ownerKey to listRouterKeys');
-  assert.ok(src.includes('hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleUid)'), 'the no-key gate must mirror the owner filter');
+  assert.ok(src.includes('hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub)'), 'the no-key gate must mirror the owner filter');
   const llm = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'llmClient.ts'), 'utf-8');
   assert.ok(llm.includes('ownerKey: opts.ownerKey'), 'chatOnce must forward ownerKey to the embedded router');
   const decision = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'decisionApi.ts'), 'utf-8');
@@ -260,7 +260,7 @@ await check('M2: intent-gate Decision call scopes its pool by owner', async () =
   const gate = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'intentGate.ts'), 'utf-8');
   assert.ok(gate.includes('return classifyWithFastModel(prompt, ownerKey)'), 'decideIntent must forward ownerKey to the fast-model classifier');
   const orch = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
-  assert.ok(orch.includes('decideIntent(initialLastMessage, history, undefined, ownerKeyForPairing(req.pairingId ?? null))'), 'the chat-turn path must pass the caller’s owner key to decideIntent');
+  assert.ok(orch.includes('decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey)'), 'the chat-turn path must pass the caller’s owner key to decideIntent');
 });
 
 // ---------------------------------------------------------------------------
@@ -388,14 +388,11 @@ await check('L5: github/sync checks the staged index for secrets before pushing'
 });
 
 // ---------------------------------------------------------------------------
-// L6 — ?token= exposure is documented as accepted risk
-// ---------------------------------------------------------------------------
-await check('L6: voiceLive documents the ?token= exposure (accepted risk)', async () => {
-  const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'voiceLive.ts'), 'utf-8');
-  assert.ok(src.includes('R1 L6'), 'the ?token= note must be tagged R1 L6');
-  assert.ok(src.includes('must NEVER be shared'), 'the note must warn that ?token= URLs must never be shared');
-  assert.ok(src.includes('ACCEPTED RISK'), 'the note must record the one-time-ticket alternative as deliberately not built');
-});
+// L6 — REMOVED (2026-12-06): the ?token= exposure note documented the
+// checkVoiceLiveAuth gate (the paired-cookie / ?token= gate on the WS
+// upgrade). The server-lock removal (7756bdc, user order 2026-12-05)
+// deleted that gate and the server token with it, so there is no ?token=
+// mechanism left to document — the check is obsolete, not skipped.
 
 // ---------------------------------------------------------------------------
 // L7 — models/refresh is owner-only
