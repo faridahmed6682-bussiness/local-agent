@@ -2460,6 +2460,237 @@ export const OMO_PLANNER_SYSTEM = 'You are the Planner Sub-Agent in a multi-agen
 const OMO_PLAN_MAX_TOKENS = 900;
 const OMO_PLAN_TIMEOUT_MS = 30000;
 
+/** Reviewer baseline tsc (OmO Phase 3, 2026-12-05): the baseline ran
+ * unconditionally with `cwd: process.cwd()` (the site repo, not the
+ * session project) and reported ANY failure — including the 15s timeout —
+ * as "ISSUES FOUND". The helpers below fix all three: the check is
+ * skipped when the session project has no TypeScript, it runs in the
+ * session project dir, and a timeout / missing tsc is reported honestly
+ * with no baseline recorded. The step never throws — every failure mode
+ * degrades to a `done` result — so it can never hang the build. */
+
+/** Upper bound for the baseline tsc run (unchanged from the old inline call). */
+export const BASELINE_TSC_TIMEOUT_MS = 15000;
+
+export type BaselineTscStatus = 'clean' | 'issues' | 'skipped' | 'timeout' | 'unavailable';
+
+export interface BaselineTscResult {
+  status: BaselineTscStatus;
+  /** True only when tsc ran and reported zero errors. */
+  clean: boolean;
+  /** True only when tsc ran to a verdict (clean or issues) — false on
+   * skip/timeout/unavailable, so the post-edit comparison records no baseline. */
+  hasBaseline: boolean;
+  /** Reviewer step label. */
+  label: string;
+  /** Short detail line for the step. */
+  detail: string;
+  /** Full step output (before the post-edit verification suffix). */
+  output: string;
+  /** Exact command run, or null when nothing ran. */
+  command: string | null;
+  /** Directory the check ran in, or null when nothing ran. */
+  cwd: string | null;
+}
+
+/** Resolve the session project dir (`projects/<sessionId>/`) for the
+ * baseline check. The session id is user-influenced, so only the safe
+ * `[A-Za-z0-9_-]+` shape is accepted (same rule as ownedSessionProjectDir)
+ * — `..`, `/`, absolute paths and anything else resolve to null (skip),
+ * and the joined path is asserted to stay inside `projects/`. A symlinked
+ * session dir (or symlinked `projects/` base) could escape `projects/`
+ * while still passing the lexical check, so both are canonicalised with
+ * `fs.realpath` and re-checked before the dir is returned. Any failure
+ * (missing dir, dangling link, unreadable path) resolves to null — the
+ * caller then skips the baseline, never throws. */
+export async function resolveBaselineProjectDir(sessionId: string | undefined, repoRoot: string = process.cwd()): Promise<string | null> {
+  if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
+  const base = path.join(repoRoot, 'projects');
+  const dir = path.join(base, sessionId);
+  if (!isPathInside(base, dir)) return null;
+  try {
+    const realBase = await fs.realpath(base);
+    const realDir = await fs.realpath(dir);
+    if (!isPathInside(realBase, realDir)) return null;
+    return realDir;
+  } catch {
+    return null;
+  }
+}
+
+/** True when the project dir contains at least one `.ts`/`.tsx` file
+ * (node_modules/.git/dist excluded, via listFilesWithExtension). A
+ * missing or unreadable dir has no TypeScript, so it returns false. */
+export async function projectHasTypeScript(projectDir: string): Promise<boolean> {
+  const found = await listFilesWithExtension(projectDir, ['.ts', '.tsx'], 1);
+  return found.length > 0;
+}
+
+/** True when the project dir contains a `tsconfig.json` file. Without
+ * one, the repo's local tsc (TypeScript Native 7.x) prints its help
+ * text and exits non-zero — which is not a type error — so the caller
+ * reports the baseline unavailable instead of running tsc at all.
+ * A missing or unreadable dir has no tsconfig, so it returns false. */
+export async function projectHasTsconfig(projectDir: string): Promise<boolean> {
+  return fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
+}
+
+/** Prefer a local tsc binary over `npx tsc` so a cold machine does not
+ * pay the npx resolution cost: the session project's own
+ * `node_modules/.bin/tsc` first, then the repo's own. A candidate must
+ * be a file AND executable — a non-executable binary would fail in the
+ * shell with exit 126 / "Permission denied", so it is skipped and the
+ * next candidate (or `npx tsc`) is tried instead. Returns null when
+ * neither exists (caller falls back to `npx tsc --noEmit`). */
+export async function resolveLocalTscBin(projectDir: string, repoRoot: string = process.cwd()): Promise<string | null> {
+  for (const candidate of [
+    path.join(projectDir, 'node_modules', '.bin', 'tsc'),
+    path.join(repoRoot, 'node_modules', '.bin', 'tsc'),
+  ]) {
+    const isFile = await fs.stat(candidate).then((s) => s.isFile()).catch(() => false);
+    if (!isFile) continue;
+    const isExecutable = await fs.access(candidate, fs.constants.X_OK).then(() => true).catch(() => false);
+    if (isExecutable) return candidate;
+  }
+  return null;
+}
+
+/** True when an exec failure is the timeout (Node kills the child and
+ * sets `killed` / `SIGTERM`), not a real type error. */
+export function isBaselineTscTimeout(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  if (err.killed === true) return true;
+  if (err.signal === 'SIGTERM' || err.signal === 'SIGKILL') return true;
+  return /timed out|ETIMEDOUT/i.test(strField(err, 'message') ?? '');
+}
+
+/** True when tsc itself could not be started (ENOENT / exit 127 /
+ * "command not found", or exit 126 / "Permission denied" when the
+ * binary is not executable) — a missing or un-runnable binary, not a
+ * type error. The shell reports the permission failure on stderr
+ * (`/bin/sh: 1: …/tsc: Permission denied`), so message, stderr and
+ * stdout are all checked. */
+export function isBaselineTscUnavailable(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  if (err.code === 'ENOENT' || err.code === 127 || err.code === '127' || err.code === 126 || err.code === '126') return true;
+  const text = [strField(err, 'message'), strField(err, 'stderr'), strField(err, 'stdout')].filter((f): f is string => typeof f === 'string').join('\n');
+  return /ENOENT|command not found|permission denied|EACCES/i.test(text);
+}
+
+export type BaselineTscExecFn = (command: string, opts: { cwd: string; timeout: number }) => Promise<{ stdout: string; stderr: string }>;
+
+/** Run the Reviewer baseline tsc check for a session project. Skips
+ * without invoking tsc when `projectDir` is null or the project has no
+ * TypeScript, and reports `unavailable` (no baseline, tsc never run)
+ * when the project has TypeScript but no `tsconfig.json` — without a
+ * config the repo's local tsc (TypeScript Native 7.x) prints its help
+ * text and exits non-zero, which is not a type error. Otherwise runs
+ * the local tsc binary when one exists, else `npx tsc`, with `cwd`
+ * set to the project dir. A timeout or missing tsc is reported
+ * honestly (status `timeout` / `unavailable`, no baseline) — never as
+ * "ISSUES FOUND". Never throws: any unexpected failure degrades to
+ * the honest `unavailable` result, so the Reviewer step always
+ * resolves promptly with status `done`. */
+export async function runReviewerBaselineTsc(
+  projectDir: string | null,
+  opts: { execFn?: BaselineTscExecFn; timeoutMs?: number; repoRoot?: string } = {},
+): Promise<BaselineTscResult> {
+  const skipped = (detail: string): BaselineTscResult => ({
+    status: 'skipped',
+    clean: false,
+    hasBaseline: false,
+    label: 'Reviewer baseline skipped — no TypeScript in this project',
+    detail,
+    output: 'Reviewer baseline skipped — no TypeScript in this project.',
+    command: null,
+    cwd: null,
+  });
+  try {
+    if (!projectDir) return skipped('No session project directory — nothing to type-check.');
+    if (!(await projectHasTypeScript(projectDir))) return skipped('No TypeScript files in the session project.');
+    if (!(await projectHasTsconfig(projectDir))) {
+      return {
+        status: 'unavailable',
+        clean: false,
+        hasBaseline: false,
+        label: 'Reviewer baseline unavailable — no tsconfig.json in this project',
+        detail: 'Baseline tsc check unavailable — no tsconfig.json in this project.',
+        output: 'Baseline tsc check unavailable — no tsconfig.json in this project.',
+        command: null,
+        cwd: projectDir,
+      };
+    }
+    const repoRoot = opts.repoRoot ?? process.cwd();
+    const localBin = await resolveLocalTscBin(projectDir, repoRoot);
+    const command = localBin ? `"${localBin}" --noEmit` : 'npx tsc --noEmit';
+    const timeout = opts.timeoutMs ?? BASELINE_TSC_TIMEOUT_MS;
+    const execFn = opts.execFn ?? execPromise;
+    try {
+      await execFn(command, { cwd: projectDir, timeout });
+    } catch (err: unknown) {
+      if (isBaselineTscTimeout(err)) {
+        return {
+          status: 'timeout',
+          clean: false,
+          hasBaseline: false,
+          label: 'Reviewer baseline timed out — continuing without a baseline',
+          detail: 'Baseline tsc check timed out — continuing without a baseline.',
+          output: 'Baseline tsc check timed out — continuing without a baseline.',
+          command,
+          cwd: projectDir,
+        };
+      }
+      if (isBaselineTscUnavailable(err)) {
+        return {
+          status: 'unavailable',
+          clean: false,
+          hasBaseline: false,
+          label: 'Reviewer baseline unavailable — continuing without a baseline',
+          detail: 'Baseline tsc check unavailable — continuing without a baseline.',
+          output: 'Baseline tsc check unavailable — continuing without a baseline.',
+          command,
+          cwd: projectDir,
+        };
+      }
+      const summary = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || 'TS errors detected').trim().slice(0, 600);
+      return {
+        status: 'issues',
+        clean: false,
+        hasBaseline: true,
+        label: 'Reviewer Agent captured TS baseline diagnostics',
+        detail: summary,
+        output: `Baseline tsc --noEmit: ISSUES FOUND (${summary}).`,
+        command,
+        cwd: projectDir,
+      };
+    }
+    return {
+      status: 'clean',
+      clean: true,
+      hasBaseline: true,
+      label: 'Reviewer Agent verified baseline (0 errors)',
+      detail: 'Ready for post-edit verification',
+      output: 'Baseline tsc --noEmit: CLEAN (TypeScript check clean (0 errors).).',
+      command,
+      cwd: projectDir,
+    };
+  } catch (err: unknown) {
+    // The scan itself failed (e.g. unreadable dir) — degrade honestly
+    // instead of hanging the build or claiming type errors.
+    const detail = `Baseline tsc check could not run (${(strField(err, 'message') || 'unknown error').slice(0, 200)}) — continuing without a baseline.`;
+    return {
+      status: 'unavailable',
+      clean: false,
+      hasBaseline: false,
+      label: 'Reviewer baseline unavailable — continuing without a baseline',
+      detail,
+      output: detail,
+      command: null,
+      cwd: projectDir,
+    };
+  }
+}
+
 export async function runOmoCoordinate(
   task: string,
   context?: string,
@@ -2533,7 +2764,7 @@ export async function runOmoCoordinate(
   };
   const planParts = splitPlan(planText);
 
-  const phases: Array<{ agent: string; role: string; status: string; output: string }> = [];
+  const phases: Array<{ agent: string; role: string; status: string; output: string; hasBaseline?: boolean }> = [];
 
   // Phase 1: Architect Agent
   const archStepId = `omo_arch_${String(Date.now())}`;
@@ -2609,21 +2840,17 @@ export async function runOmoCoordinate(
     status: 'running',
   });
 
-  let tscClean = true;
-  let tscSummary = 'TypeScript check clean (0 errors).';
-  try {
-    await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
-  } catch (err: unknown) {
-    tscClean = false;
-    tscSummary = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || 'TS errors detected').trim().slice(0, 600);
-  }
-
-  const reviewerOutput = `Baseline tsc --noEmit: ${tscClean ? 'CLEAN' : 'ISSUES FOUND'} (${tscSummary}). Post-edit verification will re-run compile_applet + lint_applet + run_build + run_tests before final report.`;
+  // Baseline tsc runs in the SESSION project dir (never the server cwd),
+  // is skipped outright when the project has no TypeScript, is
+  // unavailable when it has TypeScript but no tsconfig.json, and a
+  // timeout is reported honestly — never as "ISSUES FOUND".
+  const baseline = await runReviewerBaselineTsc(await resolveBaselineProjectDir(execCtx?.sessionId));
+  const reviewerOutput = `${baseline.output} Post-edit verification will re-run compile_applet + lint_applet + run_build + run_tests before final report.`;
   execCtx?.onAgentStep?.({
     id: revStepId,
     kind: 'qc',
-    label: tscClean ? 'Reviewer Agent verified baseline (0 errors)' : 'Reviewer Agent captured TS baseline diagnostics',
-    detail: tscClean ? 'Ready for post-edit verification' : tscSummary.slice(0, 220),
+    label: baseline.label,
+    detail: baseline.detail.slice(0, 220),
     output: reviewerOutput.slice(0, 1000),
     status: 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - revStart) / 1000).toFixed(1))),
@@ -2631,8 +2858,11 @@ export async function runOmoCoordinate(
   phases.push({
     agent: 'Reviewer',
     role: 'Quality Assurance & Compiler Verification',
-    status: tscClean ? 'armed' : 'diagnostics_captured',
+    status: baseline.status === 'clean' ? 'armed' : baseline.status === 'issues' ? 'diagnostics_captured' : baseline.status === 'skipped' ? 'skipped' : 'no_baseline',
     output: reviewerOutput,
+    // Structural record of whether a baseline exists for the post-edit
+    // comparison — false on skip/timeout/unavailable, not just prose.
+    hasBaseline: baseline.hasBaseline,
   });
 
   return {
