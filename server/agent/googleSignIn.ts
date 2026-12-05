@@ -347,16 +347,110 @@ async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIden
   // A failed Firestore read THROWS (coded GOOGLE_IDENTITY_READ_FAILED)
   // out of here — it is not "absent", so it must never fall through to
   // the local file below. Only a null cloud read (no handle, missing
-  // doc, invalid shape) reaches the file fallback.
+  // doc, invalid shape) reaches the file fallback. A loaded identity
+  // still passes through the freshness check below (TTL + Admin SDK
+  // revalidation) and may read as absent — see revalidateStoredIdentity.
   const cloud = await readIdentityFromFirestore(pairing);
-  if (cloud) return cloud;
+  if (cloud) return revalidateStoredIdentity(cloud);
   try {
     const raw = await fs.readFile(identityFileFor(pairing), 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     if (!isGoogleIdentity(parsed)) return null;
-    return withRole(parsed);
+    return revalidateStoredIdentity(withRole(parsed));
   } catch {
     return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stored-identity freshness — TTL + Admin SDK revalidation (F2c, 2026-12-06)
+// ---------------------------------------------------------------------------
+
+/** How long a stored identity stays usable after its sign-in was
+ * verified: 30 days.
+ *
+ * Evidence for a TTL (the audit's "the stored identity never expires —
+ * verifiedAtMs is never revalidated anywhere in server/"): the stored
+ * record is the SOLE credential for every path without a live token —
+ * resumed/job turns (apiOrchestrator.ts resolveTurnGoogleSub step 3,
+ * after the live token and the queue-time job googleSub), the Keys page
+ * and router status (server.ts googleSubForRequest), the test-key gate
+ * (server.ts:2437) and the connection probe — and the live-token path
+ * itself falls back to the slot when token verification fails
+ * (resolveTurnGoogleSub step 1 catch), so the token path does NOT
+ * revalidate on every turn. Client sign-out deletes the record
+ * (useGoogleAuth.ts signOut → POST /api/google/disconnect), but a slot
+ * that is never disconnected, or an account later deleted/disabled in
+ * Firebase Auth, would otherwise spend that uid's key pool forever.
+ *
+ * 30 days is conservative, not constant re-sign-in: the identity is
+ * refreshed only by an explicit sign-in (the client POSTs
+ * /api/google/signin only from the sign-in popup — a returning user
+ * whose Firebase session restores from IndexedDB never re-stores it),
+ * and a live chat turn with a fresh Bearer token bypasses the stored
+ * identity entirely, so an active user is interrupted at most once a
+ * month, only on the slot-based paths, by a Google popup that takes
+ * seconds. Expiry yields null ("signed out — please sign in again"),
+ * never another user's identity. */
+export const GOOGLE_IDENTITY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** True when the stored identity is past its TTL — verified more than
+ * GOOGLE_IDENTITY_TTL_MS ago. A missing/non-finite verification time
+ * is not a trustworthy session, so it reads as expired (fail closed).
+ * A future timestamp (clock skew) reads as fresh — a negative age
+ * never exceeds the TTL. */
+export function isGoogleIdentityExpired(identity: GoogleIdentity, nowMs: number = Date.now()): boolean {
+  if (!Number.isFinite(identity.verifiedAtMs)) return true;
+  return nowMs - identity.verifiedAtMs > GOOGLE_IDENTITY_TTL_MS;
+}
+
+/** Freshness gate for a loaded stored identity: TTL, then a live
+ * Admin SDK revalidation where it is cheap and safe. Returns the
+ * identity to use for this read, or null when it must read as absent
+ * (signed out). Reads stay side-effect-free — nothing is written or
+ * deleted here; a fresh sign-in overwrites a stale record. */
+async function revalidateStoredIdentity(identity: GoogleIdentity): Promise<GoogleIdentity | null> {
+  // TTL first: cheap, no network. No log identifiers — the message
+  // names no uid, email or pairing id.
+  if (isGoogleIdentityExpired(identity)) {
+    console.warn('[google-signin] Stored Google identity expired (verified over 30 days ago) — treating as signed out; please sign in again.');
+    return null;
+  }
+  // Live revalidation via the Admin SDK: one auth.getUser(uid) per
+  // stored-identity read. Reads are low-frequency and user-initiated —
+  // one per turn fallback / Keys-page call / connection probe, never a
+  // loop — so the extra lookup is cheap, and it runs only when the SDK
+  // is available. When it is unavailable (local dev / tests) the check
+  // is skipped; the TTL above still bounds the record.
+  const auth = getAdminAuth();
+  if (!auth) return identity;
+  try {
+    const user = await auth.getUser(identity.uid);
+    if (user.disabled) {
+      console.warn('[google-signin] Stored Google identity belongs to a disabled Firebase account — treating as signed out.');
+      return null;
+    }
+    // The account's email may have changed since sign-in: the live
+    // email wins, and the role follows it (withRole re-derives from
+    // isAdmin). No write-back here — the next sign-in persists the
+    // fresh values.
+    if (typeof user.email === 'string' && user.email && user.email !== identity.email) {
+      return withRole({ ...identity, email: user.email, email_verified: user.emailVerified });
+    }
+    return identity;
+  } catch (err) {
+    // The account no longer exists: the stored identity is for a
+    // deleted account and must not spend that uid's pool.
+    if ((err as { code?: unknown })?.code === 'auth/user-not-found') {
+      console.warn('[google-signin] Stored Google identity belongs to a deleted Firebase account — treating as signed out.');
+      return null;
+    }
+    // Any other Admin SDK failure is transient (network / Auth outage):
+    // fail OPEN on the stored identity — a flaky Auth backend must not
+    // sign the user out mid-turn. The TTL above still bounds the
+    // record, and the failure is logged server-side only.
+    console.warn('[google-signin] Firebase account revalidation failed; using the stored identity:', err);
+    return identity;
   }
 }
 
