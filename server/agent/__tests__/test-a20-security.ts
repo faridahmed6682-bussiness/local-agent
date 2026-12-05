@@ -69,7 +69,7 @@ await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_a', '.env.staging'), 
 // Corrupt secrets file for the H38 loadSecrets test (run late — it renames it).
 await fs.writeFile(path.join(TMP_DIR, '.secrets.json'), '{invalid json', 'utf-8');
 
-const { initServerAuth, requireServerAuth, isOwnerRequest } = await import('../../auth.ts');
+const { isOwnerRequest } = await import('../../auth.ts');
 const { isForbiddenToolFile } = await import('../../../server.ts');
 const { isSecretBasename, isArchiveExcludedBasename } = await import('../secretDenyList.ts');
 const { canonicalizePath, canonicalInside } = await import('../pathSafety.ts');
@@ -98,46 +98,21 @@ function errText(r: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// H1 — OPTIONS no longer bypasses server auth
+// H1 — OPTIONS no longer bypasses server auth (SUPERSEDED 2026-12-05 by
+// the server-lock removal, user order "হ্যাঁ, তালা খুলে দাও"): there is
+// no server token anymore, so /api/* is public and the old
+// requireServerAuth 401 checks are inverted — the routes must be
+// reachable WITHOUT a token. requireServerAuth still exists in
+// server/auth.ts (unmounted; the pair endpoints still use
+// checkServerAuthToken), but server.ts must not mount it anywhere.
 // ---------------------------------------------------------------------------
-await initServerAuth();
-
-function runAuth(method: string, reqPath: string, headers: Record<string, string> = {}): { status: number; next: boolean } {
-  let status = 0;
-  let nextCalled = false;
-  const res = {
-    status(code: number) {
-      status = code;
-      return { json() { /* no-op */ } };
-    },
-  };
-  requireServerAuth(
-    { method, path: reqPath, headers } as never,
-    res as never,
-    () => { nextCalled = true; },
-  );
-  return { status, next: nextCalled };
-}
-
-await check('H1: unauthenticated OPTIONS is 401, not passed through', () => {
-  const r = runAuth('OPTIONS', '/tools/claw-doctor');
-  assert.strictEqual(r.next, false, 'OPTIONS without auth must not reach the handler');
-  assert.strictEqual(r.status, 401);
-});
-await check('H1: unauthenticated OPTIONS to claw-status/claw-acp/clawhip is 401', () => {
-  for (const p of ['/tools/claw-status', '/tools/claw-acp', '/tools/clawhip']) {
-    const r = runAuth('OPTIONS', p);
-    assert.strictEqual(r.next, false, `${p} OPTIONS must not pass auth`);
-    assert.strictEqual(r.status, 401);
-  }
-});
-await check('H1: OPTIONS with the server token still passes', () => {
-  const r = runAuth('OPTIONS', '/tools/claw-doctor', { authorization: 'Bearer a20-test-server-token-0123456789abcdef' });
-  assert.strictEqual(r.next, true);
-});
-await check('H1: exempt /health OPTIONS still passes without auth', () => {
-  const r = runAuth('OPTIONS', '/health');
-  assert.strictEqual(r.next, true);
+await check('H1 (lock removed): server.ts mounts no requireServerAuth on /api', async () => {
+  const src = await fs.readFile(path.join(REPO_ROOT, 'server.ts'), 'utf-8');
+  assert.strictEqual(src.includes("app.use('/api', requireServerAuth)"), false, '/api must not be gated by requireServerAuth');
+  assert.strictEqual(src.includes("app.use('/generated', requireServerAuth"), false, '/generated must not be gated by requireServerAuth');
+  assert.strictEqual(src.includes("app.use('/projects', requireServerAuth)"), false, '/projects must not be gated by requireServerAuth');
+  assert.strictEqual(src.includes('requireServerAuth'), false, 'server.ts must not reference requireServerAuth at all');
+  assert.strictEqual(src.includes('initServerAuth()'), false, 'server.ts must not initialise the server token anymore');
 });
 await check('H1: no app.all() tool route remains in server.ts', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server.ts'), 'utf-8');

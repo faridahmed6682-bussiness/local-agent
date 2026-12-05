@@ -1,5 +1,13 @@
 // Server lock — per-install bearer token for /api/* (bug-hunt 2026-11-29).
 //
+// SERVER LOCK REMOVED (2026-12-05, user order "হ্যাঁ, তালা খুলে দাও"):
+// the token is never initialised and requireServerAuth is unmounted —
+// /api/*, /generated and /projects are public. This module stays for
+// the pairing helpers (pairing ids, owner checks, cookies) and the
+// pair endpoints, which still use checkServerAuthToken (it now always
+// returns false — pairing via POST /api/auth/pair cannot succeed).
+// The notes below describe the removed lock, kept as history.
+//
 // The bug: NO auth on any /api/* route + open CORS — anyone with the public
 // Render URL could read the key pool (GET /api/secrets), run shell
 // (POST /api/tools/bash), delete files, burn quota, and read .secrets.json.
@@ -130,8 +138,11 @@ const AUTH_EXEMPT_PATHS = new Set([
   '/github/oauth/callback',
 ]);
 
-/** Express middleware: require the per-install token on /api/*. Mounted as
- * `app.use('/api', requireServerAuth)` — req.path is relative to /api. */
+/** Express middleware: require the per-install token on /api/*.
+ * SERVER LOCK REMOVED (2026-12-05, user order): UNMOUNTED — server.ts
+ * no longer mounts this anywhere. Kept for the pair endpoints'
+ * checkServerAuthToken helper and for tests of the old behaviour; do
+ * NOT re-mount without the user's explicit order. */
 export function requireServerAuth(req: Request, res: Response, next: NextFunction): void {
   // A20-H1: NO blanket OPTIONS early-return here. The old code passed
   // every OPTIONS request straight through to next(), which let a

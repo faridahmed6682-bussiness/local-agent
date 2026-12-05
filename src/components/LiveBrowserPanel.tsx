@@ -2145,7 +2145,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // (covers the app's bottom tab bar) regardless of any transformed
   // ancestor; Esc or the ✕/Minimize button exits.
   // R4 S05 M2 — layering contract: the fullscreen panel sits at z-[100],
-  // BELOW every modal backdrop (z-[110]) and the ServerLock (z-[200]).
+  // BELOW every modal backdrop (z-[110]). (The old ServerLock at z-[200]
+  // was deleted with the server lock, 2026-12-05.)
   // An agent question (or any modal) opening during fullscreen must be
   // visible above the panel — with the panel above the modals, the
   // question was invisible while focus was trapped inside it, and one

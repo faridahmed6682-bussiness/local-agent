@@ -39,11 +39,6 @@ services:
       # Blueprint-detached service.
       - key: NODE_OPTIONS
         value: --max-old-space-size=256
-      # D3: the per-install server-lock token — set once in the Render
-      # dashboard (same value the app lock screen pairs with). sync: false
-      # so the value is never written back into render.yaml.
-      - key: SERVER_AUTH_TOKEN
-        sync: false
       - key: DISABLE_HMR
         value: "true"
       # MERGE (2026-11-27): ONE service — the FreeLLMAPI-compatible router

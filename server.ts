@@ -10,7 +10,7 @@ import { promisify } from 'util';
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
-import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
 import {
   executeServerTool,
@@ -710,38 +710,11 @@ async function startServer() {
   // upload base64 (500 KB cap), cookie import text (200 KB cap).
   app.use(express.json({ limit: '2mb' }));
 
-  // SERVER LOCK (CRITICAL bug fix): every /api/* call needs the per-install
-  // token (Bearer header or the paired cookie), except /api/health and the
-  // GitHub OAuth callback (see server/auth.ts — the start redirect is
-  // authenticated by the paired cookie, only the callback stays open).
-  // The token is boot-generated and printed once in the startup log; set
-  // SERVER_AUTH_TOKEN for a token that survives redeploys.
-  // R2 S01 L-2: the token used to print in plaintext on EVERY boot
-  // (Render keeps logs). Print it only when it was generated fresh this
-  // boot — a pre-existing token file / env var means the owner already
-  // has it, and re-printing only widens the log exposure.
-  let serverAuthTokenFresh = false;
-  if (!process.env.SERVER_AUTH_TOKEN) {
-    try {
-      const existing = await fs.readFile(path.join(process.cwd(), 'data', '.server-auth-token'), 'utf-8');
-      serverAuthTokenFresh = existing.trim().length < 32; // corrupt/short file is regenerated below
-    } catch {
-      serverAuthTokenFresh = true; // no file yet — initServerAuth generates one
-    }
-  }
-  const serverAuthToken = await initServerAuth();
-  if (!process.env.SERVER_AUTH_TOKEN) {
-    if (serverAuthTokenFresh) {
-      console.log('[auth] Server lock ON — /api/* needs the per-install token. Paste this token once in the app lock screen (Render dashboard -> Logs shows it at every boot):');
-      console.log(`[auth] SERVER TOKEN: ${serverAuthToken}`);
-      console.log('[auth] Durable fix: set SERVER_AUTH_TOKEN to this value in Render env vars so it never changes on redeploy.');
-    } else {
-      console.log('[auth] Server lock ON — /api/* needs the per-install token (already stored in data/.server-auth-token; it is NOT printed again — set SERVER_AUTH_TOKEN in env vars for a token that survives redeploys).');
-    }
-  } else {
-    console.log('[auth] Server lock ON — /api/* needs the SERVER_AUTH_TOKEN env token.');
-  }
-  app.use('/api', requireServerAuth);
+  // SERVER LOCK REMOVED (2026-12-05, user order "হ্যাঁ, তালা খুলে দাও"):
+  // /api/* is now public — no per-install token, no lock screen. The
+  // pair endpoints (/api/auth/pair etc.) stay in place but nothing
+  // requires them for access. Per-pairing ownership checks and the
+  // revocation middleware below are independent and stay in force.
 
   // S18-M4 (R1): a pairing revoked by the owner is refused on every
   // /api route. /api/auth/* is exempt (a revoked browser must still be
@@ -776,10 +749,11 @@ async function startServer() {
     next();
   });
 
-  // Pair / unpair the browser with the server lock: POST the token once,
-  // the server sets the HttpOnly cookie (and the UI stores the token in
-  // localStorage for the Authorization header). No auth needed here — this
-  // endpoint IS the way in (it checks the token itself).
+  // Pair / unpair the browser (SERVER LOCK REMOVED 2026-12-05, user
+  // order: the token check below can no longer succeed — the server
+  // never initialises a token — so POST /api/auth/pair stays callable
+  // but cannot mint a pairing anymore. The endpoints stay in place;
+  // nothing invokes them for locking.)
   app.post('/api/auth/pair', (req, res) => {
     const token = strVal(bodyRecord(req).token).trim();
     if (!token || !checkServerAuthToken(token)) {
@@ -901,8 +875,8 @@ async function startServer() {
     });
   }));
 
-  // D7: readiness probe (auth-gated like every other /api route —
-  // requireServerAuth is mounted on /api above): catalog size, key-pool
+  // D7: readiness probe (public since the server lock was removed
+  // 2026-12-05 — no auth gate on /api anymore): catalog size, key-pool
   // counts, and whether data/ is writable.
   app.get('/api/ready', toAsyncHandler(async (_req, res) => {
     const catalog = catalogStatus();
@@ -925,18 +899,16 @@ async function startServer() {
     });
   }));
 
-  // Serve generated images statically — R2 S01 L-3: this was the only
-  // static mount without auth (unlike /projects below). Generated images
-  // are the user's builds, so the same paired-cookie/Bearer check gates
-  // them; the preview iframe is same-origin, so its cookie still works.
-  app.use('/generated', requireServerAuth, express.static(path.join(process.cwd(), 'public', 'generated')));
+  // Serve generated images statically. The server lock that used to
+  // gate this mount was removed 2026-12-05 (user order); the preview
+  // iframe is same-origin.
+  app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated')));
 
-  // C1 (2026-12-02): /projects was served with NO auth — anyone with the
+  // C1 (2026-12-02): /projects used to be served with NO auth — anyone with the
   // public URL could fetch a project's .env / google-services.json /
-  // *.pem with a guessable session id. The preview iframe is same-origin,
-  // so the nexus_auth cookie authenticates it; server-side self-fetches
-  // send the Bearer token (verify_live_preview / getScreenshot).
-  app.use('/projects', requireServerAuth);
+  // *.pem with a guessable session id. The server-lock mount that closed
+  // that hole was removed 2026-12-05 (user order); the forbidden-file
+  // and ownership checks below stay in force.
   // C1: the static mount serves any non-dotfile BEFORE the fallback
   // handler runs — the fallback's deny check alone is not enough
   // (google-services.json / *.pem / *.key came back 200). Reject
@@ -2051,6 +2023,9 @@ async function startServer() {
   // the owner's stored sign-in) by dropping the cookie. A cookie-less
   // browser must pair first (POST /api/auth/pair), which registers
   // its pairing id; the owner's first pair claims ownership.
+  // (SERVER LOCK REMOVED 2026-12-05: pairing via the token cannot
+  // succeed anymore — a cookie-less browser gains owner access only
+  // by adoption from an owner browser.)
   // R3 S03-H1/M1/L6: the claim is now PER STORE (google and site are
   // independent worker buckets — deleting one releases only that
   // store's claim) and DURABLE in Firestore (R4 S03-H1/H2 — the
@@ -3285,8 +3260,8 @@ async function startServer() {
   }));
 
   // Live web search (GET) — same shared implementation, for the client
-  // and skills that need real results with source URLs. Sits under the
-  // /api requireServerAuth mount like every other /api route.
+  // and skills that need real results with source URLs. Public like every
+  // other /api route since the server lock was removed 2026-12-05.
   app.get('/api/search', toAsyncHandler(async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q : (typeof req.query.query === 'string' ? req.query.query : '');
     if (!query.trim()) return res.status(400).json({ error: 'query is required (?q=...)' });
@@ -3969,8 +3944,8 @@ service cloud.firestore {
     }
     return res.json({ success: true, preferences: result.preferences });
   }));
-  // On-demand catalog refresh (failover P1). Auth-gated like the other
-  // /api/* routes (requireServerAuth is mounted on /api above). Triggers
+  // On-demand catalog refresh (failover P1). Public since the server lock
+  // was removed 2026-12-05 (owner-only check below still applies). Triggers
   // the same refreshCatalog() as boot + the 24h timer and returns its
   // counts; a failed live fetch never wipes the catalog (see modelChain).
   // R1 L7: owner-only — any paired caller could otherwise force
@@ -4105,8 +4080,8 @@ service cloud.firestore {
   app.get('/api/router/usage', toAsyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
-  // Persisted per-turn ledger (data/agent-usage.json). Auth-gated like the
-  // other /api/* routes (requireServerAuth is mounted on /api above).
+  // Persisted per-turn ledger (data/agent-usage.json). Public since the
+  // server lock was removed 2026-12-05.
   // Cost is always $0.00 — free tiers only (Gemini + Groq + OpenRouter).
   app.get('/api/agent-usage', toAsyncHandler(async (req, res) => { res.json(await agentUsageSummary(ownerKeyForPairing(resolvePairingId(req)))); }));
 
@@ -4136,7 +4111,8 @@ service cloud.firestore {
 
   // ---- Chat agent (site phase): persona + durable memory + handoff ------
   // Persona (same identity as the app), durable-memory status/sync, and
-  // cross-surface handoff. All under the /api requireServerAuth mount.
+  // cross-surface handoff. All public since the server lock was removed
+  // 2026-12-05 (per-pairing ownership checks still apply).
   registerPersonaRoutes(app);
   registerMemoryRoutes(app);
   registerPerChatMemoryRoutes(app);
@@ -4177,8 +4153,8 @@ service cloud.firestore {
   // Snapshots live in data/versions/<sessionId>/<versionId>/ (see
   // server/agent/versions.ts). List is newest-first; restore copies the
   // snapshot back over projects/<id>/ (pre-restore state auto-saved).
-  // These sit under the /api requireServerAuth mount above, like the
-  // other /api/projects routes.
+  // These sit under /api like the other /api/projects routes — public
+  // since the server lock was removed 2026-12-05.
   app.get('/api/projects/:id/versions', toAsyncHandler(async (req, res) => {
     try {
       // S18-H5: versions are that project's history — only its owner
@@ -4378,8 +4354,8 @@ service cloud.firestore {
   // POST /api/voice/speak { text, voice?, conversationId?, userText? }
   // -> { audio (base64 PCM16 mono), mimeType, sampleRateHz, model, voice }.
   // Keys stay server-side (modelChain pool + keyState failover, see
-  // server/agent/voiceTts.ts); auth comes from the /api requireServerAuth
-  // mount above, like /api/voice/transcribe.
+  // server/agent/voiceTts.ts); public since the server lock was removed
+  // 2026-12-05, like /api/voice/transcribe.
   app.post('/api/voice/speak', (req, res) => {
     // S18-M3 (R1): a voice turn records into the named conversation —
     // a pairing may only record into its own conversations, never

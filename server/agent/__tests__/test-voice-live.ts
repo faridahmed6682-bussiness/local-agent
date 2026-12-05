@@ -45,7 +45,6 @@ import {
   voiceTurnId,
   VOICE_LIVE_MODELS,
   VOICE_TRANSCRIBE_LIVE_MODELS,
-  VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE,
   type LiveConnectCallbacks,
   type LiveConnectFn,
   type LiveKeyStore,
@@ -649,11 +648,11 @@ async function main(): Promise<void> {
     }
   }
 
-  // 5. Upgrade auth (R2 voice N3): no token / wrong token -> the upgrade
-  //    is ACCEPTED and the socket closes at once with 4401
-  //    (unauthenticated) — a browser WebSocket cannot see an HTTP 401,
-  //    so the distinct close code is the client's retry-with-token
-  //    signal. Paired cookie -> open.
+  // 5. Upgrade auth (SERVER LOCK REMOVED 2026-12-05, user order): no
+  //    token gate anymore — a no-token / wrong-token upgrade is ACCEPTED
+  //    and the socket stays open (the token is ignored entirely). The
+  //    pairing-id check is independent and stays: a caller WITHOUT a
+  //    pairing id is still refused at the upgrade (HTTP 403).
   {
     const store = new FakeKeyStore(keys);
     const recorder = new FakeRecorder();
@@ -670,29 +669,30 @@ async function main(): Promise<void> {
     });
     try {
       const noTokenClient = await connectClient(t.url, '');
-      await waitFor(() => noTokenClient.closeCode !== null, 5000, 'no-token socket closes');
-      check('no token is closed with 4401 (unauthenticated)', () => {
-        assert.strictEqual(noTokenClient.closeCode, 4401);
-        assert.strictEqual(noTokenClient.closeCode, VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE);
+      check('no token opens the socket (lock removed — no 4401 anymore)', () => {
+        assert.strictEqual(noTokenClient.ws.readyState, WebSocket.OPEN);
+        assert.strictEqual(noTokenClient.closeCode, null);
       });
       const wrongTokenClient = await connectClient(t.url, '?token=wrong-token');
-      await waitFor(() => wrongTokenClient.closeCode !== null, 5000, 'wrong-token socket closes');
-      check('wrong token is closed with 4401 (unauthenticated)', () => {
-        assert.strictEqual(wrongTokenClient.closeCode, 4401);
+      check('wrong token opens the socket (the token is ignored now)', () => {
+        assert.strictEqual(wrongTokenClient.ws.readyState, WebSocket.OPEN);
+        assert.strictEqual(wrongTokenClient.closeCode, null);
       });
-      // SEC-H1: a valid token WITHOUT a pairing id is refused at the
-      // upgrade (HTTP 403) — the token is shared across browsers, so
-      // it cannot stand in for the pairing the way it did before.
+      // SEC-H1: a caller WITHOUT a pairing id is refused at the
+      // upgrade (HTTP 403) — the token never stood in for the pairing.
       await assert.rejects(
         connectClient(t.url, '?token=' + TEST_TOKEN, { 'x-nexus-pairing': '' }),
         (err: unknown) => err instanceof Error && err.message === 'HTTP 403',
       );
-      check('valid token without a pairing is refused (HTTP 403)', () => {
-        assert.strictEqual(activeVoiceLiveCount(), 0);
+      check('no pairing is refused (HTTP 403) and creates no live session', () => {
+        assert.strictEqual(activeVoiceLiveCount(), 2, 'only the two accepted sockets hold sessions');
       });
-      check('rejected upgrades create no live session', () => {
-        assert.strictEqual(activeVoiceLiveCount(), 0);
-      });
+      // The two open sockets already hold this pairing's whole 2-call
+      // cap (VOICE_LIVE_MAX_SESSIONS_OTHER) — close them before the
+      // cookie client, or it would pool-full instead of opening.
+      noTokenClient.ws.close();
+      wrongTokenClient.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
       const cookieClient = await connectClient(t.url, '', { Cookie: `nexus_auth=${TEST_TOKEN}` });
       check('paired cookie opens the socket', () => {
         assert.strictEqual(cookieClient.ws.readyState, WebSocket.OPEN);

@@ -36,7 +36,7 @@
 // is registered — if no owner exists yet it becomes the owner.
 //
 // Enforcement lives in server.ts: the /api middleware after
-// requireServerAuth 403s a revoked pairing id (except /api/auth/*, so
+// the /api revocation middleware 403s a revoked pairing id (except /api/auth/*, so
 // a revoked browser can still re-pair and get a fresh id). The WS
 // upgrades (voice live, screencast) also check revocation and refuse
 // revoked pairings (R2 L-4); revoking closes the pairing's open voice

@@ -3,8 +3,9 @@
 // WebSocket (GET /api/live/:id/stream). The worker key stays server-side:
 // browsers cannot set headers on a WS handshake, so the worker takes the
 // key as a ?key= query param — this proxy supplies it, the browser never
-// does. Auth on this side is the same paired `nexus_auth` cookie or
-// one-time ?token= as the voice Live proxy (checkVoiceLiveAuth).
+// does. SERVER LOCK REMOVED (2026-12-05, user order): no server-token
+// gate on this side anymore; pairing revocation / pairing-id /
+// ownership checks below stay in force.
 //
 // Frames arrive change-driven from the worker (smoother than the 600 ms
 // screenshot polling of the SSE stream). If the worker WS is down, the
@@ -20,7 +21,6 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import { checkVoiceLiveAuth } from './voiceLive.ts';
 import { resolvePairingId } from '../auth.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
 import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive, workerBaseForLiveSession } from './browserWorker.ts';
@@ -233,10 +233,10 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 400, 'Bad Request', 'sessionId is required');
       return;
     }
-    if (!checkVoiceLiveAuth(req)) {
-      rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
-      return;
-    }
+    // SERVER LOCK REMOVED (2026-12-05, user order): the WS upgrade no
+    // longer requires the server token (the 401 branch is deleted).
+    // The pairing checks below (revocation, pairing id, ownership)
+    // are independent and stay in force.
     // R2 L-4: a revoked pairing may not open a new screencast stream.
     if (isPairingRevoked(resolvePairingId(req))) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
@@ -247,7 +247,7 @@ export function attachLiveScreencast(
     // this a revoked browser that drops its pairing cookie could still
     // watch a legacy-owned live tab. A paired browser always carries
     // its cookie on a same-origin WS upgrade; anything else must pair
-    // first (the lock screen is the recovery path, as for /api).
+    // first (POST /api/auth/pair).
     if (resolvePairingId(req) === null) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
       return;

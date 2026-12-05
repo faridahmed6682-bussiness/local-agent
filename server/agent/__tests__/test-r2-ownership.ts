@@ -473,9 +473,10 @@ await check('source: OAuth start binds the state; callback uses the binding, not
   assert.ok(serverText.includes('consumeOAuthStateOwner(state)'), 'oauth/callback must consume via the binding');
   assert.ok(serverText.includes('storeGitHubToken(token, \'oauth\', bound.pairingId)'), 'oauth/callback must store into the bound slot');
 });
-await check('source: /generated is auth-gated; token prints only when fresh', () => {
-  assert.ok(serverText.includes("app.use('/generated', requireServerAuth,"), '/generated must sit behind requireServerAuth');
-  assert.ok(serverText.includes('serverAuthTokenFresh'), 'the token must print only when freshly generated');
+await check('source: /generated is NOT behind the server lock anymore (lock removed 2026-12-05)', () => {
+  assert.ok(!serverText.includes("app.use('/generated', requireServerAuth,"), '/generated must NOT sit behind requireServerAuth anymore');
+  assert.ok(serverText.includes("app.use('/generated', express.static("), '/generated must still be served statically');
+  assert.ok(!serverText.includes('serverAuthTokenFresh'), 'the token-print block is deleted with the lock');
 });
 await check('source: SSRF gate wired into all four server-side fetch routes', () => {
   // R3 S01 M-3: the gate is fetchAllowlisted (redirect-safe — it

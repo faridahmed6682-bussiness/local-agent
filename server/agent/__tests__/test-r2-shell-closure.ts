@@ -50,10 +50,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PAIRING_B = 'bb'.repeat(16);
+// SERVER LOCK REMOVED (2026-12-05, user order): TOKEN is no longer a
+// credential — the server never initialises it and /api/* ignores the
+// Bearer header. api()/apiGet() still send it to prove a stale token
+// grants nothing; pairing ids below are seeded straight into the
+// child's data/pairings.json instead of via POST /api/auth/pair,
+// which cannot succeed without a server token anymore.
 const TOKEN = 'r2-shell-test-server-token-0123456789abcdef';
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 
-process.env.SERVER_AUTH_TOKEN = TOKEN;
 process.env.GITHUB_TOKEN_ENCRYPTION_KEY = '';
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
 process.env.AGENT_FIRESTORE_UID = '';
@@ -224,11 +229,15 @@ const childEnv: NodeJS.ProcessEnv = {
   ...process.env,
   NODE_ENV: 'production',
   PORT: String(PORT),
-  SERVER_AUTH_TOKEN: TOKEN,
   npm_config_fetch_retries: '0',
   npm_config_fetch_retry_mintimeout: '500',
   npm_config_fetch_retry_maxtimeout: '2000',
 };
+// Seed the owner + B + C pairings BEFORE the child boots — the child
+// caches the registry at boot (loadRegistry), so a file written after
+// boot would be invisible to it until restart.
+const { OWNER_ID, B_ID, C_ID } = await seedChildPairings();
+
 const child: ChildProcess = spawn(process.execPath, [tsxCli, serverTs], {
   cwd: TMP_DIR,
   env: childEnv,
@@ -305,22 +314,32 @@ async function apiGet(
   return { status: res.status, json, text };
 }
 
-/** Pair a fresh browser: POST the token, read the pairing id back
- * from the Set-Cookie header. The FIRST pair on a fresh server
- * claims ownership (first-pair-wins). */
-async function pairBrowser(): Promise<string> {
-  const res = await fetch(`${base}/api/auth/pair`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: TOKEN }),
-  });
-  assert.ok(res.ok, `pair failed: ${String(res.status)} ${await res.text()}`);
-  const cookies = res.headers.getSetCookie();
-  const found = cookies
-    .map((c) => c.match(/nexus_pair_id=([0-9a-f]{32})/))
-    .find((m) => m && m[1]);
-  assert.ok(found && found[1], `no nexus_pair_id in set-cookie: ${JSON.stringify(cookies)}`);
-  return found[1];
+/** Seed the child's pairing registry directly (SERVER LOCK REMOVED
+ * 2026-12-05: POST /api/auth/pair cannot succeed anymore — the server
+ * never initialises a token, so checkServerAuthToken rejects every
+ * token. The owner / B pairings the HTTP checks need are written
+ * straight into the child's data/pairings.json, which the server reads
+ * fresh per request. OWNER_ID claims ownership first-pair-wins style;
+ * B_ID is a plain non-owner pairing. */
+async function seedChildPairings(): Promise<{ OWNER_ID: string; B_ID: string; C_ID: string }> {
+  const OWNER_ID = 'aa'.repeat(16);
+  const B_ID = 'bb'.repeat(16);
+  const C_ID = 'cc'.repeat(16);
+  const now = Date.now();
+  await fs.mkdir(path.join(TMP_DIR, 'data'), { recursive: true });
+  await fs.writeFile(
+    path.join(TMP_DIR, 'data', 'pairings.json'),
+    JSON.stringify({
+      [OWNER_ID]: { createdAt: now, lastSeenAt: now, isOwner: true },
+      [B_ID]: { createdAt: now, lastSeenAt: now },
+      // C is seeded now too: the child caches the registry at boot
+      // (loadRegistry), so a pairing added to the file later would be
+      // invisible to it until restart. The M-6 check adopts it below.
+      [C_ID]: { createdAt: now, lastSeenAt: now },
+    }, null, 2),
+    'utf-8',
+  );
+  return { OWNER_ID, B_ID, C_ID };
 }
 
 async function pkgScripts(): Promise<Record<string, string>> {
@@ -340,9 +359,7 @@ try {
 }
 
 if (!bootFailed) {
-  // Pair the owner first (claims ownership), then pairing B.
-  const OWNER_ID = await pairBrowser();
-  const B_ID = await pairBrowser();
+
 
   // --- C-1: pairing B gets an honest 403, never a shell ------------------
   await check('C-1 B install-package is refused (403) before npm runs', async () => {
@@ -366,19 +383,23 @@ if (!bootFailed) {
   });
 
   // --- R3 S01 C-1: dropping the cookie no longer makes B the owner -----
-  await check('C-1 no-cookie install-package is refused (401 pairing-required) — the R3 proof case', async () => {
+  // SERVER LOCK REMOVED (2026-12-05, user order): the old 401 came from
+  // requireServerAuth, which is unmounted now. A no-cookie caller is
+  // refused by the route's own owner gate instead — 403, and the
+  // malicious scripts still never run.
+  await check('C-1 no-cookie install-package is refused (403 owner-only) — the R3 proof case', async () => {
     const r = await api('/api/tools/install-package', null, { packageName: 'r2-pwn-pkg' });
-    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'node_modules', 'r2-pwn-pkg')), false);
   });
-  await check('C-1 no-cookie lint-project is refused (401 pairing-required) — the R3 proof case', async () => {
+  await check('C-1 no-cookie lint-project is refused (403 owner-only) — the R3 proof case', async () => {
     const r = await api('/api/tools/lint-project', null);
-    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-lint')), false, 'pwned-lint marker exists — the lint script executed');
   });
-  await check('C-1 no-cookie bash is refused (401 pairing-required) — the R3 proof case', async () => {
+  await check('C-1 no-cookie bash is refused (403 owner-only) — the R3 proof case', async () => {
     const r = await api('/api/tools/bash', null, { command: 'echo PROBE_NOCOOKIE' });
-    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
   });
   await check('C-1 no-cookie pairing-list is refused (403)', async () => {
     const r = await apiGet('/api/auth/pairings', null);
@@ -404,9 +425,9 @@ if (!bootFailed) {
   // first-claim rule is owner-only, so a non-owner may not claim an
   // unclaimed store by importing into it (the old 502 expectation
   // contradicted the B-read 403 directly above it).
-  await check('C-1 no-cookie google-cookies read is refused (401 pairing-required)', async () => {
+  await check('C-1 no-cookie google-cookies read is refused (403 owner-only; lock removed 2026-12-05)', async () => {
     const r = await apiGet('/api/browser/live/google-cookies', null);
-    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
   });
   await check('C-1 B google-cookies read is refused (403): the store is unclaimed and may hold the owner\'s pre-fix cookies', async () => {
     const r = await apiGet('/api/browser/live/google-cookies', B_ID);
@@ -528,7 +549,7 @@ if (!bootFailed) {
 
   // --- R3 S01 M-6: the owner's second browser is adopted, then passes ---
   await check('M-6 a third paired browser is NOT the owner (lint 403)', async () => {
-    const C_ID = await pairBrowser();
+    // C_ID was seeded before boot (see seedChildPairings).
     const r = await api('/api/tools/lint-project', C_ID);
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     const adopted = await api(`/api/auth/pairings/${C_ID}/adopt-owner`, OWNER_ID, {});
@@ -546,12 +567,11 @@ if (!bootFailed) {
     const lintCookie = await api('/api/tools/lint-project', B_ID);
     assert.strictEqual(lintCookie.status, 403, `expected 403, got ${String(lintCookie.status)}: ${lintCookie.text.slice(0, 200)}`);
     const lintNoCookie = await api('/api/tools/lint-project', null);
-    // SEC-H1 (Phase 2): a caller with no pairing id at all is refused
-    // by the pairing gate with 401 + SERVER_AUTH_REQUIRED (pair again)
-    // instead of reaching the route's 403 — the refusal still holds,
-    // and the lock screen is the recovery path.
-    assert.strictEqual(lintNoCookie.status, 401, `expected 401, got ${String(lintNoCookie.status)}: ${lintNoCookie.text.slice(0, 200)}`);
-    assert.ok(lintNoCookie.text.includes('SERVER_AUTH_REQUIRED'), 'the pairing-required 401 must carry the lock-screen code');
+    // SERVER LOCK REMOVED (2026-12-05, user order): the old 401 +
+    // SERVER_AUTH_REQUIRED came from requireServerAuth. A caller with
+    // no pairing id at all is now refused by the route's own owner
+    // gate — 403 — and there is no lock screen to recover through.
+    assert.strictEqual(lintNoCookie.status, 403, `expected 403, got ${String(lintNoCookie.status)}: ${lintNoCookie.text.slice(0, 200)}`);
   });
 }
 

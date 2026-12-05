@@ -72,12 +72,10 @@
 // displayed, and the server's close-time save runs once per session
 // by construction.
 //
-// Auth: WS cannot set an Authorization header, so the upgrade is accepted on
-// the paired `nexus_auth` cookie (same credential as /api/*) or — only as a
-// retry after the server closes a no-auth upgrade with close code 4401
-// (R2 voice N3) — a `?token=` query param, checked with
-// checkServerAuthToken. The token is never logged (req.url is never logged
-// on this path).
+// Auth: SERVER LOCK REMOVED (2026-12-05, user order) — the WS upgrade
+// no longer requires the paired `nexus_auth` cookie or a token; the
+// upgrade is accepted. Pairing revocation / pairing-id checks below
+// are independent and stay in force.
 //
 // Failover: keys come from the modelChain pool (env + dashboard + secrets
 // pool — the same list the chat chain uses) via readGeminiKeysFromStores,
@@ -122,7 +120,6 @@ import {
   type LiveServerMessage,
 } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
-import { checkServerAuthToken, SERVER_AUTH_COOKIE } from '../auth.ts';
 import { readGeminiKeysFromStores } from './modelChain.ts';
 import {
   isKeyUsable,
@@ -299,16 +296,6 @@ export const VOICE_LIVE_LEASE_HEARTBEAT_MS = 5 * 60 * 1000;
  * the socket closes with this code so the client can tell a full pool
  * from a sleeping server and fail fast instead of wake-retrying. */
 export const VOICE_LIVE_POOL_FULL_CLOSE_CODE = 1013;
-
-/** R2 voice N3: close code sent when the WS upgrade carries no usable
- * auth (no paired cookie, no valid `?token=`). A browser WebSocket
- * cannot see an HTTP status, so — like the pool-full path above — the
- * upgrade is ACCEPTED and the socket closes at once with this code, so
- * the client can tell "unauthenticated" from a sleeping server and
- * retry ONCE with the stored token instead of burning wake-retries.
- * Must match LIVE_UNAUTHENTICATED_CLOSE_CODE in src/lib/liveCall.ts
- * (pinned by test-r2-voice-fixes.ts). */
-export const VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE = 4401;
 
 /** Dedupe key for one final transcript line (audit A20 M77): the session
  * id + the speaking side + a hash of the text. R1 voice H1: a per-session
@@ -656,55 +643,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// ---------------------------------------------------------------------------
-// Auth for the WS upgrade: paired cookie first, else `?token=` — but ONLY
-// as a retry after a 4401 close (R2 voice N3). Browsers cannot set an
-// Authorization header on a WebSocket handshake. req.url is NEVER
-// logged — it may contain the token.
-//
-// R1 L6 (ACCEPTED RISK — documented, not rebuilt), CORRECTED in R2 (N3):
-// the ?token= fallback puts the install-wide server token in the URL. The
-// cookie path is primary and is what browsers use; the query path exists
-// only for non-browser WS clients that cannot send the cookie, AND for a
-// browser whose cookie is absent — the client first connects WITHOUT the
-// token, and only appends ?token= after the server closes that upgrade
-// with code 4401 (unauthenticated). A paired browser with a valid cookie
-// therefore NEVER sends ?token=. (The R1 record claimed the query path
-// was fallback-only, but the shipped client sent ?token= on EVERY
-// connect — R2 N3 makes the record true.)
-// A ?token= URL must NEVER be shared, pasted into chat/logs/tickets,
-// bookmarked, or recorded by a proxy/CDN in front of the site — anyone
-// holding it bypasses the server lock until SERVER_AUTH_TOKEN is rotated.
-// The one-time upgrade-ticket alternative was considered and deliberately
-// NOT built (carried as accepted risk): the exposure requires the URL
-// itself to leak, and the cookie already covers every browser client.
-// This auth is also reused by the screencast proxy
-// (liveScreencastProxy.ts) — the same warning applies there.
-// ---------------------------------------------------------------------------
-export function checkVoiceLiveAuth(req: {
-  headers: { cookie?: string | string[] };
-  url?: string;
-}): boolean {
-  const rawCookie = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie || '';
-  for (const part of rawCookie.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    let value = '';
-    try {
-      value = decodeURIComponent(part.slice(idx + 1).trim());
-    } catch {
-      continue;
-    }
-    if (part.slice(0, idx).trim() === SERVER_AUTH_COOKIE && checkServerAuthToken(value)) return true;
-  }
-  try {
-    const token = new URL(req.url || '', 'http://localhost').searchParams.get('token') || '';
-    if (token && checkServerAuthToken(token)) return true;
-  } catch {
-    /* malformed URL — unauthenticated */
-  }
-  return false;
-}
+// SERVER LOCK REMOVED (2026-12-05, user order): checkVoiceLiveAuth (the
+// paired-cookie / ?token= gate on the WS upgrade) is deleted — the
+// upgrade is accepted without a server token. The pairing checks in
+// attachVoiceLive (revocation, pairing id) are independent and stay.
 
 // ---------------------------------------------------------------------------
 // One browser connection <-> one Live session.
@@ -1679,23 +1621,10 @@ export function attachVoiceLive(
       return;
     }
     if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
-    if (!checkVoiceLiveAuth(req)) {
-      // R2 voice N3: a bare HTTP 401 is indistinguishable from a sleeping
-      // server to a browser WebSocket (no status is exposed), so — like
-      // the pool-full path below — the upgrade is ACCEPTED and the socket
-      // closes at once with 4401 (unauthenticated). The client retries
-      // ONCE with the stored ?token= on that code, and only on that
-      // code; a paired browser with a valid cookie never sends the
-      // token at all. Nothing is created for the rejected upgrade.
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        try {
-          ws.close(VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE, 'unauthenticated');
-        } catch {
-          /* already closed */
-        }
-      });
-      return;
-    }
+    // SERVER LOCK REMOVED (2026-12-05, user order): the WS upgrade no
+    // longer requires the paired `nexus_auth` cookie or `?token=` — the
+    // upgrade is accepted and the session proceeds. The pairing checks
+    // below (revocation, pairing id) are independent and stay in force.
     // R2 L-4: a revoked pairing may not open new voice sessions (the
     // /api middleware refuses it, but the WS upgrade path never checked).
     if (isPairingRevoked(resolvePairingId(req))) {
@@ -1708,8 +1637,7 @@ export function attachVoiceLive(
     // without this check a revoked browser that drops its pairing
     // cookie could still open a live call as the legacy owner. A paired
     // browser always carries its cookie on a same-origin WS upgrade;
-    // anything else must pair first (the lock screen is the recovery
-    // path, as for /api).
+    // anything else must pair first (POST /api/auth/pair).
     if (resolvePairingId(req) === null) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
       return;

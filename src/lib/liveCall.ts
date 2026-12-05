@@ -52,7 +52,6 @@
 // push-to-talk. Every close path stops the mic tracks, stops playback and
 // closes the socket (app fixes: cancellation handlers, mic-leak).
 
-import { getServerToken } from './serverAuth';
 import {
   BrowserLiveCallAudio,
   decodePcm16Base64,
@@ -87,12 +86,12 @@ export const LIVE_ENDED_MESSAGE = 'The live call ended. Use push-to-talk to cont
 export const LIVE_POOL_FULL_MESSAGE =
   'Too many live calls — close one and retry.';
 
-/** R2 voice N3: the server closes a no-auth WS upgrade with this code
- * (see VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE in
- * server/agent/voiceLive.ts — the two must match, pinned by
- * test-r2-voice-fixes.ts). A browser WebSocket cannot see an HTTP
- * status, so this code is the ONLY signal that the cookie path failed
- * and a retry with the stored ?token= is worth trying. */
+/** R2 voice N3 (superseded 2026-12-05 by the server-lock removal): the
+ * server used to close a no-auth WS upgrade with this code (see the
+ * deleted VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE in
+ * server/agent/voiceLive.ts). The server never sends 4401 anymore, but
+ * the client still fails fast with the pairing message if one ever
+ * arrives, instead of burning wake-retries on an auth failure. */
 export const LIVE_UNAUTHENTICATED_CLOSE_CODE = 4401;
 
 export const LIVE_AUTH_FAILED_MESSAGE =
@@ -291,15 +290,10 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
  * never log the returned URL. Audit A20 H34: the active chat's
  * conversationId rides on the URL so the call records into the open
  * chat (the server binds it to the caller).
- * R1 voice L5: `?token=` puts the durable SERVER_AUTH_TOKEN in the
- * query string, so it can land in Render/proxy access logs outside the
- * server's control (the server itself never logs req.url on this path).
- * R2 voice N3: the token is appended ONLY as a retry after the server
- * closes a no-token upgrade with close code 4401 (unauthenticated) —
- * connectOnce() passes '' first and only passes the stored token on
- * that code. A paired browser with a valid cookie therefore never sends
- * `?token=`; it stays only as the fallback for browsers where the paired cookie
- * is absent — prefer the cookie, and never put the token in any other URL. */
+ * SERVER LOCK REMOVED (2026-12-05, user order): the `?token=` fallback
+ * is gone — no token is ever passed (connectOnce() always passes ''),
+ * so no server token can land in Render/proxy access logs. The `token`
+ * parameter stays only so the signature is unchanged; pass ''. */
 export function buildLiveWsUrl(origin: string, token: string, conversationId?: string): string {
   const wsOrigin = origin.replace(/^http/, 'ws');
   const url = new URL(LIVE_WS_PATH, wsOrigin);
@@ -351,8 +345,7 @@ export class LiveCallClient {
    * detaches every handler that could settle the attempt, so the
    * settle is tracked here and resolved from closeSocket() with
    * false; otherwise start() would await the attempt forever.
-   * Cleared when the attempt settles; the 4401 retry re-points it
-   * at the retry's settle (same outer promise). */
+   * Cleared when the attempt settles. */
   private pendingConnectSettle: ((ok: boolean) => void) | null = null;
 
   /** Take (and clear) a recorded pool-full rejection, if any. A method —
@@ -559,23 +552,22 @@ export class LiveCallClient {
 
   /** One connect attempt: resolves true on the server's `ready`, false on
    * any close/error/timeout before it. The 20 s watchdog bounds the wait.
-   * R2 voice N3: the FIRST socket carries NO token — the paired cookie
-   * authenticates it. Only when the server closes that upgrade with
-   * code 4401 (unauthenticated) is the attempt retried ONCE with the
-   * stored token, inside the same watchdog budget. Any other pre-ready
-   * failure (sleeping server, pool-full, no-keys) never sees the token. */
+   * SERVER LOCK REMOVED (2026-12-05, user order): the socket never
+   * carries a token and a 4401 close is never retried with one — the
+   * server no longer sends 4401 and no token exists. Any pre-ready
+   * failure (sleeping server, pool-full, no-keys, 4401) fails fast. */
   private connectOnce(): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       const deadline = Date.now() + this.setupTimeoutMs;
-      const attempt = (withToken: boolean): void => {
-        const url = buildLiveWsUrl(this.origin, withToken ? getServerToken() : '', this.conversationId);
+      const attempt = (): void => {
+        const url = buildLiveWsUrl(this.origin, '', this.conversationId);
         let socket: LiveSocket;
         try {
           socket = this.socketFactory(url);
         } catch {
-          // R3 voice R3-3: a factory throw on the 4401 retry would
-          // otherwise leave pendingConnectSettle pointing at the first
-          // sub-attempt's orphaned settle — clear it so the tracker
+          // R3 voice R3-3: a factory throw mid-connect would
+          // otherwise leave pendingConnectSettle pointing at the
+          // orphaned settle — clear it so the tracker
           // only ever names a live attempt's settle.
           this.pendingConnectSettle = null;
           resolve(false);
@@ -594,8 +586,8 @@ export class LiveCallClient {
         // R3 voice R3-3: track the attempt's settle so closeSocket()
         // can resolve it when end() detaches the socket mid-connect.
         this.pendingConnectSettle = settle;
-        // One watchdog budget for both sub-attempts: the 4401 retry
-        // must not double the worst-case wait per outer attempt.
+        // One watchdog budget for the attempt: the worst-case wait per
+        // outer attempt is bounded by the deadline.
         this.watchdog = setTimeout(() => { settle(false); }, Math.max(1, deadline - Date.now()));
         socket.onopen = () => {
           // Audit A20 H34 (belt-and-braces): the conversation id rides the
@@ -649,30 +641,20 @@ export class LiveCallClient {
         };
         socket.onerror = () => { settle(false); };
         socket.onclose = (ev: CloseEvent) => {
-          // R2 voice N3: 4401 means the cookie path failed — retry once
-          // WITH the stored token, and only when one is stored and this
-          // attempt did not already carry it. Any other close code is a
-          // plain failure: the token stays out of the URL.
-          if (ev.code === LIVE_UNAUTHENTICATED_CLOSE_CODE && !withToken && getServerToken()) {
-            // Clear this attempt's watchdog first: the retry runs under
-            // the same deadline, and a stale timeout would settle the
-            // outer promise false under the retry's feet.
-            this.clearWatchdog();
-            this.detachSocket(socket);
-            attempt(true);
-            return;
-          }
+          // SERVER LOCK REMOVED (2026-12-05): a 4401 close is never
+          // retried with a token — there is none. It fails fast with
+          // the pairing message instead of burning the wake-retries.
           if (ev.code === LIVE_UNAUTHENTICATED_CLOSE_CODE) {
-            // No token to retry with, or the token was rejected too —
-            // start() fails fast with the pairing message instead of
-            // burning the wake-retries on an auth failure that cannot
-            // succeed.
+            // The server no longer sends 4401 (lock removed 2026-12-05);
+            // if one ever arrives, fail fast with the pairing message
+            // instead of burning the wake-retries on an auth failure
+            // that cannot succeed.
             this.authFailedMessage = LIVE_AUTH_FAILED_MESSAGE;
           }
           settle(false);
         };
       };
-      attempt(false);
+      attempt();
     });
   }
 

@@ -9,7 +9,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Loader2, AlertCircle, LogOut } from 'lucide-react';
-import { getServerToken, pairServerToken } from '../lib/serverAuth';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface Connection {
@@ -111,16 +110,11 @@ export const GitHubConnectButton: React.FC = () => {
   }, [notice]);
 
   // Start the OAuth authorize flow. /api/github/oauth/start is a top-level
-  // navigation, so it authenticates via the `nexus_auth` cookie, not the
-  // Authorization header — re-issue the cookie first (best-effort) so the
-  // navigation still works if the cookie was cleared while the localStorage
-  // token survived. Without the cookie the server answers 401 JSON instead
-  // of redirecting to github.com.
+  // navigation. SERVER LOCK REMOVED (2026-12-05, user order): the
+  // best-effort re-pair that used to re-issue the `nexus_auth` cookie
+  // from the stored server token is deleted — there is no token anymore
+  // and /api/* is public, so the navigation proceeds directly.
   const startOAuth = async (): Promise<void> => {
-    const token = getServerToken();
-    if (token) {
-      try { await pairServerToken(token); } catch { /* cookie may already exist — navigate anyway */ }
-    }
     window.location.href = '/api/github/oauth/start';
   };
 

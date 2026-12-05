@@ -170,27 +170,31 @@ check('N2: LiveCallClient promotes interims on end() and on unexpected close', (
   assertPresent(LIVE_CALL, 'lastInterimAssistant', 'liveCall.ts tracks the last assistant interim');
 });
 
-// --- N3: ?token= only as a retry after a 4401 close ---------------------
+// --- N3 (SUPERSEDED 2026-12-05 by the server-lock removal, user order):
+// ?token= is gone entirely — the server accepts the WS upgrade without
+// a token and never sends 4401; the client never sends a token and
+// fails fast if a 4401 ever arrives. ---------------------
 
-check('N3: server and client agree on the 4401 unauthenticated code', () => {
-  const serverCode = VOICE_LIVE.match(/VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE = (\d+)/)?.[1];
+check('N3 (lock removed): client still defines 4401; server no longer defines or sends it', () => {
   const clientCode = LIVE_CALL.match(/LIVE_UNAUTHENTICATED_CLOSE_CODE = (\d+)/)?.[1];
-  assert.strictEqual(serverCode, '4401', 'server close code must be 4401');
-  assert.strictEqual(clientCode, '4401', 'client close code must be 4401');
-  assert.strictEqual(serverCode, clientCode, 'server and client 4401 codes must match');
+  assert.strictEqual(clientCode, '4401', 'client close code must stay 4401');
+  assertAbsent(VOICE_LIVE, 'VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE', 'server must not define the 4401 code anymore');
+  assertAbsent(VOICE_LIVE, 'export function checkVoiceLiveAuth', 'server must not define the token gate anymore');
+  assertAbsent(VOICE_LIVE, 'checkVoiceLiveAuth(req)', 'server must not call the token gate anymore');
+  assertPresent(VOICE_LIVE, 'SERVER LOCK REMOVED', 'voiceLive.ts must carry the lock-removed note');
 });
 
-check('N3: server closes a no-auth upgrade with 4401, never a bare 401', () => {
-  assertPresent(VOICE_LIVE, 'ws.close(VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE', 'voiceLive.ts 4401 close');
+check('N3 (lock removed): server accepts the upgrade without auth, never a 4401 close or a 401', () => {
+  assertAbsent(VOICE_LIVE, 'ws.close(VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE', 'voiceLive.ts must not close with 4401 anymore');
   assertAbsent(VOICE_LIVE, "rejectUpgrade(socket, 401, 'Unauthorized'", 'voiceLive.ts must not 401 the voice upgrade');
-  assertPresent(VOICE_LIVE, 'R2 voice N3', 'voiceLive.ts must carry the N3 correction');
-  assertPresent(VOICE_LIVE, 'NEVER sends ?token=', 'voiceLive.ts accepted-risk record must state the cookie-paired browser never sends the token');
+  assertPresent(VOICE_LIVE, 'SERVER LOCK REMOVED', 'voiceLive.ts must carry the lock-removed note');
 });
 
-check('N3: client connects without a token first and retries only on 4401', () => {
-  assertPresent(LIVE_CALL, "buildLiveWsUrl(this.origin, withToken ? getServerToken() : '', this.conversationId)", 'connectOnce passes no token on the first attempt');
-  assertPresent(LIVE_CALL, 'ev.code === LIVE_UNAUTHENTICATED_CLOSE_CODE && !withToken && getServerToken()', 'connectOnce retries with the token only on 4401');
-  assertPresent(LIVE_CALL, 'LIVE_AUTH_FAILED_MESSAGE', '4401 with no usable token fails fast with the pairing message');
+check('N3 (lock removed): client never sends a token; a 4401 fails fast with the pairing message', () => {
+  assertPresent(LIVE_CALL, "buildLiveWsUrl(this.origin, '', this.conversationId)", 'connectOnce passes no token, ever');
+  assertAbsent(LIVE_CALL, 'getServerToken()', 'liveCall.ts must not read a stored server token anymore');
+  assertAbsent(LIVE_CALL, 'withToken', 'connectOnce must have no token-retry attempt anymore');
+  assertPresent(LIVE_CALL, 'LIVE_AUTH_FAILED_MESSAGE', '4401 still fails fast with the pairing message');
 });
 
 // --- N4: one-chunk TTS prefetch ----------------------------------------

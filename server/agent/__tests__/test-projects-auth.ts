@@ -1,15 +1,18 @@
 // /projects dotfile/secret deny-list (C1, 2026-12-02): the fallback
 // handler used to serve any file inside projects/ — including .env,
 // google-services.json and *.pem — to anyone with a guessable session
-// id. isForbiddenProjectFile is the deny check the handler now applies
-// (on top of requireServerAuth on the whole /projects mount).
+// id. isForbiddenProjectFile is the deny check the handler now applies.
+// (SERVER LOCK REMOVED 2026-12-05, user order: the requireServerAuth
+// gate that used to sit on the whole /projects mount is gone; the
+// deny-list + ownership checks below are what still protect secrets.)
 //
 // Run: npx tsx server/agent/__tests__/test-projects-auth.ts
 // Exit 0 on pass, non-zero on failure.
 
 import assert from 'node:assert';
 
-process.env.SERVER_AUTH_TOKEN = 'test-server-token';
+// SERVER LOCK REMOVED (2026-12-05): no SERVER_AUTH_TOKEN is needed to
+// import server.ts anymore — the token is never initialised.
 
 const { isForbiddenProjectFile, PROJECT_SECRET_FILE_NAMES } = await import('../../../server.ts');
 

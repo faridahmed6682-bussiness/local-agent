@@ -1,8 +1,7 @@
 // Per-chat memory routes — docs/PER_CHAT_MEMORY.md (verbatim contract).
 //
-// Mounted by server.ts under the existing /api requireServerAuth mount
-// (this module adds NO auth of its own — these routes inherit server auth
-// automatically). Do NOT mount here.
+// Mounted by server.ts under /api — public since the server lock was
+// removed 2026-12-05 (this module adds NO auth of its own). Do NOT mount here.
 //
 //   GET  /api/chat-memory/:conversationId        { memory }
 //   POST /api/chat-memory/:conversationId/record { turn } -> { ok, updatedAtMs }

@@ -9,7 +9,7 @@ import {
   Lock
 } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
-import { getServerToken, pairServerTokenDetailed, fetchPairings, adoptPairing, fetchOwnPairingStatus } from '../lib/serverAuth';
+import { fetchPairings, adoptPairing, fetchOwnPairingStatus } from '../lib/serverAuth';
 import type { PairingInfo } from '../lib/serverAuth';
 
 /** Short "x minutes/hours/days ago" for a pairing's last-seen time. */
@@ -66,8 +66,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // R3 S01 C-1/M-6: owner powers belong to a recorded owner pairing,
   // not to "no pairing cookie". A browser that was never paired — or
   // whose pairing was wiped by a redeploy — gets 403 on Verify/Lint/
-  // Install until it pairs once. One tap re-pairs with the stored
-  // token (no paste needed); the first pairing claims ownership.
+  // Install until it pairs once.
+  // SERVER LOCK REMOVED (2026-12-05, user order): pairing with the
+  // server token is no longer possible — the token no longer exists.
+  // The button below no-ops to 'no-token'; a fresh browser gains owner
+  // access by adoption from an owner browser (Paired browsers list).
   // R4 S05 H1: pairing does NOT always grant ownership — a second
   // browser registers as a non-owner, and the old button still claimed
   // success while Verify/Lint/Install kept 403ing. The
@@ -77,48 +80,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // R4 S01 F7 redeploy race: after a data wipe the owner re-pairs
   // first and re-claims, and a second browser that paired first by
   // accident is adopted from here instead of being stuck.
+  // SERVER LOCK REMOVED (2026-12-05, user order): repairPairing can no
+  // longer pair — there is no server token anymore. It no-ops to
+  // 'no-token'; the states below stay so the button renders honestly.
   type PairingState = 'idle' | 'busy' | 'done-owner' | 'done-nonowner' | 'failed' | 'no-token';
   const [pairing, setPairing] = useState<PairingState>('idle');
   const repairPairing = async () => {
     if (pairing === 'busy') return;
-    const token = getServerToken();
-    if (!token.trim()) {
-      // A never-paired browser holds no token — posting '' would just
-      // 401. Say so instead of failing silently.
-      setPairing('no-token');
-      return;
-    }
-    setPairing('busy');
-    try {
-      const result = await pairServerTokenDetailed(token);
-      if (!result.ok) {
-        setPairing('failed');
-        return;
-      }
-      if (result.isOwner === true) {
-        setPairing('done-owner');
-        window.location.reload();
-        return;
-      }
-      if (result.isOwner === false) {
-        // Paired, but NOT an owner: reloading would change nothing, so
-        // say so plainly instead of promising owner access.
-        setPairing('done-nonowner');
-        return;
-      }
-      // Older server without isOwner in the pair answer: the pairings
-      // list is owner-only, so 200 means owner, 403 means paired but
-      // not an owner.
-      try {
-        await fetchPairings();
-        setPairing('done-owner');
-        window.location.reload();
-      } catch (e) {
-        setPairing(e instanceof Error && e.message === 'not-owner' ? 'done-nonowner' : 'failed');
-      }
-    } catch {
-      setPairing('failed');
-    }
+    // SERVER LOCK REMOVED (2026-12-05, user order): there is no server
+    // token anymore, so pairing is not possible — no-op to 'no-token'.
+    setPairing('no-token');
   };
 
   // R4 S05 H1: the pairings list (owner-only on the server). Loaded
@@ -227,7 +198,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               for a browser that gets 403 on owner-only actions. R4 S05
               H1: the label reports the real outcome — a second browser
               pairs as a NON-owner, so it must never claim "Paired"
-              while owner actions still 403. */}
+              while owner actions still 403. SERVER LOCK REMOVED
+              (2026-12-05): the button now no-ops to 'no-token' — see
+              repairPairing. */}
           <button
             onClick={() => { void repairPairing(); }}
             disabled={pairing === 'busy'}
@@ -250,10 +223,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {pairing === 'done-nonowner'
                     ? 'This browser is paired, but owner access (Verify, Lint, Install) needs adopting from your owner browser — see Paired browsers below.'
                     : pairing === 'no-token'
-                    ? 'Unlock from the lock screen first (paste the server token once), then pair.'
+                    ? 'The server lock was removed, so pairing with a token is no longer possible. Ask the owner browser to adopt this browser from Paired browsers below.'
                     : pairing === 'failed'
                     ? 'Could not pair — check the server is up, or ask the owner browser to adopt this browser.'
-                    : 'Register this browser with the server — no token paste needed. The first pairing claims owner access; later browsers are adopted from an owner browser.'}
+                    : 'Pairing with a token is no longer available (server lock removed 2026-12-05). A fresh browser gains owner access by adoption from an owner browser — see Paired browsers below.'}
                 </div>
               </div>
             </div>

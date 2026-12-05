@@ -1,9 +1,8 @@
 // Memory routes — durable memory status + manual sync.
 //
-// Mounted by the coordinator under the existing /api requireServerAuth
-// mount in server.ts (this module adds NO auth of its own — these routes
-// inherit server auth automatically). Do NOT mount here; do NOT touch
-// server.ts.
+// Mounted by the coordinator under /api in server.ts — public since
+// the server lock was removed 2026-12-05 (this module adds NO auth of
+// its own). Do NOT mount here; do NOT touch server.ts.
 //
 //   GET  /api/memory/status    { mode, configured, uidLinked, uid, counts, lastSyncAtMs }
 //   POST /api/memory/sync      runs syncDown + syncUp, returns their counts

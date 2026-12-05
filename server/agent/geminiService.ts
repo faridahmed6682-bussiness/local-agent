@@ -3610,18 +3610,19 @@ function isPathInside(dir: string, target: string): boolean {
 
 // Server-side tool executor
 /** Same-origin auth headers for server-side self-fetches (C1, 2026-12-02):
- * /projects is auth-gated, so verify_live_preview's own fetch of the
- * preview URL must present the server token — otherwise every build
- * fails verification with a 401. The header is attached ONLY for this
- * server's own URLs (127.0.0.1/localhost, or the public origin from
+ * SERVER LOCK REMOVED (2026-12-05, user order): the server token is
+ * never initialised anymore, so getServerAuthToken() returns null and
+ * this always returns {} — self-fetches carry no auth, and /api/* and
+ * /projects are public. The header is attached ONLY for this server's
+ * own URLs (127.0.0.1/localhost, or the public origin from
  * execCtx.origin / env) — never for an arbitrary model-supplied URL.
  * R4 S01 F4: `modelSupplied` MUST be true for any URL the model chose
  * (webFetch) — attaching the token there let a second pairing's agent
  * fetch the site's own /api/* as the legacy owner and read the owner's
  * data with no pairing cookie. A model fetch of the site's own API
- * carries no credentials now, so /api/* answers 401; server-constructed
- * self-fetches (verify_live_preview, restart_dev_server) keep the
- * token. Exported for tests. */
+ * carries no credentials; server-constructed self-fetches
+ * (verify_live_preview, restart_dev_server) need none anymore either.
+ * Exported for tests. */
 export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, modelSupplied: boolean = false): Record<string, string> {
   if (modelSupplied) return {};
   const token = getServerAuthToken();
@@ -7134,10 +7135,11 @@ export async function executeServerTool(
           ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
           : '/projects/index.html';
         try {
-          // R1 F-04: /projects is auth-gated with no loopback bypass, so
-          // the old headerless fetch always 401'd on a locked server and
-          // the tool could never succeed in production. Send the same
-          // self-fetch auth checkPreviewPage uses (selfFetchHeaders).
+          // R1 F-04 (lock removed 2026-12-05): /projects used to be
+          // auth-gated with no loopback bypass, so the old headerless
+          // fetch always 401'd on a locked server and the tool could
+          // never succeed in production. The mount is public now;
+          // selfFetchHeaders is kept for the same call shape.
           const previewUrl = `http://127.0.0.1:${String(port)}${previewPath}`;
           const res = await fetch(previewUrl, { headers: selfFetchHeaders(previewUrl, execCtx), signal: AbortSignal.timeout(5000) });
           const body = await res.text();
@@ -7600,7 +7602,9 @@ export async function executeServerTool(
           // R4 S01 F4: the direct fetch is model-supplied, so it never
           // carries the server token (selfFetchHeaders(..., true)) —
           // the token used to let a second pairing fetch the site's own
-          // /api/* as the legacy owner. Without it /api/* answers 401.
+          // /api/* as the legacy owner. Without it the fetch carries no
+          // credentials (and the server lock is removed, so no token
+          // exists to attach at all).
           const res = await fetchAllowlisted(targetUrl, { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000) });
           // M10: an HTTP error page is not a successful fetch — the old
           // code returned success:true with the error page as content,

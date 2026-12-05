@@ -339,9 +339,9 @@ function asOptionalString(body: Record<string, unknown>, field: string): string 
 }
 
 /**
- * POST /api/voice/speak handler. Auth comes from the /api
- * requireServerAuth mount in server.ts (this module adds none of its
- * own). Never returns key material — only audio bytes + metadata.
+ * POST /api/voice/speak handler. Public since the server lock was
+ * removed 2026-12-05 (this module adds none of its own auth).
+ * Never returns key material — only audio bytes + metadata.
  *
  * Audit A20 H35: the conversationId is bound to the caller's pairing
  * exactly like the live path (bindVoiceConversationId) BEFORE any

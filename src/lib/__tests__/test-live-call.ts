@@ -803,168 +803,89 @@ async function main(): Promise<void> {
     assert.strictEqual(sanitizeForSpeech('x'.repeat(9000)).length, 9000);
   });
 
-  // 11. R1 voice L5: the token-in-URL exposure is documented at
-  // buildLiveWsUrl — `?token=` puts the durable server-lock token in
-  // the query string (Render/proxy logs), so it stays only as the
-  // fallback for browsers where the paired cookie is absent.
-  // R2 voice N3: the fallback is now a retry AFTER a 4401 close, not
-  // a token on every connect — the comment must say so.
-  check('buildLiveWsUrl documents the token-in-URL exposure (L5)', () => {
+  // 11. SERVER LOCK REMOVED (2026-12-05, user order): there is no
+  // server token anymore, so `?token=` is never sent — buildLiveWsUrl
+  // documents the removal, and connectOnce() always passes ''.
+  check('buildLiveWsUrl documents the removed token-in-URL fallback (lock removed)', () => {
     const src = fs.readFileSync(
       path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'liveCall.ts'),
       'utf8',
     );
-    assert.ok(src.includes('R1 voice L5'), 'liveCall.ts must carry the L5 note');
-    assert.ok(src.includes('Render/proxy access logs'), 'L5 note must name the log exposure');
-    assert.ok(src.includes('fallback for browsers where the paired cookie'), 'L5 note must say the token is fallback-only');
-    assert.ok(src.includes('R2 voice N3'), 'liveCall.ts must carry the N3 retry correction');
-    assert.ok(src.includes('4401'), 'N3 note must name the 4401 retry signal');
-    assert.ok(src.includes('ONLY as a retry'), 'N3 note must say the token is retry-only');
+    assert.ok(src.includes('SERVER LOCK REMOVED'), 'liveCall.ts must carry the lock-removed note');
+    assert.ok(src.includes('Render/proxy access logs'), 'the note must still name the log exposure the removal closes');
+    assert.ok(src.includes('no token is ever passed'), 'the note must say no token is ever passed');
+    assert.ok(!src.includes('getServerToken'), 'liveCall.ts must not read a stored server token anymore');
   });
 
-  // 12. R2 voice N3: `?token=` is sent ONLY as a retry after the server
-  // closes a no-token upgrade with 4401 — never on the first connect,
-  // never on a non-auth failure. A 4401 with no token (or a rejected
-  // token) fails fast with the pairing message, no wake-retry.
+  // 12. SERVER LOCK REMOVED (2026-12-05, user order): a 4401 close is
+  // NEVER retried with a token — the server no longer sends 4401 and
+  // no token exists. A 4401 fails fast with the pairing message, one
+  // socket, no wake-retry, and no URL ever carries `?token=`.
   {
-    // Stub localStorage so getServerToken() returns a stored token.
-    const g = globalThis as unknown as { localStorage?: { getItem: (key: string) => string | null } };
-    const prevLocalStorage = g.localStorage;
-    const installToken = (token: string | null): void => {
-      g.localStorage = { getItem: (key: string) => (key === 'nexus_server_token' ? token : null) };
-    };
-    const restoreLocalStorage = (): void => {
-      if (prevLocalStorage === undefined) delete g.localStorage;
-      else g.localStorage = prevLocalStorage;
-    };
-    try {
-      // 12a. First socket carries no token; 4401 retries once WITH it.
-      installToken('tok-stored');
-      {
-        const urls: string[] = [];
-        const fakes: FakeSocket[] = [];
-        const audio = new FakeAudio();
-        const { handlers } = makeCallbacks();
-        const client = new LiveCallClient(handlers, {
-          audio,
-          origin: 'https://example.onrender.com',
-          conversationId: 'chat-42',
-          socketFactory: (url: string): WebSocket => {
-            urls.push(url);
-            const fake = new FakeSocket();
-            fakes.push(fake);
-            queueMicrotask(() => {
-              fake.emitOpen();
-              if (fakes.length === 1) fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE);
-            });
-            return fake as unknown as WebSocket;
-          },
-          sleep: () => Promise.resolve(),
-        });
-        const started = client.start();
-        await sleep(10);
-        assert.strictEqual(fakes.length, 2, '4401 must open a second socket');
-        fakes[1]?.emitMessage({ type: 'ready' });
-        assert.strictEqual(await started, true);
-        check('first attempt carries no token even when one is stored (N3)', () => {
-          assert.ok(!(urls[0] ?? '').includes('token='), `first URL must not carry a token: ${urls[0] ?? ''}`);
-        });
-        check('4401 close retries once WITH the stored token (N3)', () => {
-          assert.ok((urls[1] ?? '').includes('token=tok-stored'), `second URL must carry the token: ${urls[1] ?? ''}`);
-        });
-        client.end();
-      }
-      // 12b. 4401 with no stored token fails fast — one socket, no sleeps.
-      installToken(null);
-      {
-        const fakes: FakeSocket[] = [];
-        const audio = new FakeAudio();
-        const { cb, handlers } = makeCallbacks();
-        const delays: number[] = [];
-        const client = new LiveCallClient(handlers, {
-          audio,
-          origin: 'https://example.onrender.com',
-          maxAttempts: 3,
-          wakeDelaysMs: [5000, 15000],
-          socketFactory: (): WebSocket => {
-            const fake = new FakeSocket();
-            fakes.push(fake);
-            queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE); });
-            return fake as unknown as WebSocket;
-          },
-          sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
-        });
-        assert.strictEqual(await client.start(), false);
-        check('4401 with no token fails fast, one socket, no wake-retry (N3)', () => {
-          assert.strictEqual(fakes.length, 1);
-          assert.deepStrictEqual(delays, []);
-          assert.strictEqual(cb.errors.length, 1);
-          assert.strictEqual(cb.errors[0]?.message, LIVE_AUTH_FAILED_MESSAGE);
-        });
-      }
-      // 12c. 4401 on the token retry too (wrong/rotated token) fails fast.
-      installToken('tok-stale');
-      {
-        const urls: string[] = [];
-        const fakes: FakeSocket[] = [];
-        const audio = new FakeAudio();
-        const { cb, handlers } = makeCallbacks();
-        const delays: number[] = [];
-        const client = new LiveCallClient(handlers, {
-          audio,
-          origin: 'https://example.onrender.com',
-          maxAttempts: 3,
-          wakeDelaysMs: [5000, 15000],
-          socketFactory: (url: string): WebSocket => {
-            urls.push(url);
-            const fake = new FakeSocket();
-            fakes.push(fake);
-            queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE); });
-            return fake as unknown as WebSocket;
-          },
-          sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
-        });
-        assert.strictEqual(await client.start(), false);
-        check('4401 on the token retry fails fast, no wake-retry (N3)', () => {
-          assert.strictEqual(fakes.length, 2, 'one no-token attempt + one token retry, then stop');
-          assert.ok((urls[1] ?? '').includes('token=tok-stale'));
-          assert.deepStrictEqual(delays, []);
-          assert.strictEqual(cb.errors[0]?.message, LIVE_AUTH_FAILED_MESSAGE);
-        });
-      }
-      // 12d. A generic pre-ready close (1006, sleeping server) never
-      // triggers a token retry — the token stays out of every URL.
-      installToken('tok-stored');
-      {
-        const urls: string[] = [];
-        const fakes: FakeSocket[] = [];
-        const audio = new FakeAudio();
-        const { cb, handlers } = makeCallbacks();
-        const delays: number[] = [];
-        const client = new LiveCallClient(handlers, {
-          audio,
-          origin: 'https://example.onrender.com',
-          maxAttempts: 2,
-          wakeDelaysMs: [5000],
-          socketFactory: (url: string): WebSocket => {
-            urls.push(url);
-            const fake = new FakeSocket();
-            fakes.push(fake);
-            queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(1006); });
-            return fake as unknown as WebSocket;
-          },
-          sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
-        });
-        assert.strictEqual(await client.start(), false);
-        check('generic pre-ready close never sends the token (N3)', () => {
-          assert.strictEqual(urls.length, 2);
-          assert.ok(urls.every((u) => !u.includes('token=')), `no URL may carry a token: ${urls.join(' | ')}`);
-          assert.deepStrictEqual(delays, [5000], 'normal wake-retry still runs');
-          assert.strictEqual(cb.errors[0]?.message, LIVE_CONNECT_FAILED_MESSAGE);
-        });
-      }
-    } finally {
-      restoreLocalStorage();
+    // 12a. 4401 fails fast — one socket, no retry, no token in the URL.
+    {
+      const urls: string[] = [];
+      const fakes: FakeSocket[] = [];
+      const audio = new FakeAudio();
+      const { cb, handlers } = makeCallbacks();
+      const delays: number[] = [];
+      const client = new LiveCallClient(handlers, {
+        audio,
+        origin: 'https://example.onrender.com',
+        maxAttempts: 3,
+        wakeDelaysMs: [5000, 15000],
+        socketFactory: (url: string): WebSocket => {
+          urls.push(url);
+          const fake = new FakeSocket();
+          fakes.push(fake);
+          queueMicrotask(() => {
+            fake.emitOpen();
+            fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE);
+          });
+          return fake as unknown as WebSocket;
+        },
+        sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
+      });
+      assert.strictEqual(await client.start(), false);
+      check('4401 fails fast with the pairing message, one socket, no token retry (lock removed)', () => {
+        assert.strictEqual(fakes.length, 1, 'no second socket: a 4401 is never retried with a token anymore');
+        assert.ok(urls.every((u) => !u.includes('token=')), `no URL may carry a token: ${urls.join(' | ')}`);
+        assert.deepStrictEqual(delays, []);
+        assert.strictEqual(cb.errors.length, 1);
+        assert.strictEqual(cb.errors[0]?.message, LIVE_AUTH_FAILED_MESSAGE);
+      });
+      client.end();
+    }
+    // 12b. A generic pre-ready close (1006, sleeping server) never
+    // sends a token either — the token stays out of every URL.
+    {
+      const urls: string[] = [];
+      const fakes: FakeSocket[] = [];
+      const audio = new FakeAudio();
+      const { cb, handlers } = makeCallbacks();
+      const delays: number[] = [];
+      const client = new LiveCallClient(handlers, {
+        audio,
+        origin: 'https://example.onrender.com',
+        maxAttempts: 2,
+        wakeDelaysMs: [5000],
+        socketFactory: (url: string): WebSocket => {
+          urls.push(url);
+          const fake = new FakeSocket();
+          fakes.push(fake);
+          queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(1006); });
+          return fake as unknown as WebSocket;
+        },
+        sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
+      });
+      assert.strictEqual(await client.start(), false);
+      check('generic pre-ready close never sends the token (lock removed)', () => {
+        assert.strictEqual(urls.length, 2);
+        assert.ok(urls.every((u) => !u.includes('token=')), `no URL may carry a token: ${urls.join(' | ')}`);
+        assert.deepStrictEqual(delays, [5000], 'normal wake-retry still runs');
+        assert.strictEqual(cb.errors[0]?.message, LIVE_CONNECT_FAILED_MESSAGE);
+      });
+      client.end();
     }
   }
 

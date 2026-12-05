@@ -16,9 +16,10 @@
 //     3 consecutive failures stop it by itself.
 //   buildWorkerStreamUrl — http -> ws, https -> wss, session id encoded.
 //   liveScreencastProxy — hello + frame forwarded to the browser;
-//     unauthenticated upgrade -> 401; worker WS down -> browser socket
-//     closes (the panel falls back to SSE); no worker key in any browser
-//     message; keep-alive starts on open and stops on close.
+//     upgrade without a token opens (server lock removed 2026-12-05);
+//     worker WS down -> browser socket closes (the panel falls back to
+//     SSE); no worker key in any browser message; keep-alive starts on
+//     open and stops on close.
 
 import assert from 'node:assert';
 import { createServer, type Server } from 'node:http';
@@ -344,14 +345,14 @@ await check('proxy: hello + frame forwarded to the browser; keep-alive starts', 
   assert.ok(keepAliveStops.includes(TEST_SESSION_ID), 'keep-alive must stop when the socket closes');
 });
 
-await check('proxy: unauthenticated upgrade -> 401', async () => {
-  let err: unknown = null;
-  try {
-    await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}`);
-  } catch (e: unknown) {
-    err = e;
-  }
-  assert.ok(err instanceof Error && /HTTP 401/.test(err.message), `expected HTTP 401, got ${String(err)}`);
+await check('proxy: upgrade without a token opens (lock removed 2026-12-05)', async () => {
+  const client = await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}`);
+  await waitFor(() => client.messages.length >= 2, 5000, 'hello + frame');
+  const hello = client.messages[0] as { type?: string; sessionId?: string };
+  assert.strictEqual(hello.type, 'hello');
+  assert.strictEqual(hello.sessionId, TEST_SESSION_ID);
+  client.ws.close();
+  await waitFor(() => client.closeCode !== null, 3000, 'client close');
 });
 
 await check('proxy: worker WS down -> browser socket closes (SSE fallback signal)', async () => {

@@ -16,14 +16,14 @@
 //   - the client's ?conversationId= reaches the server and the turn is
 //     recorded into exactly that conversation (audit A20 H34)
 //   - no key value ever appears in any message the client receives
-//   - R2 voice N3: the client connects WITHOUT ?token= first; the server
-//     closes that upgrade with 4401, and the client retries once WITH
-//     the token — so socketUrls holds two URLs, the first token-free.
+//   - SERVER LOCK REMOVED (2026-12-05, user order): the client
+//     connects with NO token at all and the server accepts the upgrade
+//     directly — socketUrls holds exactly one URL, token-free.
 //
 // The browser side runs in Node: LiveCallClient's WebSocket is injected
 // as a thin adapter over the `ws` client, and its mic/playback backend
-// is a fake. getServerToken() reads localStorage, which is stubbed here
-// to return the test server token.
+// is a fake. (SERVER LOCK REMOVED 2026-12-05: the client reads no
+// server token from localStorage anymore — the old stub is deleted.)
 
 import assert from 'node:assert';
 import { createServer, type Server } from 'node:http';
@@ -200,9 +200,9 @@ class WsAdapter implements LiveSocket {
     this.ws.on('error', (ev: unknown) => {
       this.onerror?.(ev as Event);
     });
-    // R2 voice N3: the `ws` 'close' listener gets (code, reason), NOT a
-    // DOM CloseEvent — shape it into one, or the client can never read
-    // ev.code and the 4401 retry-with-token signal is lost.
+    // The `ws` 'close' listener gets (code, reason), NOT a DOM
+    // CloseEvent — shape it into one, or the client can never read
+    // ev.code (pool-full 1013 / 4401 fast-fail).
     this.ws.on('close', (code: number, reason: Buffer) => {
       this.onclose?.({ code, reason: reason.toString() } as unknown as CloseEvent);
     });
@@ -265,11 +265,8 @@ const TEST_TOKEN = 'test-server-token-0123456789abcdef0123456789';
 async function main(): Promise<void> {
   process.env.SERVER_AUTH_TOKEN = TEST_TOKEN;
   await initServerAuth();
-  // LiveCallClient reads the server-lock token from localStorage (the
-  // browser path); stub it to the test token for this Node run.
-  (globalThis as unknown as { localStorage: { getItem: (k: string) => string | null } }).localStorage = {
-    getItem: () => TEST_TOKEN,
-  };
+  // SERVER LOCK REMOVED (2026-12-05): no localStorage token stub — the
+  // client never reads a server token anymore.
 
   const store = new FakeKeyStore();
   const recorder = new FakeRecorder();
@@ -335,12 +332,10 @@ async function main(): Promise<void> {
       assert.strictEqual(client.currentState, 'listening');
       assert.ok(states.includes('listening'));
     });
-    check('conversationId rides the WS URL (H34); first attempt carries no token (R2 N3)', () => {
-      assert.strictEqual(socketUrls.length, 2, 'no-token attempt + one token retry');
+    check('conversationId rides the WS URL (H34); the single attempt carries no token (lock removed)', () => {
+      assert.strictEqual(socketUrls.length, 1, 'one attempt, no token retry anymore');
       assert.ok((socketUrls[0] || '').includes('conversationId=chat-e2e'));
-      assert.ok(!(socketUrls[0] || '').includes('token='), 'first URL must not carry the token');
-      assert.ok((socketUrls[1] || '').includes('conversationId=chat-e2e'));
-      assert.ok((socketUrls[1] || '').includes('token='), 'retry URL must carry the token');
+      assert.ok(!(socketUrls[0] || '').includes('token='), 'the URL must not carry a token');
     });
 
     // The model speaks: audio + output transcription + turn complete.

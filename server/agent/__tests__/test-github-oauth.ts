@@ -5,16 +5,15 @@
 //
 // Pins (no live GitHub needed — the token exchange is tested against a
 // stubbed fetch, and the token store is never touched):
-//   - requireServerAuth: /github/oauth/start needs the paired token
-//     (Bearer or cookie) — an unauthenticated start is 401. Anyone with
-//     the public URL could otherwise start the flow and complete it with
-//     THEIR GitHub account, overwriting the stored token with theirs and
-//     hijacking the site's GitHub connection. /github/oauth/callback
-//     stays open (GitHub's redirect cannot carry the site token; the
-//     one-time state protects it), as does /health. A no-Origin OPTIONS
-//     request is 401 by design (A20-H1: no blanket OPTIONS bypass);
-//     legitimate preflights carry Origin and are terminated by the CORS
-//     middleware in server.ts before auth ever runs.
+//   - Server lock REMOVED (2026-12-05, user order "হ্যাঁ, তালা খুলে দাও"):
+//     /github/oauth/start is now public like every other /api route —
+//     anyone with the public URL can start the flow and complete it with
+//     THEIR GitHub account, overwriting the stored token (accepted
+//     tradeoff of the removal). /github/oauth/callback stays open as
+//     before (GitHub's redirect cannot carry the site token; the
+//     one-time state protects it), as does /health. Legitimate
+//     preflights carry Origin and are terminated by the CORS middleware
+//     in server.ts.
 //   - OAuth state: unique values, consume-once, unknown states rejected.
 //   - buildAuthorizeUrl: github.com authorize URL, scope=repo, state.
 //   - getOAuthCallbackUrl: APP_URL > RENDER_EXTERNAL_URL > Host > Origin.
@@ -27,8 +26,7 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { NextFunction, Request, Response } from 'express';
-import { initServerAuth, requireServerAuth } from '../../auth.ts';
+import type { Response } from 'express';
 import {
   buildAuthorizeUrl,
   consumeOAuthState,
@@ -52,39 +50,6 @@ function check(name: string, fn: () => void): void {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
-}
-
-// ---------------------------------------------------------------------------
-// requireServerAuth fakes
-// ---------------------------------------------------------------------------
-
-interface AuthOutcome {
-  nextCalled: boolean;
-  status: number;
-  body: unknown;
-}
-
-function runAuth(req: Request): AuthOutcome {
-  const out: AuthOutcome = { nextCalled: false, status: 0, body: null };
-  const res = {
-    status(code: number) {
-      out.status = code;
-      return res;
-    },
-    json(payload: unknown) {
-      out.body = payload;
-      return res;
-    },
-  } as unknown as Response;
-  const next = (() => {
-    out.nextCalled = true;
-  }) as unknown as NextFunction;
-  requireServerAuth(req, res, next);
-  return out;
-}
-
-function makeReq(pathname: string, headers: Record<string, string> = {}, method = 'GET'): Request {
-  return { method, path: pathname, headers } as unknown as Request;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +88,6 @@ function restoreFetch(): void {
 // ---------------------------------------------------------------------------
 
 const ENV_KEYS = [
-  'SERVER_AUTH_TOKEN',
   'GITHUB_OAUTH_CLIENT_ID',
   'GITHUB_OAUTH_CLIENT_SECRET',
   'APP_URL',
@@ -154,64 +118,28 @@ async function main(): Promise<void> {
   const savedEnv = saveEnv();
   const statesFile = path.join(process.cwd(), 'data', 'github-oauth-states.json');
   try {
-    // --- Server lock: the OAuth start redirect is authenticated. --------
-    process.env.SERVER_AUTH_TOKEN = 'test-server-token-0123456789abcdef0123456789abcdef';
-    await initServerAuth();
-    const goodBearer = 'Bearer test-server-token-0123456789abcdef0123456789abcdef';
-    const goodCookie = 'nexus_auth=test-server-token-0123456789abcdef0123456789abcdef';
-
-    check('start without auth is 401', () => {
-      const out = runAuth(makeReq('/github/oauth/start'));
-      assert.strictEqual(out.nextCalled, false);
-      assert.strictEqual(out.status, 401);
+    // --- Server lock REMOVED (2026-12-05, user order): /api/* is
+    // public — no token gate on /github/oauth/start anymore. The
+    // checks below pin the removal (no requireServerAuth mount in
+    // server.ts) and keep the parts that still matter: the OAuth
+    // start route still exists, and CORS still terminates
+    // Origin-carrying preflights itself.
+    check('server.ts mounts no requireServerAuth anywhere (lock removed)', () => {
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const serverSrc = fsSync.readFileSync(path.join(here, '../../../server.ts'), 'utf-8');
+      assert.strictEqual(serverSrc.includes('requireServerAuth'), false, 'server.ts must not reference requireServerAuth');
+      assert.strictEqual(serverSrc.includes('initServerAuth()'), false, 'server.ts must not initialise the server token');
+      assert.ok(serverSrc.includes('/github/oauth/start'), 'the OAuth start route must still be registered');
     });
-    check('start with valid Bearer passes', () => {
-      const out = runAuth(makeReq('/github/oauth/start', { authorization: goodBearer }));
-      assert.strictEqual(out.nextCalled, true);
-    });
-    check('start with valid cookie passes', () => {
-      const out = runAuth(makeReq('/github/oauth/start', { cookie: goodCookie }));
-      assert.strictEqual(out.nextCalled, true);
-    });
-    check('start with wrong Bearer is 401', () => {
-      const out = runAuth(makeReq('/github/oauth/start', { authorization: 'Bearer nope' }));
-      assert.strictEqual(out.nextCalled, false);
-      assert.strictEqual(out.status, 401);
-    });
-    check('callback without auth stays open', () => {
-      const out = runAuth(makeReq('/github/oauth/callback'));
-      assert.strictEqual(out.nextCalled, true);
-    });
-    check('health without auth stays open', () => {
-      const out = runAuth(makeReq('/health'));
-      assert.strictEqual(out.nextCalled, true);
-    });
-    check('other /api paths without auth are 401', () => {
-      const out = runAuth(makeReq('/github/connection'));
-      assert.strictEqual(out.nextCalled, false);
-      assert.strictEqual(out.status, 401);
-    });
-    check('OPTIONS without Origin is 401 by design (A20-H1: no blanket OPTIONS bypass)', () => {
-      // R3 L5: the old check expected requireServerAuth to pass every
-      // OPTIONS request — that was the pre-hardening behaviour. A
-      // direct no-Origin OPTIONS request is exactly what A20-H1 is
-      // designed to 401; legitimate preflights carry Origin and are
-      // terminated by the CORS middleware before auth ever runs.
-      const out = runAuth(makeReq('/github/oauth/start', {}, 'OPTIONS'));
-      assert.strictEqual(out.nextCalled, false);
-      assert.strictEqual(out.status, 401);
-    });
-    check('CORS terminates Origin-carrying OPTIONS before auth (server.ts ordering)', () => {
+    check('CORS still terminates Origin-carrying OPTIONS itself (server.ts)', () => {
       const here = path.dirname(fileURLToPath(import.meta.url));
       const serverSrc = fsSync.readFileSync(path.join(here, '../../../server.ts'), 'utf-8');
       const optionsAt = serverSrc.indexOf("if (req.method === 'OPTIONS')");
-      const authMountAt = serverSrc.indexOf("app.use('/api', requireServerAuth)");
       assert.ok(optionsAt >= 0, 'CORS OPTIONS termination not found in server.ts');
-      assert.ok(authMountAt > optionsAt, 'the CORS middleware must run before the auth mount');
-      const corsBlock = serverSrc.slice(optionsAt, authMountAt);
+      const corsBlock = serverSrc.slice(optionsAt, optionsAt + 2000);
       assert.ok(
         corsBlock.includes('res.status(allowed ? 204 : 403).end()'),
-        'CORS must end Origin-carrying OPTIONS itself (204 allowed / 403 otherwise) so no legitimate preflight reaches requireServerAuth',
+        'CORS must end Origin-carrying OPTIONS itself (204 allowed / 403 otherwise)',
       );
     });
 

@@ -1,9 +1,8 @@
 // Handoff routes — app <-> site conversation handoff via Firestore.
 //
-// Mounted by the coordinator under the existing /api requireServerAuth
-// mount in server.ts (this module adds NO auth of its own — these routes
-// inherit server auth automatically). Do NOT mount here; do NOT touch
-// server.ts.
+// Mounted by the coordinator under /api in server.ts — public since
+// the server lock was removed 2026-12-05 (this module adds NO auth of
+// its own). Do NOT mount here; do NOT touch server.ts.
 //
 //   GET  /api/handoff/conversations     merged cloud + local list
 //   POST /api/handoff/:id/continue     continue a cloud conversation in a

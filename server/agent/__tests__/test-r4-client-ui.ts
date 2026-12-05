@@ -103,8 +103,13 @@ check('S05 H1: GET /api/auth/me reports the caller’s own pairing + owner state
   assertPresent(SERVER, "app.get('/api/auth/me'", 'auth/me route');
   assertPresent(SERVER, 'res.json({ pairingId, isOwner: pairingId !== null && isOwnerPairing(pairingId) })', 'auth/me body');
 });
-check('S05 H1: serverAuth has the detailed pair + pairings-list + adopt API', () => {
-  assertPresent(SERVER_AUTH, 'pairServerTokenDetailed', 'detailed pair fn');
+check('S05 H1: serverAuth has the pairings-list + adopt API (lock removed 2026-12-05 — no token half)', () => {
+  // SERVER LOCK REMOVED (2026-12-05, user order): pairServerTokenDetailed
+  // is deleted with the token half — the pair endpoints stay server-side
+  // but nothing in the client invokes them for locking.
+  assertAbsent(SERVER_AUTH, 'pairServerTokenDetailed', 'detailed pair fn must be gone with the lock');
+  assertAbsent(SERVER_AUTH, 'nexus_server_token', 'stored server token must be gone with the lock');
+  assertAbsent(SERVER_AUTH, 'installServerAuthFetch', 'fetch wrapper must be gone with the lock');
   assertPresent(SERVER_AUTH, 'fetchPairings', 'pairings list fetch');
   assertPresent(SERVER_AUTH, 'adoptPairing', 'adopt fn');
   assertPresent(SERVER_AUTH, 'fetchOwnPairingStatus', 'own pairing status fetch');
@@ -174,10 +179,12 @@ check('S05 M2: every full-screen modal backdrop is above the fullscreen panel', 
     assertAbsent(src, 'fixed inset-0 z-50', `${name} must not keep the old z-50 backdrop`);
   }
 });
-check('S05 M2: the fullscreen panel stays below the modals, the lock screen above them', () => {
+check('S05 M2: the fullscreen panel stays below the modals; the lock screen is gone (lock removed 2026-12-05)', () => {
   assertPresent(PANEL, 'fixed inset-0 z-[100]', 'fullscreen panel layer');
   assertPresent(PANEL, 'R4 S05 M2', 'layering contract comment');
-  assertPresent(read('components/ServerLock.tsx'), 'z-[200]', 'ServerLock stays above the modals');
+  assertAbsent(read('main.tsx'), "from './components/ServerLock", 'no lock screen import anymore');
+  assertAbsent(read('main.tsx'), '<ServerLock', 'no lock screen element mounted anymore');
+  assertAbsent(read('main.tsx'), 'installServerAuthFetch', 'no auth fetch wrapper installed anymore');
 });
 check('S05 M2 (no regression): the panel’s own fullscreen Escape still exits fullscreen', () => {
   assertPresent(PANEL, "if (e.key === 'Escape') setIsFullscreen(false)", 'fullscreen Escape');
