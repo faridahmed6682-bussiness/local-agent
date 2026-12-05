@@ -1049,9 +1049,13 @@ export default function App() {
       queueMicrotask(() => {
         void (async () => {
           if (!sid || sid !== currentSessionIdRef.current) { handleTurnStreamError(err); return; }
-          const snap = await fetchTurnStatus(sid);
-          if (!snap) { handleTurnStreamError(err); return; }
-          await syncAndAttachSessionTurn(sid);
+          try {
+            const snap = await fetchTurnStatus(sid);
+            if (!snap) { handleTurnStreamError(err); return; }
+            await syncAndAttachSessionTurn(sid);
+          } catch {
+            handleTurnStreamError(err);
+          }
         })();
       });
       return;
