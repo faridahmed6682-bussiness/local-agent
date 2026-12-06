@@ -291,7 +291,8 @@ async function main(): Promise<void> {
       assert.ok(workerText.includes('googleSub: job.googleSub ?? null'), 'the job worker passes the queue-time uid into handleOrchestratedChat');
       assert.ok(workerText.includes('pairingId: job.pairingId ?? null'), 'the job worker still passes the frozen pairingId alongside it');
       assert.ok(serverText.includes('createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub)'), 'POST /api/jobs stamps the queue-time uid into createJob');
-      assert.ok(serverText.includes('jobGoogleSub = (await verifyFirebaseIdToken(jobToken)).uid'), 'the stamped uid comes from a verified Bearer token, never the body');
+      assert.ok(serverText.includes('jobProfile = await verifyFirebaseIdToken(jobToken)'), 'the stamped uid comes from a verified Bearer token, never the body');
+      assert.ok(serverText.includes('jobGoogleSub = jobProfile.uid'), 'the stamped uid is the verified profile uid');
     });
 
     // --- C: an agent-queued createJob carries the turn's googleSub --------
