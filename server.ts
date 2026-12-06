@@ -96,6 +96,7 @@ import {
   getActiveTurnForSession,
   attachTurnSubscriber,
   streamPersistedTurnSnapshot,
+  interruptStaleRunningCheckpoint,
   listActiveTurnsForOwner,
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
@@ -1209,7 +1210,11 @@ async function startServer() {
     if (!record) {
       return res.status(404).json({ exists: false });
     }
-    return res.json({ exists: true, ...record });
+    // Plan §5 step 3: a persisted 'running' checkpoint with no live turn
+    // is a dead turn (server restarted mid-turn) — serve it as
+    // interrupted instead of stale 'running'.
+    const served = await interruptStaleRunningCheckpoint(record);
+    return res.json({ exists: true, ...served });
   }));
 
   app.get('/api/gemini/turns/:sessionId/stream', toAsyncHandler(async (req, res) => {
@@ -1230,7 +1235,11 @@ async function startServer() {
     if (!record) {
       return res.status(404).json({ error: 'No active or saved turn for this session.' });
     }
-    streamPersistedTurnSnapshot(record, res);
+    // Plan §5 step 3: a persisted 'running' checkpoint with no live turn
+    // is a dead turn — mark it interrupted so the replay ends WITH a
+    // terminal error event instead of a bare close with no done event.
+    const served = await interruptStaleRunningCheckpoint(record);
+    streamPersistedTurnSnapshot(served, res);
   }));
 
   // R4 S03-M5: every live route first makes sure the durable

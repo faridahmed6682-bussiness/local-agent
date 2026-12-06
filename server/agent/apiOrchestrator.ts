@@ -34,6 +34,8 @@ import {
   loadTurnCheckpoint,
   listInterruptedTurnCheckpoints,
   saveTurnCheckpoint,
+  markSessionResumeStarted,
+  markSessionResumeFinished,
   syncTurnCheckpointData,
   recordTurnFailedApi,
   recordTurnFailedFile,
@@ -10238,6 +10240,11 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
     // and when neither yields an identity and no fallback key exists,
     // the turn fails honestly in handleOrchestratedChat instead of
     // reporting NO_PROVIDER_KEYS.
+    // Plan §5 step 3: mark the session resume-pending so a client
+    // re-attaching in the window before the resumed turn registers does
+    // not get the checkpoint marked interrupted. Cleared when the resumed
+    // turn finishes (or fails to start).
+    markSessionResumeStarted(cp.sessionId);
     void handleOrchestratedChat(
       {
         messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],
@@ -10261,6 +10268,8 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
       headlessRes,
     ).catch((err) => {
       console.error(`[turnState] Failed resuming turn ${cp.turnId}:`, err);
+    }).finally(() => {
+      markSessionResumeFinished(cp.sessionId);
     });
   }
   return resumed;

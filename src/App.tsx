@@ -40,7 +40,14 @@ import {
   ChevronRight
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { chatWithAI, fetchTurnStatus, attachToRunningTurn, KeyMetadata } from './lib/gemini';
+import { chatWithAI, fetchTurnStatus, attachToRunningTurn, KeyMetadata, type TurnStreamCallbacks } from './lib/gemini';
+import {
+  StreamReattachBudget,
+  isNewProgressEvent,
+  isSettledTurnStatus,
+  isStreamBreakError,
+  type TurnProgressEvent,
+} from './lib/streamReattach';
 import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
 
 const UNSENT_DRAFT_KEY = 'nexus_unsent_prompt_draft';
@@ -270,10 +277,14 @@ export default function App() {
   const lastVoiceTurnRef = useRef(false);
   const lastStreamedTextRef = useRef('');
   const turnFailedRef = useRef(false);
-  // 2026-12-06: one stream-break re-attach attempt per send (see
-  // handleTurnStreamError) — a second break shows the error instead of
-  // looping re-attaches.
-  const streamBreakReattachTriedRef = useRef(false);
+  // 2026-12-06 (plan §5 step 1): bounded stream-break re-attach budget
+  // per send — up to 3 attempts with backoff, re-armed when the
+  // re-attached stream delivers a genuinely new event, hard-capped at 9
+  // total so a stream that breaks right after every replay can never
+  // loop forever. Replaces the old one-shot streamBreakReattachTriedRef
+  // boolean (a second, equally recoverable break used to show the error).
+  const streamBreakBudgetRef = useRef(new StreamReattachBudget());
+  const streamBreakReattachTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   // Background job running under the current session (Jobs panel, or the
   // agent's queue_job tool). The chat turn's isLoading is FALSE while a job
@@ -1013,54 +1024,11 @@ export default function App() {
     },
   });
 
-  const handleTurnStreamError = (err: unknown) => {
-    turnFailedRef.current = true;
-    const errName = thrownName(err);
+  // Fall-through error display for a failed turn. Extracted from
+  // handleTurnStreamError (2026-12-06, plan §5 step 2) so the async
+  // final-status check can reach it after an await.
+  const showTurnError = (err: unknown) => {
     const errMsg = thrownMessage(err);
-    if (errName === 'AbortError' || /aborted|AbortError/i.test(errMsg)) {
-      if (isPageUnloadingRef.current || detachOnlyAbortRef.current) {
-        return;
-      }
-      if (!turnAckedRef.current && pendingAckDraftRef.current && !userStoppedRef.current) {
-        const draft = pendingAckDraftRef.current;
-        pendingAckDraftRef.current = null;
-        setInput(cur => cur || draft);
-      }
-      setMessages(prev => {
-        const last = prev.at(-1);
-        if (last?.role === 'model') return prev;
-        return [...prev, { role: 'model', parts: [{ text: '⏹ Turn stopped.' }], isFinished: true }];
-      });
-      return;
-    }
-
-    // 2026-12-06: the reply stream can end without a done event (proxy
-    // cut, long silent tool call) while the turn is still running — or
-    // already settled — on the server. Re-attach through the
-    // refresh-resilient path (fetchTurnStatus + syncAndAttachSessionTurn)
-    // instead of failing the turn with "send the message again". One
-    // attempt per send; a second break (or no turn snapshot at all) falls
-    // through to the normal error display below. Deferred a tick so the
-    // send's finally (finalizeTurnUI) runs first and clears isSendingRef,
-    // which the attach path requires.
-    if (/no done event|reply stream ended/i.test(errMsg) && !streamBreakReattachTriedRef.current) {
-      streamBreakReattachTriedRef.current = true;
-      const sid = currentSessionIdRef.current;
-      queueMicrotask(() => {
-        void (async () => {
-          if (!sid || sid !== currentSessionIdRef.current) { handleTurnStreamError(err); return; }
-          try {
-            const snap = await fetchTurnStatus(sid);
-            if (!snap) { handleTurnStreamError(err); return; }
-            await syncAndAttachSessionTurn(sid);
-          } catch {
-            handleTurnStreamError(err);
-          }
-        })();
-      });
-      return;
-    }
-
     if (!turnAckedRef.current && pendingAckDraftRef.current) {
       const draft = pendingAckDraftRef.current;
       pendingAckDraftRef.current = null;
@@ -1093,6 +1061,108 @@ export default function App() {
       isError: true,
       isFinished: true,
     }]);
+  };
+
+  // Plan §5 step 2: before showing a raw stream error, one final status
+  // check — the turn may have settled since the break. A settled snapshot
+  // renders through the existing settled branch of
+  // syncAndAttachSessionTurn instead of "send the message again".
+  const settleFromSnapshotOrShowError = async (sessionId: string, err: unknown): Promise<void> => {
+    let settled = false;
+    try {
+      const snap = await fetchTurnStatus(sessionId);
+      if (snap && isSettledTurnStatus(snap.status) && sessionId === currentSessionIdRef.current) {
+        await syncAndAttachSessionTurn(sessionId);
+        settled = true;
+      }
+    } catch {
+      // Fall through to the error display below.
+    }
+    if (!settled) showTurnError(err);
+  };
+
+  // Plan §5 step 1: one scheduled re-attach attempt. A null snapshot or
+  // a throw inside the attach ends the retry chain through the honest
+  // final check (step 2) instead of consuming more budget by re-entering
+  // handleTurnStreamError. A session switch ends it silently — the
+  // newly selected session hydrates on its own, and the old turn's error
+  // must not be appended to the new session's messages.
+  const reattachAfterStreamBreak = async (sessionId: string, err: unknown): Promise<void> => {
+    if (!sessionId || sessionId !== currentSessionIdRef.current) {
+      return;
+    }
+    try {
+      const snap = await fetchTurnStatus(sessionId);
+      if (!snap) {
+        await settleFromSnapshotOrShowError(sessionId, err);
+        return;
+      }
+      await syncAndAttachSessionTurn(sessionId);
+    } catch {
+      await settleFromSnapshotOrShowError(sessionId, err);
+    }
+  };
+
+  const handleTurnStreamError = (err: unknown) => {
+    turnFailedRef.current = true;
+    const errName = thrownName(err);
+    const errMsg = thrownMessage(err);
+    if (errName === 'AbortError' || /aborted|AbortError/i.test(errMsg)) {
+      if (isPageUnloadingRef.current || detachOnlyAbortRef.current) {
+        return;
+      }
+      if (!turnAckedRef.current && pendingAckDraftRef.current && !userStoppedRef.current) {
+        const draft = pendingAckDraftRef.current;
+        pendingAckDraftRef.current = null;
+        setInput(cur => cur || draft);
+      }
+      setMessages(prev => {
+        const last = prev.at(-1);
+        if (last?.role === 'model') return prev;
+        return [...prev, { role: 'model', parts: [{ text: '⏹ Turn stopped.' }], isFinished: true }];
+      });
+      return;
+    }
+
+    // 2026-12-06 (plan §5 steps 1–2): the reply stream can end without a
+    // done event (proxy cut, long silent tool call) while the turn is
+    // still running — or already settled — on the server. Re-attach
+    // through the refresh-resilient path (fetchTurnStatus +
+    // syncAndAttachSessionTurn) instead of failing the turn with "send
+    // the message again". Bounded, not one-shot: up to 3 attempts per
+    // send with backoff; a genuinely new event on the re-attached stream
+    // re-arms the budget (see syncAndAttachSessionTurn), and a per-send
+    // total cap stops any re-attach loop. When the budget is spent, one
+    // final status check settles the UI from the snapshot if the turn
+    // has since finished, before the raw error is shown. The backoff
+    // delay also lets the send's finally (finalizeTurnUI) run first and
+    // clear isSendingRef, which the attach path requires.
+    if (isStreamBreakError(errMsg)) {
+      const sid = currentSessionIdRef.current;
+      if (sid && streamBreakBudgetRef.current.canRetry()) {
+        const delayMs = streamBreakBudgetRef.current.noteRetryScheduled();
+        if (streamBreakReattachTimerRef.current) {
+          clearTimeout(streamBreakReattachTimerRef.current);
+        }
+        streamBreakReattachTimerRef.current = setTimeout(() => {
+          streamBreakReattachTimerRef.current = null;
+          void reattachAfterStreamBreak(sid, err);
+        }, delayMs);
+        return;
+      }
+      if (sid) {
+        // Audit correction (2026-12-06): this final check MUST defer a
+        // tick, like the re-attach path — isSendingRef is still true
+        // until handleSend's finally runs, and a synchronous
+        // syncAndAttachSessionTurn would silently no-op on that guard.
+        queueMicrotask(() => {
+          void settleFromSnapshotOrShowError(sid, err);
+        });
+        return;
+      }
+    }
+
+    showTurnError(err);
   };
 
   const finalizeTurnUI = (sessionId: string) => {
@@ -1342,10 +1412,42 @@ export default function App() {
     const attachController = new AbortController();
     chatAbortRef.current = attachController;
     const callbacks = createTurnStreamHandlers(sessionId);
+    // Plan §5 step 1: re-arm the re-attach budget when the re-attached
+    // stream delivers a genuinely new event. The attach replays the
+    // snapshot first, so each callback is compared against it — replayed
+    // events do not re-arm, only progress beyond the snapshot does.
+    const noteProgressIfNew = (event: TurnProgressEvent) => {
+      if (isNewProgressEvent(snapshot, event)) {
+        streamBreakBudgetRef.current.noteProgress();
+      }
+    };
+    const progressCallbacks: TurnStreamCallbacks = {
+      ...callbacks,
+      onUpdateText: (text, imageUrl) => {
+        noteProgressIfNew({ kind: 'text', text });
+        callbacks.onUpdateText(text, imageUrl);
+      },
+      onAction: (action) => {
+        noteProgressIfNew({ kind: 'action', action });
+        callbacks.onAction(action);
+      },
+      onActionStep: (step) => {
+        noteProgressIfNew({ kind: 'action_step', label: step.label, status: step.status });
+        callbacks.onActionStep?.(step);
+      },
+      onFileModified: (file) => {
+        noteProgressIfNew({ kind: 'file_modified', filePath: file.filePath });
+        callbacks.onFileModified?.(file);
+      },
+      onAskQuestion: (payload) => {
+        noteProgressIfNew({ kind: 'ask_question', questionId: payload.questionId });
+        callbacks.onAskQuestion?.(payload);
+      },
+    };
     try {
       await attachToRunningTurn(
         sessionId,
-        callbacks,
+        progressCallbacks,
         {
           signal: attachController.signal,
           onTurnStarted: (info) => {
@@ -1353,6 +1455,7 @@ export default function App() {
           },
           onUsage: (u: unknown) => { setLastUsage(asTurnUsage(u)); },
           onAgentStatus: (st) => {
+            noteProgressIfNew({ kind: 'agent_status', agent: st.agent, status: st.status });
             setTeamStatuses((prev) => {
               const idx = prev.findIndex((x) => x.role === st.agent);
               const next = { role: st.agent as AgentStatus['role'], status: st.status as AgentStatus['status'], detail: st.detail };
@@ -1413,7 +1516,11 @@ export default function App() {
     lastVoiceTurnRef.current = false;
     lastStreamedTextRef.current = '';
     turnFailedRef.current = false;
-    streamBreakReattachTriedRef.current = false;
+    streamBreakBudgetRef.current.reset();
+    if (streamBreakReattachTimerRef.current) {
+      clearTimeout(streamBreakReattachTimerRef.current);
+      streamBreakReattachTimerRef.current = null;
+    }
 
     const userMessage: ChatMessage = { role: 'user', parts: [{ text: textToSend }] };
     const imageForThisTurn = attachedImage;

@@ -158,6 +158,29 @@ const latestTurnBySession = new Map<string, ActiveTurn>();
 const recentFinalizedBySession = new Map<string, PersistedTurnRecord>();
 const writeQueues = new Map<string, Promise<void>>();
 
+// 2026-12-06 (plan §5 step 3): sessions whose interrupted turn is
+// currently being resumed by resumeInterruptedChatTurns() at boot. A
+// checkpoint for one of these must NOT be marked interrupted on serve —
+// the turn is about to be live again. The set only covers the window
+// between launching the resume and the active turn registering (once
+// registered, getActiveTurnForSession dominates the check).
+const resumingSessions = new Set<string>();
+
+export function markSessionResumeStarted(sessionId: string): void {
+  resumingSessions.add(sanitizeCheckpointSessionId(sessionId));
+}
+
+export function markSessionResumeFinished(sessionId: string): void {
+  resumingSessions.delete(sanitizeCheckpointSessionId(sessionId));
+}
+
+export function isSessionResumePending(sessionId: string): boolean {
+  return resumingSessions.has(sanitizeCheckpointSessionId(sessionId));
+}
+
+/** Final error written onto a checkpoint whose turn died with the server. */
+export const INTERRUPTED_TURN_ERROR = 'Server restarted while the turn was running';
+
 export function getCheckpointsDir(): string {
   return process.env.NEXUS_TURN_CHECKPOINTS_DIR
     ? path.resolve(process.env.NEXUS_TURN_CHECKPOINTS_DIR)
@@ -348,6 +371,54 @@ export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT
   } catch {
     return [];
   }
+}
+
+/**
+ * Mark a `running` checkpoint with no live turn as interrupted (plan §5
+ * step 3). The turn's process died (restart / OOM / SIGKILL) without
+ * finalizing, so the checkpoint would otherwise replay forever as
+ * "running" with no terminal event. The record keeps its files, steps
+ * and logs — only the status changes — so a later resume (job worker or
+ * a follow-up prompt loading the checkpoint, which accepts 'error'
+ * checkpoints) still sees the prior work.
+ */
+export async function markTurnCheckpointInterrupted(
+  record: PersistedTurnRecord,
+): Promise<PersistedTurnRecord> {
+  const now = Date.now();
+  const updated: PersistedTurnRecord = {
+    ...record,
+    status: 'error',
+    finalError: INTERRUPTED_TURN_ERROR,
+    terminalEvent: { type: 'error', error: INTERRUPTED_TURN_ERROR },
+    finishedAt: now,
+    updatedAt: now,
+  };
+  const safeSession = sanitizeCheckpointSessionId(record.sessionId);
+  recentFinalizedBySession.set(safeSession, sanitizeRecordForDisk(updated));
+  if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
+    const oldest = recentFinalizedBySession.keys().next().value;
+    if (oldest !== undefined) recentFinalizedBySession.delete(oldest);
+  }
+  await saveTurnCheckpoint(updated);
+  return updated;
+}
+
+/**
+ * Serve-time guard for the /turns and /turns/:id/stream routes: a
+ * persisted `running` record with no active turn and no resume in flight
+ * is a dead turn — mark it interrupted so the client gets a terminal
+ * error event (rendered by its settled branch) instead of a bare stream
+ * close with no done event. Returns the record unchanged when the turn
+ * is live, already settled, or about to be resumed.
+ */
+export async function interruptStaleRunningCheckpoint(
+  record: PersistedTurnRecord,
+): Promise<PersistedTurnRecord> {
+  if (record.status !== 'running') return record;
+  if (getActiveTurnForSession(record.sessionId)) return record;
+  if (isSessionResumePending(record.sessionId)) return record;
+  return markTurnCheckpointInterrupted(record);
 }
 
 export async function deleteTurnCheckpoint(sessionId: string): Promise<void> {
@@ -714,6 +785,14 @@ export function attachTurnSubscriber(
     try {
       res.write(': ping\n\n');
     } catch {
+      // Plan §5 step 4: same death as a socket close, seen from the
+      // write side — log it so the next double-break is diagnosable
+      // from server logs alone.
+      if (turn.record.status === 'running') {
+        console.warn(
+          `[turnState] Subscriber ${subId} for turn ${turn.record.turnId} heartbeat write failed while turn still running (uptime ${process.uptime().toFixed(1)}s)`,
+        );
+      }
       cleanup();
     }
   }, 15000);
@@ -733,9 +812,25 @@ export function attachTurnSubscriber(
     turn.subscribers.delete(sub);
   };
 
+  // Plan §5 step 4: log unexpected subscriber deaths so the next
+  // double-break is diagnosable from server logs alone. A normal turn
+  // end calls res.end() (finish fires, and the record is already
+  // settled), so only a close while the turn is still running and the
+  // response was never finished counts as unexpected.
+  let responseFinished = false;
   if (typeof res.on === 'function') {
-    res.on('close', cleanup);
-    res.on('finish', cleanup);
+    res.on('close', () => {
+      if (!responseFinished && turn.record.status === 'running') {
+        console.warn(
+          `[turnState] Subscriber ${subId} for turn ${turn.record.turnId} closed while turn still running (uptime ${process.uptime().toFixed(1)}s)`,
+        );
+      }
+      cleanup();
+    });
+    res.on('finish', () => {
+      responseFinished = true;
+      cleanup();
+    });
   }
 
   turn.subscribers.add(sub);
