@@ -504,6 +504,64 @@ async function revalidateStoredIdentity(identity: GoogleIdentity): Promise<Googl
   }
 }
 
+/** Freshness gate for a CHECKPOINTED uid (Fix 4 / F5a, 2026-12-06):
+ * the SAME two checks revalidateStoredIdentity applies to a stored
+ * identity — the 30-day GOOGLE_IDENTITY_TTL_MS, then a live Admin
+ * SDK getUser check — applied to a bare uid plus the time it was
+ * verified. A checkpoint stores only the uid string (no
+ * verifiedAtMs), so the caller passes the checkpoint's updatedAt
+ * (falling back to startedAt) as the verification-time proxy: the
+ * checkpoint was written at turn start, so its timestamp is when
+ * the uid was verified. Returns the uid when it may still be
+ * trusted, or null when it must not be run as: expired, disabled,
+ * or deleted (auth/user-not-found). Any OTHER Admin SDK failure is
+ * transient (network / Auth outage) and fails OPEN — the TTL above
+ * still bounds the uid — exactly like revalidateStoredIdentity.
+ * When the Admin SDK is unavailable (local dev / tests) the live
+ * check is skipped; the TTL still bounds the uid. No identifier is
+ * ever logged. */
+export async function revalidateCheckpointUid(
+  uid: string,
+  verifiedAtMs: number,
+  nowMs: number = Date.now(),
+): Promise<string | null> {
+  // TTL first: cheap, no network. A missing/non-finite verification
+  // time is not a trustworthy session, so it reads as expired (fail
+  // closed) — the same rule as isGoogleIdentityExpired.
+  if (!Number.isFinite(verifiedAtMs) || nowMs - verifiedAtMs > GOOGLE_IDENTITY_TTL_MS) {
+    console.warn('[google-signin] Checkpointed Google uid expired (verified over 30 days ago) — not trusting it for resume; please sign in again.');
+    return null;
+  }
+  // Live revalidation via the Admin SDK: one auth.getUser(uid) per
+  // resume. Resumes are low-frequency (one per boot), so the extra
+  // lookup is cheap, and it runs only when the SDK is available.
+  // When it is unavailable (local dev / tests) the check is skipped;
+  // the TTL above still bounds the uid.
+  const auth = getAdminAuth();
+  if (!auth) return uid;
+  try {
+    const user = await auth.getUser(uid);
+    if (user.disabled) {
+      console.warn('[google-signin] Checkpointed Google uid belongs to a disabled Firebase account — not trusting it for resume.');
+      return null;
+    }
+    return uid;
+  } catch (err) {
+    // The account no longer exists: the checkpointed uid is for a
+    // deleted account and must not spend that uid's pool.
+    if ((err as { code?: unknown })?.code === 'auth/user-not-found') {
+      console.warn('[google-signin] Checkpointed Google uid belongs to a deleted Firebase account — not trusting it for resume.');
+      return null;
+    }
+    // Any other Admin SDK failure is transient (network / Auth
+    // outage): fail OPEN on the checkpointed uid — a flaky Auth
+    // backend must not strand a resume. The TTL above still bounds
+    // the uid, and the failure is logged server-side only.
+    console.warn('[google-signin] Firebase account revalidation failed; using the checkpointed uid:', err);
+    return uid;
+  }
+}
+
 /** Store a verified Firebase profile for this pairing slot (with its
  * admin-derived role). The profile comes only from
  * verifyFirebaseIdToken — never from the client body directly. */

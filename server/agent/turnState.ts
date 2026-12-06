@@ -76,6 +76,18 @@ export interface PersistedTurnRecord {
   turnId: string;
   sessionId: string;
   ownerKey: string;
+  /** Fix 4 / F5a (2026-12-06): the verified Firebase `uid` the turn
+   * start resolved, stamped onto the record at turn start so a
+   * restart mid-turn resumes under this verified uid instead of the
+   * frozen pairing slot. Survives the disk round-trip:
+   * sanitizeRecordForDisk spreads the record, and the checkpoint
+   * loaders cast parsed JSON. Null when the turn resolved no uid
+   * (signed out); absent on pre-fix checkpoints. A uid is an account
+   * identifier, not key material — it is never logged. The stamped
+   * uid is REVALIDATED at resume (resolveCheckpointedUid in
+   * apiOrchestrator.ts — same 30-day TTL + live Admin SDK getUser
+   * check as stored identities), never trusted as-is. */
+  googleSub?: string | null;
   jobId?: string;
   mode: string;
   prompt: string;
@@ -279,7 +291,23 @@ export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTu
   }
 }
 
-export async function listInterruptedTurnCheckpoints(): Promise<PersistedTurnRecord[]> {
+/** Maximum age of a checkpoint the automatic boot resume will
+ * re-drive (Fix 4 / F5a staleness bound, 2026-12-06). A turn
+ * interrupted overnight — server restart / Render redeploy while the
+ * user sleeps — must still resume in the morning, so the bound is a
+ * full day, not an hour. But a checkpoint older than a day is stale
+ * context: the prompt, the key pools and the pairing may all have
+ * moved on, and headless re-driving it risks repeating the clone
+ * incident's Shaadi resume (boot resume re-drove a days-old
+ * 'running' checkpoint for the wrong session). The identity TTL
+ * (30 days, GOOGLE_IDENTITY_TTL_MS) is a different, much looser
+ * bound — this one is about the TURN being fresh enough to resume
+ * unattended. Callers that list checkpoints for a manual,
+ * user-initiated resume may pass a larger maxAgeMs; the boot path
+ * uses this default. */
+export const MAX_BOOT_RESUME_AGE_MS = 24 * 60 * 60 * 1000;
+
+export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT_RESUME_AGE_MS): Promise<PersistedTurnRecord[]> {
   const dir = getCheckpointsDir();
   try {
     const files = await fs.readdir(dir);
@@ -298,6 +326,18 @@ export async function listInterruptedTurnCheckpoints(): Promise<PersistedTurnRec
           typeof parsed.sessionId === 'string' &&
           parsed.status === 'running'
         ) {
+          // Staleness bound (Fix 4): a 'running' checkpoint older
+          // than maxAgeMs is never returned for automatic resume.
+          // Age is measured from updatedAt — refreshed on every
+          // checkpoint save, so it is when the turn was last alive —
+          // falling back to startedAt for checkpoints written before
+          // updatedAt existed. A missing or non-finite timestamp
+          // reads as infinitely old (fail closed: excluded, never
+          // re-driven headlessly).
+          const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : NaN;
+          const startedAt = typeof parsed.startedAt === 'number' ? parsed.startedAt : NaN;
+          const lastAliveMs = Number.isFinite(updatedAt) ? updatedAt : startedAt;
+          if (!Number.isFinite(lastAliveMs) || Date.now() - lastAliveMs > maxAgeMs) continue;
           results.push(parsed as unknown as PersistedTurnRecord);
         }
       } catch {

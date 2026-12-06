@@ -67,7 +67,7 @@ import {
   getPreferredModelForTask, providerOf,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
-import { getGoogleIdentity, verifyFirebaseIdToken } from './googleSignIn.ts';
+import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid } from './googleSignIn.ts';
 import { readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
@@ -7733,20 +7733,49 @@ function summarizeFailedApis(attempts: FailedApiAttempt[]): string {
 export const GOOGLE_IDENTITY_READ_FAILED = 'GOOGLE_IDENTITY_READ_FAILED';
 
 /** F5a (2026-12-06): the verified Firebase `uid` checkpointed with a
- * turn record. PersistedTurnRecord carries no `googleSub` field, so
- * the live turn's resolved uid rides as an extra own property on the
- * record object: sanitizeRecordForDisk spreads the record, so it
- * survives to disk, and the checkpoint loaders cast parsed JSON, so
- * it reads back on resume. A uid is an account identifier, not key
- * material — it is never logged. */
-type TurnRecordWithGoogleSub = PersistedTurnRecord & { googleSub?: string | null };
-
-/** Read the verified uid a previous turn start checkpointed, if any.
- * Absent (pre-fix checkpoints, or a turn that started signed out)
- * reads as null — never trusted as an identity on its own. */
+ * turn record. PersistedTurnRecord carries a typed `googleSub` field
+ * (Fix 4, 2026-12-06 — previously it rode as an untyped extra
+ * property); sanitizeRecordForDisk spreads the record, so it survives
+ * to disk, and the checkpoint loaders cast parsed JSON, so it reads
+ * back on resume. A uid is an account identifier, not key material —
+ * it is never logged. The stamped uid is REVALIDATED at resume
+ * (resolveCheckpointedUid below), never trusted as-is. */
 function checkpointedGoogleSub(cp: PersistedTurnRecord | null | undefined): string | null {
-  const v = (cp as TurnRecordWithGoogleSub | null | undefined)?.googleSub;
+  const v = cp?.googleSub;
   return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+/** Revalidate the uid a checkpoint stamped at turn start (Fix 4 /
+ * F5a, 2026-12-06): the SAME two checks as a stored identity — the
+ * 30-day TTL and the live Admin SDK getUser check
+ * (revalidateCheckpointUid in googleSignIn.ts). The checkpoint
+ * stores only the uid string (no verifiedAtMs), so the checkpoint's
+ * updatedAt (falling back to startedAt) is the verification-time
+ * proxy: the checkpoint was written at turn start, so its timestamp
+ * is when the uid was verified. Returns the uid when it may still be
+ * trusted, or null when it must not be run as. A null here does NOT
+ * fail the resume: the caller passes null as req.googleSub and
+ * resolveTurnGoogleSub falls through to re-reading the live
+ * pairing-slot identity fresh at turn start (the existing resume
+ * path) — and if the slot also yields nothing, the turn fails
+ * honestly there. A checkpointed uid is never run unvalidated.
+ * Exported for tests. */
+export async function resolveCheckpointedUid(
+  cp: PersistedTurnRecord | null | undefined,
+): Promise<string | null> {
+  const uid = checkpointedGoogleSub(cp);
+  if (!uid) return null;
+  const updatedAt = typeof cp?.updatedAt === 'number' ? cp.updatedAt : NaN;
+  const startedAt = typeof cp?.startedAt === 'number' ? cp.startedAt : NaN;
+  const verifiedAtMs = Number.isFinite(updatedAt) ? updatedAt : startedAt;
+  const trusted = await revalidateCheckpointUid(uid, verifiedAtMs);
+  if (!trusted) {
+    // The specific reason (expired / disabled / deleted) was already
+    // logged by revalidateCheckpointUid; this line records the
+    // consequence. No identifier is ever logged.
+    console.warn('[turn-identity] Checkpointed uid failed revalidation — dropping it and re-resolving identity from the live pairing slot.');
+  }
+  return trusted;
 }
 
 /** Token-based turn identity (2026-12-06 audit follow-up, HIGH #2):
@@ -7766,23 +7795,29 @@ function checkpointedGoogleSub(cp: PersistedTurnRecord | null | undefined): stri
  *    uid runJobTurn passes from the job record (written at queue time
  *    from a verified token, never client-supplied), or the uid
  *    resumeInterruptedChatTurns passes from the checkpoint the turn
- *    verified at turn start (F5a) — use it. A headless job/resumed
- *    turn has no live token and no request cookie, so this is the only
- *    way it still acts as the account that queued/started it, even
- *    after the user re-signed-in under a new pairing. The checkpointed
- *    uid is preferred over the frozen pairing slot: a uid survives a
+ *    verified at turn start (F5a) — use it. The checkpointed uid is
+ *    revalidated at resume first (Fix 4, 2026-12-06:
+ *    resolveCheckpointedUid — same 30-day TTL + live Admin SDK
+ *    getUser check as stored identities), so only a still-valid uid
+ *    ever arrives here. A headless job/resumed turn has no live
+ *    token and no request cookie, so this is the only way it still
+ *    acts as the account that queued/started it, even after the user
+ *    re-signed-in under a new pairing. The checkpointed uid is
+ *    preferred over the frozen pairing slot: a uid survives a
  *    re-sign-in, a pairing slot does not.
  * 3. Otherwise (or on token failure) the pairing-slot identity from
  *    getGoogleIdentity(req.pairingId) is used — but ONLY when a
  *    pairing id is present. A null pairingId does NOT fall back to
- *    the 'legacy' slot (F2b, 2026-12-06): getGoogleIdentity(null)
- *    reads the legacy doc/file, which would let a cookie-less caller
- *    inherit the owner's legacy identity for pool access — the same
- *    hole the test-key gate was hardened against (server.ts:2437).
- *    Null pairingId means signed out for pool access (env + JSON
- *    pools only). The legacy OWNER path is unaffected: turnOwnerKey
- *    still resolves through ownerKeyForPairing(null) === 'legacy';
- *    only the turn's pool-access identity stops inheriting legacy.
+ *    the 'legacy' slot (F2b, 2026-12-06): since Fix 5 (2026-12-06)
+ *    getGoogleIdentity(null) returns null — the legacy-slot read is
+ *    confined to the migration path (readLegacyIdentity in
+ *    googleSignIn.ts) and the turn path never reads it — so a
+ *    cookie-less caller cannot inherit the owner's legacy identity
+ *    for pool access. Null pairingId means signed out for pool access
+ *    (env + JSON pools only). The legacy OWNER path is unaffected:
+ *    turnOwnerKey still resolves through ownerKeyForPairing(null) ===
+ *    'legacy'; only the turn's pool-access identity stops inheriting
+ *    legacy.
  * 4. If the pairing-slot read itself fails transiently — the sibling
  *    change makes readStoredIdentity THROW with code
  *    GOOGLE_IDENTITY_READ_FAILED instead of returning null — that
@@ -7838,12 +7873,14 @@ export async function resolveTurnGoogleSub(req: {
   }
   if (req.googleSub) return req.googleSub;
   // F2b: a null pairingId must NOT resolve the legacy slot.
-  // getGoogleIdentity(null) reads the 'legacy' doc/file, so a
-  // cookie-less caller would inherit the owner's legacy identity for
-  // pool access. Return null here (honest "not signed in": env +
-  // JSON pools only) instead of ever reading the legacy slot on the
-  // turn path. The legacy OWNER path is untouched — turnOwnerKey is
-  // resolved separately via ownerKeyForPairing(null) === 'legacy'.
+  // Since Fix 5 (2026-12-06) getGoogleIdentity(null) returns null —
+  // the legacy-slot read is confined to the migration path
+  // (readLegacyIdentity in googleSignIn.ts) and the turn path never
+  // reads it — so a cookie-less caller cannot inherit the owner's
+  // legacy identity for pool access. Return null here (honest "not
+  // signed in": env + JSON pools only) before ever calling the
+  // identity read. The legacy OWNER path is untouched — turnOwnerKey
+  // is resolved separately via ownerKeyForPairing(null) === 'legacy'.
   if (req.pairingId == null) return null;
   try {
     const identity = await getGoogleIdentity(req.pairingId);
@@ -7946,7 +7983,7 @@ export async function handleOrchestratedChat(
   // saveTurnCheckpoint never throws (a failed write only warns).
   // Side benefit: a turn interrupted before its first sync now has a
   // checkpoint at all — previously it left no record on disk.
-  (activeTurn.record as TurnRecordWithGoogleSub).googleSub = turnGoogleSub;
+  activeTurn.record.googleSub = turnGoogleSub;
   await saveTurnCheckpoint(activeTurn.record);
 
   // Browser reload/close ONLY detaches the SSE viewer — it NEVER cancels
@@ -10082,16 +10119,23 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
     // stamp in handleOrchestratedChat), and that uid is passed through
     // here: resolveTurnGoogleSub prefers it over the pairing slot, so
     // a re-sign-in that minted a NEW pairing cannot strand the resume
-    // under the old slot. When no uid was checkpointed the slot is
-    // re-read fresh at turn start as before; and when neither yields
-    // an identity and no fallback key exists, the turn fails honestly
-    // in handleOrchestratedChat instead of reporting NO_PROVIDER_KEYS.
+    // under the old slot. Fix 4 (2026-12-06): the stamped uid is
+    // REVALIDATED first (resolveCheckpointedUid — same 30-day TTL +
+    // live Admin SDK getUser check as stored identities, with the
+    // checkpoint's updatedAt as the verification-time proxy). If it
+    // fails revalidation it is dropped and the resume falls back to
+    // the live pairing slot, re-read fresh at turn start — a
+    // checkpointed uid is never run unvalidated. When no uid was
+    // checkpointed the slot is re-read fresh at turn start as before;
+    // and when neither yields an identity and no fallback key exists,
+    // the turn fails honestly in handleOrchestratedChat instead of
+    // reporting NO_PROVIDER_KEYS.
     void handleOrchestratedChat(
       {
         messages: [{ role: 'user', parts: [{ text: cp.prompt || 'Continue from saved checkpoint.' }] }],
         sessionId: cp.sessionId,
         pairingId: cp.ownerKey && cp.ownerKey !== 'legacy' ? cp.ownerKey : null,
-        googleSub: checkpointedGoogleSub(cp),
+        googleSub: await resolveCheckpointedUid(cp),
         mode: cp.mode || 'coding',
         selectedModel: cp.selectedModel,
         preferredProvider: cp.preferredProvider,

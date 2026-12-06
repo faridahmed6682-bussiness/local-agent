@@ -9,14 +9,26 @@
 // Pins:
 //   - A resumed turn carries the CHECKPOINTED VERIFIED uid (F5a): the
 //     turn start stamps the uid it resolved onto the checkpoint record
-//     (activeTurn.record.googleSub), and the resume passes that stamped
-//     uid back via checkpointedGoogleSub — preferred over the pairing
-//     slot — so a re-sign-in that minted a NEW pairing cannot strand
-//     the resume under the old slot. The stamped uid is the turn-start
-//     verified uid (server-side, never client input), not a frozen
-//     ownerKey. When no uid was checkpointed, the slot is re-read fresh
-//     at turn start, and resolveTurnGoogleSub re-reads the pairing slot
-//     on every call (fresh store read, never cached).
+//     (activeTurn.record.googleSub — a TYPED field on
+//     PersistedTurnRecord since Fix 4, 2026-12-06), and the resume
+//     passes that stamped uid back only after REVALIDATION
+//     (resolveCheckpointedUid — same 30-day TTL + live Admin SDK
+//     getUser check as stored identities, checkpoint updatedAt as the
+//     verification-time proxy) — preferred over the pairing slot — so
+//     a re-sign-in that minted a NEW pairing cannot strand the resume
+//     under the old slot. A uid that fails revalidation is dropped
+//     and the resume falls back to the live slot, re-read fresh at
+//     turn start; it is never run unvalidated. The stamped uid is the
+//     turn-start verified uid (server-side, never client input), not
+//     a frozen ownerKey. When no uid was checkpointed, the slot is
+//     re-read fresh at turn start, and resolveTurnGoogleSub re-reads
+//     the pairing slot on every call (fresh store read, never cached).
+//   - Boot resume never re-drives a stale checkpoint (Fix 4):
+//     listInterruptedTurnCheckpoints applies a 24h staleness bound
+//     (MAX_BOOT_RESUME_AGE_MS) by default — an overnight interruption
+//     still resumes, a days-old checkpoint does not — and a caller
+//     that needs unbound listing (manual resume) may pass a larger
+//     maxAgeMs.
 //   - A job turn uses the queue-time verified googleSub over the frozen
 //     pairingId: runJobTurn passes job.googleSub into the turn, and
 //     resolveTurnGoogleSub prefers it over the pairing slot — even when
@@ -58,11 +70,14 @@ process.chdir(TMP_DIR);
 const {
   setCloudHandleForTests,
   GOOGLE_IDENTITY_READ_FAILED,
+  GOOGLE_IDENTITY_TTL_MS,
+  revalidateCheckpointUid,
 } = await import('../googleSignIn.ts');
 
 const { createJob, getJob } = await import('../jobs.ts');
 const {
   resolveTurnGoogleSub,
+  resolveCheckpointedUid,
   handleOrchestratedChat,
 } = await import('../apiOrchestrator.ts');
 type OrchestratedChatResponse = Parameters<typeof handleOrchestratedChat>[1];
@@ -72,6 +87,8 @@ type PersistedTurnRecord = NonNullable<
 const {
   saveTurnCheckpoint,
   listInterruptedTurnCheckpoints,
+  getCheckpointsDir,
+  MAX_BOOT_RESUME_AGE_MS,
 } = await import('../turnState.ts');
 const { executeServerTool } = await import('../geminiService.ts');
 const { NO_PROVIDER_KEYS_CODE, NO_PROVIDER_KEYS_MESSAGE } = await import('../../router/keys.ts');
@@ -146,6 +163,11 @@ function identityDoc(uid: string, email: string) {
 }
 
 function makeCheckpoint(sessionId: string, ownerKey: string): PersistedTurnRecord {
+  // Fresh timestamps: listInterruptedTurnCheckpoints applies the 24h
+  // boot-resume staleness bound (Fix 4), so a fixture with an old
+  // timestamp would be excluded from listing. Tests that need an old
+  // checkpoint override startedAt/updatedAt after this call.
+  const now = Date.now();
   return {
     turnId: `turn_${sessionId}`,
     sessionId,
@@ -153,8 +175,8 @@ function makeCheckpoint(sessionId: string, ownerKey: string): PersistedTurnRecor
     mode: 'coding',
     prompt: 'build a shop',
     status: 'running',
-    startedAt: 1700000000000,
-    updatedAt: 1700000000000,
+    startedAt: now,
+    updatedAt: now,
     actionSteps: [],
     activityLogs: [],
     actionLog: null,
@@ -212,13 +234,18 @@ async function main(): Promise<void> {
       const recordAt = turnStateText.indexOf('export interface PersistedTurnRecord {');
       assert.ok(recordAt !== -1, 'PersistedTurnRecord must exist');
       const recordText = turnStateText.slice(recordAt, turnStateText.indexOf('export interface SseResponseLike {', recordAt));
-      assert.equal(recordText.includes('googleSub'), false, 'the checkpoint record type declares no googleSub field — the uid rides as a stamped extra property, not a frozen slot');
+      // Fix 4: the stamped uid is a TYPED field on the record now —
+      // googleSub?: string | null — so the disk round-trip is typed
+      // end to end (sanitizeRecordForDisk spreads the record).
+      assert.ok(recordText.includes('googleSub?: string | null'), 'the checkpoint record type declares the stamped uid as a typed field, not an untyped extra property');
 
       const orchText = await fs.readFile(path.join(testDir, '..', 'apiOrchestrator.ts'), 'utf-8');
       // F5a: the turn start stamps the verified uid it resolved onto the
-      // checkpoint record, and the resume passes that stamped uid back.
-      assert.ok(orchText.includes('(activeTurn.record as TurnRecordWithGoogleSub).googleSub = turnGoogleSub'), 'the turn start stamps its resolved verified uid onto the checkpoint');
+      // checkpoint record, and the resume passes that stamped uid back
+      // only after revalidation (Fix 4).
+      assert.ok(orchText.includes('activeTurn.record.googleSub = turnGoogleSub'), 'the turn start stamps its resolved verified uid onto the checkpoint');
       assert.ok(orchText.includes('function checkpointedGoogleSub('), 'checkpointedGoogleSub must exist to read the stamped uid back');
+      assert.ok(orchText.includes('export async function resolveCheckpointedUid('), 'resolveCheckpointedUid must exist (exported for tests) to revalidate the stamped uid at resume');
       const resumeAt = orchText.indexOf('export async function resumeInterruptedChatTurns()');
       assert.ok(resumeAt !== -1, 'resumeInterruptedChatTurns must exist');
       const callAt = orchText.indexOf('void handleOrchestratedChat(', resumeAt);
@@ -226,7 +253,8 @@ async function main(): Promise<void> {
       const callText = orchText.slice(callAt, orchText.indexOf('headlessRes,', callAt));
       assert.ok(callText.includes('pairingId: cp.ownerKey'), 'resume hands the checkpoint pairingId to the turn');
       assert.ok(callText.includes("cp.ownerKey !== 'legacy'"), 'resume never passes the legacy ownerKey as a pairingId');
-      assert.ok(callText.includes('googleSub: checkpointedGoogleSub(cp)'), 'resume passes the checkpointed VERIFIED uid — not a frozen ownerKey-derived uid — so a re-sign-in that minted a new pairing cannot strand the resume under the old slot');
+      assert.ok(callText.includes('googleSub: await resolveCheckpointedUid(cp)'), 'resume passes the checkpointed VERIFIED uid only after revalidation (Fix 4) — not a frozen ownerKey-derived uid — so a re-sign-in that minted a new pairing cannot strand the resume under the old slot');
+      assert.equal(callText.includes('googleSub: checkpointedGoogleSub(cp)'), false, 'resume never passes the raw checkpointed uid without revalidation');
       assert.equal(callText.includes('googleSub: cp.ownerKey'), false, 'resume never derives the uid from the frozen ownerKey');
       // Identity resolution happens at the top of handleOrchestratedChat,
       // before the turn record is created and before the gate can emit
@@ -393,6 +421,80 @@ async function main(): Promise<void> {
       setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
       assert.equal(await resolveTurnGoogleSub({ pairingId: PAIRING_A }), null);
       assert.equal(fake.state.getCalls, 1, 'a missing doc is one read, no retry, no throw');
+    });
+
+    // --- E: Fix 4 — the checkpointed uid is revalidated, and stale
+    // checkpoints never resume -----------------------------------------
+    await check('fix4: revalidateCheckpointUid trusts a fresh uid (no Admin SDK in tests — the TTL bounds it)', async () => {
+      assert.equal(await revalidateCheckpointUid(UID_A, Date.now()), UID_A);
+    });
+
+    await check('fix4: revalidateCheckpointUid rejects a uid verified over the 30-day TTL', async () => {
+      const old = Date.now() - GOOGLE_IDENTITY_TTL_MS - 60_000;
+      assert.equal(await revalidateCheckpointUid(UID_A, old), null);
+      assert.equal(await revalidateCheckpointUid(UID_A, NaN), null, 'a non-finite verification time fails closed');
+    });
+
+    await check('source: revalidateCheckpointUid applies the same live Admin SDK check as stored identities', async () => {
+      const signInText = await fs.readFile(path.join(testDir, '..', 'googleSignIn.ts'), 'utf-8');
+      const at = signInText.indexOf('export async function revalidateCheckpointUid(');
+      assert.ok(at !== -1, 'revalidateCheckpointUid must exist and be exported');
+      const fnText = signInText.slice(at, signInText.indexOf('/** Store a verified Firebase profile', at));
+      assert.ok(fnText.includes('GOOGLE_IDENTITY_TTL_MS'), 'the checkpoint TTL reuses the stored-identity constant (30 days)');
+      assert.ok(fnText.includes('auth.getUser(uid)'), 'the live check is an Admin SDK getUser on the checkpointed uid');
+      assert.ok(fnText.includes('auth/user-not-found'), 'a deleted account reads as untrusted');
+      assert.ok(fnText.includes('user.disabled'), 'a disabled account reads as untrusted');
+      // The live branches above cannot execute in this harness: no
+      // Firebase app is initialised, so getAdminAuth() returns null
+      // and the live check is skipped (the TTL still bounds the uid).
+      // They are pinned by source here, in this file's existing style.
+    });
+
+    await check('fix4: resolveCheckpointedUid trusts a fresh stamped uid, drops a TTL-stale one, and reads null for an unstamped checkpoint', async () => {
+      const fresh = { ...makeCheckpoint('session_fix4_a', PAIRING_A), googleSub: UID_A };
+      assert.equal(await resolveCheckpointedUid(fresh), UID_A);
+      const staleTs = Date.now() - GOOGLE_IDENTITY_TTL_MS - 60_000;
+      const stale = { ...makeCheckpoint('session_fix4_b', PAIRING_A), googleSub: UID_A, startedAt: staleTs, updatedAt: staleTs };
+      assert.equal(await resolveCheckpointedUid(stale), null, 'a uid checkpointed over 30 days ago must not be trusted');
+      assert.equal(await resolveCheckpointedUid(makeCheckpoint('session_fix4_c', PAIRING_A)), null, 'no stamped uid reads as null');
+      assert.equal(await resolveCheckpointedUid(null), null);
+    });
+
+    await check('fix4: listInterruptedTurnCheckpoints excludes checkpoints older than the 24h boot bound (and a manual caller can pass a larger bound)', async () => {
+      assert.equal(MAX_BOOT_RESUME_AGE_MS, 24 * 60 * 60 * 1000, 'the boot-resume bound is one day: an overnight interruption still resumes, a week-old checkpoint never re-drives headlessly');
+      await saveTurnCheckpoint(makeCheckpoint('session_fix4_fresh', PAIRING_A));
+      // saveTurnCheckpoint always stamps updatedAt: Date.now(), so a
+      // genuinely old checkpoint can only exist as a file written
+      // long ago — write one directly to disk.
+      const oldTs = Date.now() - 25 * 60 * 60 * 1000;
+      const oldCp = { ...makeCheckpoint('session_fix4_old', PAIRING_A), startedAt: oldTs, updatedAt: oldTs };
+      const dir = getCheckpointsDir();
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'session_fix4_old.json'), JSON.stringify(oldCp, null, 2), 'utf-8');
+      const listed = await listInterruptedTurnCheckpoints();
+      assert.ok(listed.find((r) => r.sessionId === 'session_fix4_fresh'), 'a fresh interrupted checkpoint is listed for boot resume');
+      assert.equal(listed.find((r) => r.sessionId === 'session_fix4_old'), undefined, 'a 25h-old running checkpoint is excluded from automatic boot resume');
+      const unbound = await listInterruptedTurnCheckpoints(31 * 24 * 60 * 60 * 1000);
+      assert.ok(unbound.find((r) => r.sessionId === 'session_fix4_old'), 'an explicit larger maxAgeMs still lists the old checkpoint for a manual resume');
+    });
+
+    await check('fix4: resume composition — a fresh stamped uid wins over the (changed) slot; a stale stamped uid falls back to the live slot', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(identityDocPath(PAIRING_A), identityDoc(UID_B, 'b@example.com'));
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      const fresh = { ...makeCheckpoint('session_fix4_d', PAIRING_A), googleSub: UID_A };
+      assert.equal(
+        await resolveTurnGoogleSub({ pairingId: PAIRING_A, googleSub: await resolveCheckpointedUid(fresh) }),
+        UID_A,
+        'the fresh checkpointed uid is still trusted over the changed slot',
+      );
+      const staleTs = Date.now() - GOOGLE_IDENTITY_TTL_MS - 60_000;
+      const stale = { ...makeCheckpoint('session_fix4_e', PAIRING_A), googleSub: UID_A, startedAt: staleTs, updatedAt: staleTs };
+      assert.equal(
+        await resolveTurnGoogleSub({ pairingId: PAIRING_A, googleSub: await resolveCheckpointedUid(stale) }),
+        UID_B,
+        'a stale checkpointed uid is dropped and the resume re-resolves from the live slot instead of running as an unvalidated uid',
+      );
     });
   } finally {
     setCloudHandleForTests(null);
