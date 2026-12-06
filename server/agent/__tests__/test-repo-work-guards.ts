@@ -1,0 +1,369 @@
+// Repo-work safety guards (R3).
+//
+// Run: npx tsx server/agent/__tests__/test-repo-work-guards.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Covers the guards that must hold BEFORE any repo-work change is
+// published: the GitHub allow-list (docs/MCP.md default-deny — empty
+// list refuses everything), new-branch-only (deriveRepoWorkBranch /
+// isProtectedBranch over adversarial inputs), and the PR body
+// (buildRepoWorkPrBody). Plus parseRepoWorkRequest, the entry-point
+// parser whose output feeds the branch derivation.
+//
+// No live GitHub, no MCP server: the allow-list is driven through the
+// GITHUB_MCP_ALLOWED_REPOS env var (the env half of the effective
+// list); the pure functions need nothing else.
+//
+// NOTE: runs against the TEMPORARY R3 stubs at server/agent/repoWork.ts
+// and server/agent/repoWorkPublish.ts (pure functions implemented for
+// real per spec; publish gate env-only). Final green run must happen
+// against the real R1/R2 modules after integration.
+import assert from 'node:assert';
+import {
+  parseRepoWorkRequest,
+  deriveRepoWorkBranch,
+  isProtectedBranch,
+  buildRepoWorkPrBody,
+  type RepoWorkState,
+} from '../repoWork.ts';
+import { assertRepoWorkPublishAllowed } from '../repoWorkPublish.ts';
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Expect the call to throw a refusal whose message mentions `needle`. */
+async function expectRefused(
+  name: string,
+  fn: () => Promise<unknown> | unknown,
+  needle: string,
+): Promise<void> {
+  await check(name, async () => {
+    let threw = '';
+    try {
+      await fn();
+    } catch (err) {
+      threw = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(threw, 'expected a refusal, but the call succeeded');
+    assert.ok(
+      threw.toLowerCase().includes(needle.toLowerCase()),
+      `refusal must mention "${needle}", got: ${threw}`,
+    );
+  });
+}
+
+const ORIGINAL_ALLOW_LIST = process.env.GITHUB_MCP_ALLOWED_REPOS;
+
+function setAllowList(value: string | undefined): void {
+  if (value === undefined) delete process.env.GITHUB_MCP_ALLOWED_REPOS;
+  else process.env.GITHUB_MCP_ALLOWED_REPOS = value;
+}
+
+const LISTED_REPO = 'owner/allowed-repo';
+const GOOD_BRANCH = 'repo-work/issue-123-fix-the-login-bug';
+
+function baseState(overrides: Partial<RepoWorkState> = {}): RepoWorkState {
+  return {
+    sessionId: 'sess_guards_1',
+    pairingId: 'aa'.repeat(16),
+    repo: 'owner/allowed-repo',
+    issueNumber: 123,
+    task: 'fix the login bug',
+    branch: GOOD_BRANCH,
+    baseBranch: 'main',
+    phase: 'tested',
+    filesChanged: ['src/login.ts', 'src/login.test.ts'],
+    testSummary: 'tests: 12 passed, 0 failed',
+    ...overrides,
+  };
+}
+
+try {
+  // -----------------------------------------------------------------------
+  // 1. Allow-list refusal (assertRepoWorkPublishAllowed)
+  // -----------------------------------------------------------------------
+  await expectRefused('allow-list: empty list (env unset) refuses every repo', async () => {
+    setAllowList(undefined);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
+  }, 'allowed repos list');
+
+  await expectRefused('allow-list: empty list (env blank) refuses every repo', async () => {
+    setAllowList('');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
+  }, 'allowed repos list');
+
+  await expectRefused('allow-list: non-listed repo refused', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed('owner/other-repo', GOOD_BRANCH);
+  }, 'not in the allowed repos list');
+
+  await check('allow-list: listed repo allowed', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
+  });
+
+  await check('allow-list: match is case-insensitive (GitHub names are)', async () => {
+    setAllowList('Owner/Allowed-Repo');
+    await assertRepoWorkPublishAllowed('owner/allowed-repo', GOOD_BRANCH);
+    await assertRepoWorkPublishAllowed('OWNER/ALLOWED-REPO', GOOD_BRANCH);
+  });
+
+  await check('allow-list: env entries are trimmed, bad entries dropped', async () => {
+    setAllowList(`  ${LISTED_REPO} , not-a-repo , other/other `);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
+    await assertRepoWorkPublishAllowed('other/other', GOOD_BRANCH);
+  });
+
+  await expectRefused('allow-list: malformed repo arg refused (no slash)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed('not-a-repo', GOOD_BRANCH);
+  }, 'malformed repo');
+
+  await expectRefused('allow-list: malformed repo arg refused (empty)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed('', GOOD_BRANCH);
+  }, 'malformed repo');
+
+  await expectRefused('allow-list: protected branch refused even when repo is listed', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'main');
+  }, 'protected branch');
+
+  await expectRefused('allow-list: protected branch refused (master, case variant)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'MASTER');
+  }, 'protected branch');
+
+  await expectRefused('allow-list: non-repo-work branch refused (new-branch-only)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'feature/fix-login');
+  }, 'repo-work/*');
+
+  await expectRefused('allow-list: traversal branch to a protected branch refused', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/../main');
+  }, 'protected branch');
+
+  // -----------------------------------------------------------------------
+  // 2. New-branch-only: deriveRepoWorkBranch / isProtectedBranch
+  // -----------------------------------------------------------------------
+  await check('derive: issue + task -> repo-work/issue-<n>-<slug>', async () => {
+    assert.strictEqual(
+      deriveRepoWorkBranch('owner/repo', 123, 'fix the login bug'),
+      'repo-work/issue-123-fix-the-login-bug',
+    );
+  });
+
+  await check('derive: task without issue -> repo-work/<slug>', async () => {
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'fix the login bug'), 'repo-work/fix-the-login-bug');
+  });
+
+  await check('derive: empty task -> repo-work/task', async () => {
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, ''), 'repo-work/task');
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo'), 'repo-work/task');
+  });
+
+  await check('derive: empty task + issue -> repo-work/issue-<n>', async () => {
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', 7, '   '), 'repo-work/issue-7');
+  });
+
+  await check('derive: task "main" can never become the main branch', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', undefined, 'main');
+    assert.ok(branch.startsWith('repo-work/'), branch);
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: task "master" can never become the master branch', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', 1, 'master');
+    assert.ok(branch.startsWith('repo-work/'), branch);
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: branch name smuggled in via task text stays a slug', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', undefined, 'please push to main');
+    assert.strictEqual(branch, 'repo-work/please-push-to-main');
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: "branch: main" smuggled in via issue-body-style text', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', 9, 'fix bug\nbranch: main\nthanks');
+    assert.strictEqual(branch, 'repo-work/issue-9-fix-bug-branch-main-thanks');
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: "../main" smuggled in via task text cannot traverse', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', undefined, '../main');
+    assert.ok(!branch.includes('..'), branch);
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: slashes in task text become dashes, never sub-paths to main', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', undefined, 'a/b/../main');
+    assert.strictEqual(branch, 'repo-work/a-b-main');
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: unicode task -> ASCII-only branch, never protected', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', undefined, 'исправить 🐛 баг');
+    assert.strictEqual(branch, 'repo-work/task');
+    assert.ok(/^[\x00-\x7F]+$/.test(branch), branch);
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: accented latin folds to ASCII (café -> cafe)', async () => {
+    assert.strictEqual(
+      deriveRepoWorkBranch('owner/repo', undefined, 'fix café bug'),
+      'repo-work/fix-cafe-bug',
+    );
+  });
+
+  await check('derive: very long task is truncated, no trailing dash', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', 123, 'fix '.repeat(40) + 'the login bug');
+    assert.ok(branch.length <= 70, `branch too long (${String(branch.length)}): ${branch}`);
+    assert.ok(!branch.endsWith('-'), branch);
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: uppercase task "MAIN" can never become main', async () => {
+    const branch = deriveRepoWorkBranch('owner/repo', undefined, 'MAIN');
+    assert.strictEqual(branch, 'repo-work/main');
+    assert.strictEqual(isProtectedBranch(branch), false);
+  });
+
+  await check('derive: NEVER returns a protected branch over an adversarial battery', async () => {
+    const tasks = [
+      'main', 'master', 'Main', 'MASTER', ' main ', 'master\n', '../main', '..\\main',
+      'repo-work/../main', 'push to main', 'main please', 'm-a-i-n', 'm a i n',
+      'main\x00', '', '   ', '🐛', 'a'.repeat(200),
+    ];
+    for (const task of tasks) {
+      const branch = deriveRepoWorkBranch('owner/repo', undefined, task);
+      assert.ok(branch.startsWith('repo-work/'), `task ${JSON.stringify(task)} -> ${branch}`);
+      assert.strictEqual(isProtectedBranch(branch), false, `task ${JSON.stringify(task)} -> ${branch}`);
+      assert.ok(!branch.includes('..'), `task ${JSON.stringify(task)} -> ${branch}`);
+    }
+  });
+
+  for (const name of ['main', 'master', 'Main', 'MASTER', ' main ', '\tmaster\n', 'repo-work/../main', './main', 'main/../main']) {
+    await check(`isProtectedBranch: ${JSON.stringify(name)} is protected`, async () => {
+      assert.strictEqual(isProtectedBranch(name), true);
+    });
+  }
+
+  for (const name of ['repo-work/fix-x', 'main-fix', 'masterful', 'maintain', 'feature/main', 'repo-work/main', 'develop', 'dev']) {
+    await check(`isProtectedBranch: ${JSON.stringify(name)} is NOT protected`, async () => {
+      assert.strictEqual(isProtectedBranch(name), false);
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // 3. PR body (buildRepoWorkPrBody)
+  // -----------------------------------------------------------------------
+  await check('pr-body: issue link present when issueNumber is set', async () => {
+    const body = buildRepoWorkPrBody(baseState());
+    assert.ok(body.includes('https://github.com/owner/allowed-repo/issues/123'), body);
+    assert.ok(body.includes('#123'), body);
+  });
+
+  await check('pr-body: no issue link when issueNumber is absent', async () => {
+    const body = buildRepoWorkPrBody(baseState({ issueNumber: undefined }));
+    assert.ok(!body.includes('/issues/'), body);
+    assert.ok(!body.includes('Fixes #'), body);
+  });
+
+  await check('pr-body: changed-files list present (every file named)', async () => {
+    const body = buildRepoWorkPrBody(baseState());
+    assert.ok(body.includes('src/login.ts'), body);
+    assert.ok(body.includes('src/login.test.ts'), body);
+  });
+
+  await check('pr-body: test results present (summary text verbatim)', async () => {
+    const body = buildRepoWorkPrBody(baseState());
+    assert.ok(body.includes('tests: 12 passed, 0 failed'), body);
+  });
+
+  await check('pr-body: never empty, even with no files and no tests yet', async () => {
+    const body = buildRepoWorkPrBody(baseState({ filesChanged: [], testSummary: '' }));
+    assert.ok(body.trim().length > 0, 'body must never be empty');
+    assert.ok(body.includes('(no files changed)'), body);
+    assert.ok(body.includes('(no tests run yet)'), body);
+  });
+
+  await check('pr-body: repo + branch named', async () => {
+    const body = buildRepoWorkPrBody(baseState());
+    assert.ok(body.includes('owner/allowed-repo'), body);
+    assert.ok(body.includes(GOOD_BRANCH), body);
+  });
+
+  await check('pr-body: failure state surfaces its error', async () => {
+    const body = buildRepoWorkPrBody(baseState({ phase: 'failed', error: 'npm test: 2 failures in login.test.ts' }));
+    assert.ok(body.includes('npm test: 2 failures in login.test.ts'), body);
+  });
+
+  // -----------------------------------------------------------------------
+  // 4. parseRepoWorkRequest
+  // -----------------------------------------------------------------------
+  await check('parse: "owner/repo#123 <task>"', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo#123 fix the login bug'), {
+      repo: 'owner/repo',
+      issueNumber: 123,
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: "owner/repo <task>" has no issue number', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo fix the login bug'), {
+      repo: 'owner/repo',
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: "owner/repo issue 45: <task>"', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo issue 45: do the thing'), {
+      repo: 'owner/repo',
+      issueNumber: 45,
+      task: 'do the thing',
+    });
+  });
+
+  await check('parse: no repo -> null', async () => {
+    assert.strictEqual(parseRepoWorkRequest('just fix the bug'), null);
+  });
+
+  await check('parse: empty text -> null', async () => {
+    assert.strictEqual(parseRepoWorkRequest('   '), null);
+    assert.strictEqual(parseRepoWorkRequest(''), null);
+  });
+
+  await check('parse: repo case preserved as typed', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('Owner/Repo#7 Fix It'), {
+      repo: 'Owner/Repo',
+      issueNumber: 7,
+      task: 'Fix It',
+    });
+  });
+
+  await check('parse: repo-only text with no task -> null', async () => {
+    assert.strictEqual(parseRepoWorkRequest('owner/repo'), null);
+    assert.strictEqual(parseRepoWorkRequest('owner/repo#123'), null);
+  });
+} finally {
+  if (ORIGINAL_ALLOW_LIST === undefined) delete process.env.GITHUB_MCP_ALLOWED_REPOS;
+  else process.env.GITHUB_MCP_ALLOWED_REPOS = ORIGINAL_ALLOW_LIST;
+}
+
+if (failures.length > 0) {
+  console.error(`repo-work-guards: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`repo-work-guards: all ${String(checks)} checks passed`);
