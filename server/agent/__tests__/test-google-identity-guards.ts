@@ -87,6 +87,8 @@ process.chdir(TMP_DIR);
 
 const {
   getGoogleIdentity,
+  googleUidForPairing,
+  readLegacyIdentity,
   getGoogleConnection,
   disconnectFirebaseIdentity,
   setCloudHandleForTests,
@@ -212,7 +214,11 @@ async function main(): Promise<void> {
       // null for a caller with no cookie/header.
       await disconnectFirebaseIdentity(null);
       assert.equal(fake.store.has(LEGACY_DOC_PATH), true, 'the legacy identity record must survive a cookie-less disconnect');
-      assert.equal((await getGoogleIdentity(null))?.uid, UID_A);
+      // Fix 5 (2026-12-06): getGoogleIdentity(null) is structurally
+      // null now, so the record's survival is proven through the
+      // migration-only legacy read instead — same proof, correct
+      // reader.
+      assert.equal((await readLegacyIdentity())?.uid, UID_A);
     });
 
     await check('disconnect: cookie-less caller does not delete the legacy file record', async () => {
@@ -350,6 +356,62 @@ async function main(): Promise<void> {
       fake.store.set(identityDocPath(PAIRING_A), validIdentity(USER_EMAIL, UID_B, Date.now() - STALE_MS));
       setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
       assert.equal(await resolveTurnGoogleSub({ pairingId: PAIRING_A }), null);
+    });
+
+    // --- E. Fix 5: structural legacy closure ---------------------------
+    // getGoogleIdentity(null) / googleUidForPairing(null) must return
+    // null even when a legacy doc/file exists — the null → legacy
+    // fallback is gone from the shared read path, so no future caller
+    // can reopen it by forgetting a guard. The legacy slot itself
+    // stays readable only through the migration-only readLegacyIdentity.
+    await check('fix5: getGoogleIdentity(null) returns null even with a legacy Firestore doc present', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(LEGACY_DOC_PATH, validIdentity(ADMIN_EMAIL, UID_A, Date.now()));
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      assert.equal(await getGoogleIdentity(null), null);
+      assert.equal(await getGoogleIdentity(undefined), null);
+    });
+
+    await check('fix5: getGoogleIdentity(null) returns null even with a legacy file present', async () => {
+      setCloudHandleForTests(null);
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      await fs.writeFile(LEGACY_IDENTITY_FILE, JSON.stringify(validIdentity(ADMIN_EMAIL, UID_A, Date.now())), { mode: 0o600 });
+      try {
+        assert.equal(await getGoogleIdentity(null), null);
+      } finally {
+        await fs.unlink(LEGACY_IDENTITY_FILE).catch(() => undefined);
+      }
+    });
+
+    await check('fix5: googleUidForPairing(null) returns null even with a legacy doc present; a paired uid still resolves', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(LEGACY_DOC_PATH, validIdentity(ADMIN_EMAIL, UID_A, Date.now()));
+      fake.store.set(identityDocPath(PAIRING_A), validIdentity(USER_EMAIL, UID_B, Date.now()));
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      assert.equal(await googleUidForPairing(null), null);
+      assert.equal(await googleUidForPairing(undefined), null);
+      assert.equal(await googleUidForPairing(PAIRING_A), UID_B);
+    });
+
+    await check('fix5: the migration-only read still sees the legacy slot (Firestore)', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(LEGACY_DOC_PATH, validIdentity(ADMIN_EMAIL, UID_A, Date.now()));
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      assert.equal((await readLegacyIdentity())?.uid, UID_A);
+      assert.equal((await readLegacyIdentity())?.email, ADMIN_EMAIL);
+      assert.equal(await getGoogleIdentity(null), null);
+    });
+
+    await check('fix5: the migration-only read still sees the legacy slot (file)', async () => {
+      setCloudHandleForTests(null);
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      await fs.writeFile(LEGACY_IDENTITY_FILE, JSON.stringify(validIdentity(ADMIN_EMAIL, UID_A, Date.now())), { mode: 0o600 });
+      try {
+        assert.equal((await readLegacyIdentity())?.uid, UID_A);
+        assert.equal(await getGoogleIdentity(null), null);
+      } finally {
+        await fs.unlink(LEGACY_IDENTITY_FILE).catch(() => undefined);
+      }
     });
   } finally {
     setCloudHandleForTests(null);

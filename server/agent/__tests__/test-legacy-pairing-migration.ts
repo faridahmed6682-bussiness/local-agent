@@ -37,19 +37,32 @@
 //      and its email matches the sign-in profile's email
 //      (case-insensitive). Returns adopted:false with the reason
 //      otherwise, and writes nothing. Never deletes the legacy record.
-//   2. The sign-in seam: signInWithFirebaseIdToken(idToken, pairingId)
-//      is expected to adopt the same way (adopt-first when the pairing
-//      slot is empty; the fresh verified profile is stored otherwise).
-//      At the sign-in seam the "never overwrite" guarantee is the
-//      adoption-specific one: an existing pairing identity must never
-//      be replaced by the LEGACY copy (the fresh verified profile may
-//      still replace it — that is the normal sign-in store, not the
-//      adoption).
+//   2. The sign-in seam — FIX 5 (2026-12-06): signInWithFirebaseIdToken
+//      was DELETED as dead code (zero live callers; the live route
+//      performs verify + adopt + store inline, plus pairing minting
+//      and owner-claim registration the helper never did). Group S2
+//      below exercises the route-faithful composition instead —
+//      verifyFirebaseIdToken, then adoptLegacyIdentityForPairing
+//      (best-effort), then storeFirebaseIdentity — exactly the steps
+//      POST /api/google/signin performs. NOTE the live outcome: the
+//      route stores the fresh verified profile UNCONDITIONALLY after
+//      adoption, so the adopted legacy copy is overwritten and the
+//      pairing slot ends up with the fresh profile (fresh name, fresh
+//      verifiedAtMs); the legacy record itself is untouched.
+//      Adopt-first copy semantics (the legacy copy winning the slot)
+//      are covered by Group S1 against the standalone export only —
+//      they were never live behaviour. At the sign-in seam the "never
+//      overwrite" guarantee is the adoption-specific one: an existing
+//      pairing identity must never be replaced by the LEGACY copy
+//      (the fresh verified profile may still replace it — that is the
+//      normal sign-in store, not the adoption).
 //   If the implementation wires adoption ONLY into the server.ts
-//   sign-in route (not into signInWithFirebaseIdToken and with no
-//   standalone export), the spec-only checks below stay PENDING and a
-//   route-level test is needed instead — they will NOT silently pass
-//   as real checks.
+//   sign-in route (with no standalone export), the spec-only checks
+//   below stay PENDING and a route-level test is needed instead —
+//   they will NOT silently pass as real checks. (Fix 5: the
+//   standalone export exists and the route-faithful composition in
+//   Group S2 covers the route, so nothing here is pending on this
+//   branch.)
 //
 // CHECK KINDS (the summary line reports both counts separately):
 //   - "real" checks run against public functions that exist at the
@@ -92,8 +105,10 @@ process.chdir(TMP_DIR);
 const googleSignIn = await import('../googleSignIn.ts');
 const {
   getGoogleIdentity,
+  readLegacyIdentity,
   storeFirebaseIdentity,
-  signInWithFirebaseIdToken,
+  verifyFirebaseIdToken,
+  adoptLegacyIdentityForPairing,
   setCloudHandleForTests,
   setFirebaseIdTokenVerifierForTests,
   isAdmin,
@@ -120,6 +135,24 @@ const adoptLegacyIdentity = (
   googleSignIn as unknown as Record<string, unknown>
 ).adoptLegacyIdentity as AdoptLegacyIdentityFn | undefined;
 const HAS_STANDALONE_ADOPT = typeof adoptLegacyIdentity === 'function';
+
+/** Route-faithful sign-in seam (Fix 5, 2026-12-06): the composition
+ * POST /api/google/signin performs in server.ts — verify the token,
+ * adopt the legacy identity best-effort, then store the fresh
+ * verified profile — minus the cookie mint and the registry claim,
+ * which are route-only concerns. The fresh store follows adoption
+ * unconditionally in the route, so the adopted copy is overwritten
+ * and the slot ends up with the fresh profile; Group S2 pins that
+ * live outcome. */
+async function routeSignIn(idToken: string, pairingId: string): Promise<GoogleIdentity> {
+  const profile = await verifyFirebaseIdToken(idToken);
+  try {
+    await adoptLegacyIdentityForPairing(pairingId, profile);
+  } catch {
+    // Best-effort, as in the route: the verified store below is authoritative.
+  }
+  return storeFirebaseIdentity(pairingId, profile);
+}
 
 const failures: string[] = [];
 const pending: string[] = [];
@@ -262,13 +295,18 @@ async function main(): Promise<void> {
     // Behaviours the migration depends on, pinned against the public
     // functions that exist at checkpoint e761740.
 
-    await check('read: legacy slot is independent — getGoogleIdentity(null) returns the legacy doc, a minted pairing reads null', async () => {
+    // Fix 5 (2026-12-06): the legacy slot is observed through the
+    // migration-only readLegacyIdentity now — getGoogleIdentity(null)
+    // is structurally null, so the general read can no longer be
+    // used to observe (or inherit) the legacy slot.
+    await check('read: legacy slot is independent — readLegacyIdentity returns the legacy doc, getGoogleIdentity(null) is null, a minted pairing reads null', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyAdmin());
-      const legacy = await getGoogleIdentity(null);
+      const legacy = await readLegacyIdentity();
       assert.equal(legacy?.uid, UID_A);
       assert.equal(legacy?.email, ADMIN_EMAIL);
       assert.equal(legacy?.role, 'admin');
+      assert.equal(await getGoogleIdentity(null), null);
       assert.equal(await getGoogleIdentity(PAIRING_A), null);
     });
 
@@ -276,21 +314,21 @@ async function main(): Promise<void> {
       const fake = freshFake();
       // Missing uid.
       fake.store.set(legacyDocPath(), { email: ADMIN_EMAIL, role: 'admin', verifiedAtMs: LEGACY_VERIFIED_AT_MS });
-      assert.equal(await getGoogleIdentity(null), null);
+      assert.equal(await readLegacyIdentity(), null);
       // v1 GIS shape: sub instead of uid — must never be mistaken for
       // a Firebase identity (schemaVersion 2 gate in googleSignIn.ts).
       fake.store.set(legacyDocPath(), { sub: 'google-sub-123', email: ADMIN_EMAIL, role: 'admin', verifiedAtMs: LEGACY_VERIFIED_AT_MS });
-      assert.equal(await getGoogleIdentity(null), null);
+      assert.equal(await readLegacyIdentity(), null);
     });
 
     await check('read: role is re-derived from email on read — a stale stored role never survives', async () => {
       const fake = freshFake();
       // Admin email stored with a stale 'user' role.
       fake.store.set(legacyDocPath(), legacyAdmin({ role: 'user' }));
-      assert.equal((await getGoogleIdentity(null))?.role, 'admin');
+      assert.equal((await readLegacyIdentity())?.role, 'admin');
       // Non-admin email stored with a stale 'admin' role.
       fake.store.set(legacyDocPath(), legacyUser({ role: 'admin' }));
-      assert.equal((await getGoogleIdentity(null))?.role, 'user');
+      assert.equal((await readLegacyIdentity())?.role, 'user');
     });
 
     await check('role: isAdmin / roleForEmail — both admins, case/whitespace-insensitive; everyone else is a user', async () => {
@@ -314,10 +352,10 @@ async function main(): Promise<void> {
       assert.equal(stored.uid, UID_A);
       assert.equal((await getGoogleIdentity(PAIRING_A))?.name, 'Fresh Name');
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), before);
-      assert.equal((await getGoogleIdentity(null))?.uid, UID_A);
+      assert.equal((await readLegacyIdentity())?.uid, UID_A);
     });
 
-    await check('normalizePairingId: null is the legacy slot; a 32-hex id passes through; garbage is null', async () => {
+    await check('normalizePairingId: null/undefined/garbage normalise to null; a 32-hex id passes through (null no longer means "the legacy slot" for reads — Fix 5)', async () => {
       assert.equal(normalizePairingId(null), null);
       assert.equal(normalizePairingId(undefined), null);
       assert.equal(normalizePairingId(PAIRING_A), PAIRING_A);
@@ -330,34 +368,12 @@ async function main(): Promise<void> {
       setCloudHandleForTests(null);
       await fs.mkdir(DATA_DIR, { recursive: true });
       await fs.writeFile(LEGACY_FILE, JSON.stringify(legacyAdmin()), { mode: 0o600 });
-      const identity = await getGoogleIdentity(null);
+      const identity = await readLegacyIdentity();
       assert.equal(identity?.uid, UID_A);
       assert.equal(identity?.email, ADMIN_EMAIL);
       assert.equal(identity?.role, 'admin');
       await fs.unlink(LEGACY_FILE).catch(() => undefined);
     });
-
-    // === Probe: is adoption wired into the sign-in seam? ================
-    // Canary: the legacy record carries name 'Legacy Name'; the fresh
-    // verified profile carries name 'Fresh Name'. Only an adoption
-    // copies the legacy record into the pairing slot.
-    let signInAdopts: boolean | null = null;
-    await check('probe: sign-in seam behaviour is recognisable (adopted legacy copy vs fresh profile)', async () => {
-      const fake = freshFake();
-      fake.store.set(legacyDocPath(), legacyAdmin());
-      await signInWithFirebaseIdToken('token-admin', PAIRING_A);
-      const pairing = rawDoc(fake, pairingDocPath(PAIRING_A));
-      assert.ok(pairing, 'sign-in must leave an identity in the pairing slot');
-      if (pairing.name === 'Legacy Name') {
-        signInAdopts = true;
-      } else if (pairing.name === 'Fresh Name') {
-        signInAdopts = false;
-      } else {
-        assert.fail(`unexpected pairing identity after sign-in: name=${String(pairing.name)}`);
-      }
-    });
-    const SIGN_IN_ADOPTS = signInAdopts === true;
-    SIGN_IN_ADOPTS_SUMMARY = signInAdopts === true ? 'yes' : signInAdopts === false ? 'no' : 'inconclusive';
 
     // === Group S1: standalone adoptLegacyIdentity (assumed export) =====
     // Runs for real only when the export exists; otherwise PENDING.
@@ -452,7 +468,9 @@ async function main(): Promise<void> {
       );
       assert.equal(result.adopted, true);
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacy);
-      assert.equal((await getGoogleIdentity(null))?.uid, UID_A);
+      // Fix 5: the legacy record's survival is proven through the
+      // migration-only read now — getGoogleIdentity(null) is null.
+      assert.equal((await readLegacyIdentity())?.uid, UID_A);
     });
 
     await specCheck('adopt: role is re-derived from email — admin email stored as user becomes admin', HAS_STANDALONE_ADOPT, async () => {
@@ -502,29 +520,40 @@ async function main(): Promise<void> {
       assert.equal((await getGoogleIdentity(PAIRING_A))?.uid, UID_A);
     });
 
-    // === Group S2: sign-in seam (signInWithFirebaseIdToken) =============
-    // Runs for real only when the probe showed adoption is wired into
-    // sign-in; otherwise PENDING.
+    // === Group S2: sign-in seam (route-faithful composition) ===========
+    // Real checks against routeSignIn (verify → adopt → store), the
+    // composition POST /api/google/signin performs. The live route
+    // stores the fresh verified profile unconditionally after
+    // adoption, so these pin the fresh profile winning the slot with
+    // the legacy record untouched — not the adopted copy winning
+    // (that was signInWithFirebaseIdToken-only behaviour, deleted
+    // with it in Fix 5; the copy semantics are covered by S1).
+    // (Fix 5: the old probe — which sign-in seam adopts the legacy
+    // copy? — is gone with the deleted helper; the composition under
+    // test is made of real exports, so S2 needs no gating.)
 
-    await specCheck('sign-in: adopts a same-email legacy identity into the minted pairing slot', SIGN_IN_ADOPTS, async () => {
+    await check('sign-in: stores the fresh verified profile; the legacy record is left untouched', async () => {
       const fake = freshFake();
       const legacy = legacyAdmin();
       fake.store.set(legacyDocPath(), { ...legacy });
-      const identity = await signInWithFirebaseIdToken('token-admin', PAIRING_A);
+      const identity = await routeSignIn('token-admin', PAIRING_A);
       assert.equal(identity.uid, UID_A);
       assert.equal(identity.email, ADMIN_EMAIL);
       const pairing = rawDoc(fake, pairingDocPath(PAIRING_A));
       assert.ok(pairing, 'sign-in must leave an identity in the pairing slot');
       assert.equal(pairing.uid, UID_A);
       assert.equal(pairing.email, ADMIN_EMAIL);
-      assert.equal(pairing.name, 'Legacy Name');
-      assert.equal(pairing.verifiedAtMs, LEGACY_VERIFIED_AT_MS);
+      // Live route behaviour (Fix 5): the fresh store follows
+      // adoption unconditionally, so the slot holds the fresh
+      // profile — not the adopted legacy copy.
+      assert.equal(pairing.name, 'Fresh Name');
+      assert.notEqual(pairing.verifiedAtMs, LEGACY_VERIFIED_AT_MS);
       assert.equal(pairing.role, 'admin');
       // The legacy record itself is untouched.
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacy);
     });
 
-    await specCheck('sign-in: adoption never replaces an existing pairing identity with the legacy copy', SIGN_IN_ADOPTS, async () => {
+    await check('sign-in: adoption never replaces an existing pairing identity with the legacy copy', async () => {
       const fake = freshFake();
       const existing = {
         uid: UID_B,
@@ -535,7 +564,7 @@ async function main(): Promise<void> {
       };
       fake.store.set(pairingDocPath(PAIRING_A), { ...existing });
       fake.store.set(legacyDocPath(), legacyAdmin());
-      await signInWithFirebaseIdToken('token-admin', PAIRING_A);
+      await routeSignIn('token-admin', PAIRING_A);
       const pairing = rawDoc(fake, pairingDocPath(PAIRING_A));
       assert.ok(pairing, 'the pairing slot must still hold an identity');
       assert.notEqual(pairing.name, 'Legacy Name', 'the legacy copy must never overwrite the pairing slot');
@@ -543,11 +572,11 @@ async function main(): Promise<void> {
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacyAdmin());
     });
 
-    await specCheck('sign-in: a different-email legacy is left alone; the fresh verified profile is stored', SIGN_IN_ADOPTS, async () => {
+    await check('sign-in: a different-email legacy is left alone; the fresh verified profile is stored', async () => {
       const fake = freshFake();
       const legacy = legacyUser();
       fake.store.set(legacyDocPath(), { ...legacy });
-      const identity = await signInWithFirebaseIdToken('token-admin', PAIRING_A);
+      const identity = await routeSignIn('token-admin', PAIRING_A);
       assert.equal(identity.uid, UID_A);
       assert.equal(identity.email, ADMIN_EMAIL);
       const pairing = rawDoc(fake, pairingDocPath(PAIRING_A));
@@ -556,29 +585,29 @@ async function main(): Promise<void> {
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacy);
     });
 
-    await specCheck('sign-in: an invalid legacy record is refused; the fresh verified profile is stored', SIGN_IN_ADOPTS, async () => {
+    await check('sign-in: an invalid legacy record is refused; the fresh verified profile is stored', async () => {
       const fake = freshFake();
       const invalid = { sub: 'google-sub-123', email: ADMIN_EMAIL, role: 'admin', verifiedAtMs: LEGACY_VERIFIED_AT_MS };
       fake.store.set(legacyDocPath(), { ...invalid });
-      const identity = await signInWithFirebaseIdToken('token-admin', PAIRING_A);
+      const identity = await routeSignIn('token-admin', PAIRING_A);
       assert.equal(identity.uid, UID_A);
       assert.equal(rawDoc(fake, pairingDocPath(PAIRING_A))?.name, 'Fresh Name');
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), invalid);
     });
 
-    await specCheck('sign-in: the legacy record is NOT deleted by the adopting sign-in', SIGN_IN_ADOPTS, async () => {
+    await check('sign-in: the legacy record is NOT deleted by the adopting sign-in', async () => {
       const fake = freshFake();
       const legacy = legacyAdmin();
       fake.store.set(legacyDocPath(), { ...legacy });
-      await signInWithFirebaseIdToken('token-admin', PAIRING_A);
+      await routeSignIn('token-admin', PAIRING_A);
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacy);
-      assert.equal((await getGoogleIdentity(null))?.uid, UID_A);
+      assert.equal((await readLegacyIdentity())?.uid, UID_A);
     });
 
-    await specCheck('sign-in: the adopted identity role is re-derived from email', SIGN_IN_ADOPTS, async () => {
+    await check('sign-in: the stored identity role is derived from the verified email', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyAdmin({ role: 'user' }));
-      const identity = await signInWithFirebaseIdToken('token-admin', PAIRING_A);
+      const identity = await routeSignIn('token-admin', PAIRING_A);
       assert.equal(identity.role, 'admin');
       assert.equal(rawDoc(fake, pairingDocPath(PAIRING_A))?.role, 'admin');
     });
@@ -596,7 +625,7 @@ async function main(): Promise<void> {
   const realPassed = checks - failures.length;
   console.log(`\ntest-legacy-pairing-migration: ${realPassed}/${checks} real checks passed`);
   console.log(`  adoptLegacyIdentity export: ${HAS_STANDALONE_ADOPT ? 'present' : 'absent'}`);
-  console.log(`  sign-in seam adopts legacy: ${SIGN_IN_ADOPTS_SUMMARY}`);
+  console.log(`  sign-in seam: route-faithful composition (verify → adopt → store); fresh profile wins the slot`);
   console.log(`  spec-only checks pending implementation: ${pending.length}`);
   for (const name of pending) console.log(`    PENDING: ${name}`);
   if (failures.length > 0) {
@@ -605,9 +634,5 @@ async function main(): Promise<void> {
   }
   console.log('test-legacy-pairing-migration: PASS');
 }
-
-// The probe result is captured inside main(); mirror it here for the
-// summary via a module-level slot set by the probe check.
-let SIGN_IN_ADOPTS_SUMMARY = 'unknown (probe did not run)';
 
 await main();

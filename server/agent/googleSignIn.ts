@@ -191,20 +191,28 @@ function getCloudHandle(): CloudHandle | null {
   return { db, uid };
 }
 
-/** Firestore doc ref for a pairing's identity: the legacy doc for null,
- * a per-pairing doc otherwise — mirroring githubAuth tokenDocRef. The
- * nexus_users/{uid} doc itself is never written. */
-function identityDocRef(db: Firestore, uid: string, pairingId: string | null) {
+/** The Firestore doc id of the pre-pairing legacy identity slot. The
+ * legacy doc is read ONLY by readLegacyIdentity (the adopt-first
+ * migration path) — never by the general identity read. */
+const LEGACY_DOC_ID = 'legacy';
+
+/** Firestore doc ref for one identity slot. The caller names the doc
+ * id explicitly — a pairing id, or LEGACY_DOC_ID for the migration
+ * read. There is deliberately NO null → 'legacy' fallback here: the
+ * old `pairingId ?? 'legacy'` let any null-pairing read inherit the
+ * legacy identity (Fix 5, 2026-12-06). Mirrors githubAuth
+ * tokenDocRef. The nexus_users/{uid} doc itself is never written. */
+function identityDocRef(db: Firestore, uid: string, docId: string) {
   return db
     .collection('nexus_users')
     .doc(uid)
     .collection('googleIdentities')
-    .doc(pairingId ?? 'legacy');
+    .doc(docId);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function readIdentityFromFirestore(pairingId: string | null): Promise<GoogleIdentity | null> {
+async function readIdentityFromFirestore(docId: string): Promise<GoogleIdentity | null> {
   const handle = getCloudHandle();
   if (!handle) return null;
   // HIGH #1 (2026-12-06): a transient Firestore read failure used to
@@ -221,7 +229,7 @@ async function readIdentityFromFirestore(pairingId: string | null): Promise<Goog
   let lastErr: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const snap = await getWithReadTimeout(identityDocRef(handle.db, handle.uid, pairingId).get());
+      const snap = await getWithReadTimeout(identityDocRef(handle.db, handle.uid, docId).get());
       if (!snap.exists) return null;
       const data: unknown = snap.data();
       if (!isGoogleIdentity(data)) return null;
@@ -259,10 +267,10 @@ export function isGoogleIdentityReadError(err: unknown): boolean {
   );
 }
 
-async function writeIdentityToFirestore(identity: GoogleIdentity, pairingId: string | null): Promise<void> {
+async function writeIdentityToFirestore(identity: GoogleIdentity, docId: string): Promise<void> {
   const handle = getCloudHandle();
   if (!handle) throw new Error('Cloud storage is not configured.');
-  await identityDocRef(handle.db, handle.uid, pairingId).set({
+  await identityDocRef(handle.db, handle.uid, docId).set({
     uid: identity.uid,
     email: identity.email,
     ...(identity.name ? { name: identity.name } : {}),
@@ -279,11 +287,11 @@ async function writeIdentityToFirestore(identity: GoogleIdentity, pairingId: str
   });
 }
 
-async function deleteIdentityFromFirestore(pairingId: string | null): Promise<boolean> {
+async function deleteIdentityFromFirestore(docId: string): Promise<boolean> {
   const handle = getCloudHandle();
   if (!handle) return true;
   try {
-    await identityDocRef(handle.db, handle.uid, pairingId).delete();
+    await identityDocRef(handle.db, handle.uid, docId).delete();
     return true;
   } catch (err) {
     console.error('[google-signin] Failed to delete Google identity from Firestore:', err);
@@ -311,7 +319,12 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
   const stored = withRole(identity);
   if (getCloudHandle()) {
     try {
-      await writeIdentityToFirestore(stored, pairing);
+      // A null pairing writes the legacy slot — stated explicitly at
+      // this call site now that identityDocRef takes a plain doc id
+      // (Fix 5). Only the READ path is closed to null; the store path
+      // is unchanged, and no live caller stores with a null pairing
+      // (the sign-in route mints one first).
+      await writeIdentityToFirestore(stored, pairing ?? LEGACY_DOC_ID);
       await fs.unlink(identityFileFor(pairing)).catch(() => undefined);
       return stored;
     } catch (err) {
@@ -347,24 +360,56 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
   return stored;
 }
 
-async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
-  const pairing = normalizePairingId(pairingId ?? null);
+/** Read one identity record (Firestore doc, then the local file
+ * fallback) and run it through the freshness gate. Shared by the
+ * pairing-slot read and the migration-only legacy read — the doc id
+ * and file are chosen by the caller, never defaulted here. */
+async function readIdentityRecord(docId: string, filePath: string): Promise<GoogleIdentity | null> {
   // A failed Firestore read THROWS (coded GOOGLE_IDENTITY_READ_FAILED)
   // out of here — it is not "absent", so it must never fall through to
   // the local file below. Only a null cloud read (no handle, missing
   // doc, invalid shape) reaches the file fallback. A loaded identity
   // still passes through the freshness check below (TTL + Admin SDK
   // revalidation) and may read as absent — see revalidateStoredIdentity.
-  const cloud = await readIdentityFromFirestore(pairing);
+  const cloud = await readIdentityFromFirestore(docId);
   if (cloud) return revalidateStoredIdentity(cloud);
   try {
-    const raw = await fs.readFile(identityFileFor(pairing), 'utf-8');
+    const raw = await fs.readFile(filePath, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     if (!isGoogleIdentity(parsed)) return null;
     return revalidateStoredIdentity(withRole(parsed));
   } catch {
     return null;
   }
+}
+
+async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
+  const pairing = normalizePairingId(pairingId ?? null);
+  // Fix 5 (2026-12-06, structural legacy closure): a null pairing
+  // reads as SIGNED OUT — it never falls through to the legacy slot.
+  // The old path resolved the doc as `pairingId ?? 'legacy'`, so any
+  // future caller that forgot its own null guard inherited the
+  // owner's legacy identity. The guard now lives here, in the single
+  // read function every identity consumer funnels through, so the
+  // class of hole cannot be reopened by a future caller. The legacy
+  // slot is readable only via readLegacyIdentity (migration path
+  // only, below).
+  if (!pairing) return null;
+  return readIdentityRecord(pairing, identityFileFor(pairing));
+}
+
+/** The legacy-slot identity, for the adopt-first migration path ONLY
+ * (adoptLegacyIdentityForPairing + readRawLegacyIdentity's
+ * classification) and the migration tests. This is the ONLY read of
+ * the legacy slot left in the server: no turn, route, pool or
+ * connection probe ever calls it, so a cookie-less caller can never
+ * inherit the legacy identity through it. The returned identity still
+ * passes the TTL + Admin SDK freshness gate, exactly like a pairing
+ * read. Exported (not module-private) only so the migration tests can
+ * observe the legacy slot now that getGoogleIdentity(null) is
+ * structurally null. */
+export async function readLegacyIdentity(): Promise<GoogleIdentity | null> {
+  return readIdentityRecord(LEGACY_DOC_ID, identityFileFor(null));
 }
 
 // ---------------------------------------------------------------------------
@@ -480,14 +525,21 @@ export async function storeFirebaseIdentity(
 
 /** Boundary for the key-pool code: the verified identity for this
  * browser's pairing slot, or null when signed out. The identity
- * carries the Firebase `uid` (NOT the Google `sub`). */
+ * carries the Firebase `uid` (NOT the Google `sub`). Fix 5
+ * (2026-12-06): a null pairing is structurally null here — the
+ * legacy slot is never read — so callers need no null guard of
+ * their own, though the existing ones stay as defence in depth. */
 export async function getGoogleIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
   return readStoredIdentity(pairingId ?? null);
 }
 
 /** The verified Firebase `uid` for this browser's pairing slot, or
  * null when signed out. Pool helpers take the uid only from here —
- * never from the client body/query. */
+ * never from the client body/query. Same Fix 5 treatment as
+ * getGoogleIdentity: a null pairing is structurally null (this
+ * function had no live callers at the fix, but it shares the read
+ * path, so it gets the same closure rather than a second chance at
+ * the hole). */
 export async function googleUidForPairing(pairingId?: string | null): Promise<string | null> {
   const identity = await readStoredIdentity(pairingId ?? null);
   return identity ? identity.uid : null;
@@ -528,7 +580,7 @@ export interface LegacyIdentityAdoption {
  * - The pairing slot is NEVER overwritten: when it already holds an
  *   identity, adoption is a no-op and that identity is returned.
  * - The legacy record is only adopted when it passes isGoogleIdentity
- *   (readStoredIdentity enforces this — a v1 GIS record or any other
+ *   (readLegacyIdentity enforces this — a v1 GIS record or any other
  *   invalid shape reads as absent) and its role is re-derived from
  *   the email via withRole/isAdmin on read, never trusted as stored.
  * - The legacy identity is NEVER adopted for a different user: its
@@ -540,7 +592,18 @@ export interface LegacyIdentityAdoption {
  *   verifyFirebaseIdToken), never anything client-supplied.
  * - The legacy record is NOT deleted here. Deletion is a separate
  *   decision (after the pairing slot is proven live); until then the
- *   legacy slot stays as the fallback it already is.
+ *   legacy slot stays as the fallback it already is. Fix 5
+ *   (2026-12-06) DECISION: still not deleted, deliberately. The
+ *   legacy doc is the adoption source for EVERY not-yet-adopted
+ *   pairing/browser of the same user — deleting it after one pairing
+ *   adopts would strand the user's other browsers, which would then
+ *   have no legacy identity left to adopt and no pairing identity
+ *   until their next fresh sign-in. And since Fix 5 closed the
+ *   general read path, the leftover doc is inert: nothing but the
+ *   migration path can read it, and that path adopts it only for a
+ *   matching verified profile. Copy-not-move stays the safe shape
+ *   until the migration is proven live for all slots, at which point
+ *   deletion can be decided on its own.
  *
  * Throws the coded GOOGLE_IDENTITY_READ_FAILED error when a Firestore
  * identity read fails persistently (callers treat that as "try again",
@@ -556,14 +619,14 @@ export interface LegacyIdentityAdoption {
  * is stored. Lets adoption tell an invalid-shape legacy record
  * ('legacy-invalid': v1 GIS shape, missing uid/email) apart from an
  * absent one ('no-legacy-identity') — the typed read returns null for
- * both. Mirrors readStoredIdentity's source order (Firestore doc,
+ * both. Mirrors readIdentityRecord's source order (Firestore doc,
  * then the local file). A persistent Firestore failure propagates
  * (the typed read above would already have thrown for it).
  */
 async function readRawLegacyIdentity(): Promise<unknown> {
   const handle = getCloudHandle();
   if (handle) {
-    const snap = await identityDocRef(handle.db, handle.uid, null).get();
+    const snap = await identityDocRef(handle.db, handle.uid, LEGACY_DOC_ID).get();
     if (snap.exists) return snap.data();
   }
   try {
@@ -581,7 +644,7 @@ export async function adoptLegacyIdentityForPairing(
   if (!pairing) return { adopted: false, reason: 'no-pairing' };
   const existing = await readStoredIdentity(pairing);
   if (existing) return { adopted: false, reason: 'pairing-already-has-identity', identity: existing };
-  const legacy = await readStoredIdentity(null);
+  const legacy = await readLegacyIdentity();
   if (!legacy) {
     // The typed read returns null for both "no legacy record" and "a
     // legacy record that fails isGoogleIdentity" — classify with a raw
@@ -640,7 +703,10 @@ export async function adoptLegacyIdentity(
 
 async function deleteStoredIdentity(pairingId?: string | null): Promise<boolean> {
   const pairing = normalizePairingId(pairingId ?? null);
-  const cloudOk = await deleteIdentityFromFirestore(pairing);
+  // Explicit legacy doc id at the call site (Fix 5 — same shape as
+  // the persist path). In practice pairing is never null here:
+  // disconnectFirebaseIdentity refuses a null pairing first.
+  const cloudOk = await deleteIdentityFromFirestore(pairing ?? LEGACY_DOC_ID);
   if (!cloudOk) return false;
   try {
     await fs.unlink(identityFileFor(pairing));
@@ -759,30 +825,18 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<FirebaseId
   };
 }
 
-/**
- * Full sign-in: verify the Firebase ID token and store the verified
- * identity (with its admin-derived role) for this pairing slot. Throws
- * on any failure — nothing is stored for a failed sign-in.
- */
-export async function signInWithFirebaseIdToken(
-  idToken: string,
-  pairingId?: string | null,
-): Promise<GoogleIdentity> {
-  const profile = await verifyFirebaseIdToken(idToken);
-  // Adopt-first (F9): when the pairing slot is empty and a legacy-slot
-  // identity matches this verified profile, the legacy copy IS the
-  // sign-in result — the pairing slot keeps the verified legacy record
-  // (verbatim, role re-derived) instead of being overwritten by the
-  // fresh profile. Otherwise the fresh profile is stored as before.
-  // Best-effort: any adoption failure falls through to the fresh store.
-  const pairing = normalizePairingId(pairingId ?? null);
-  if (pairing) {
-    try {
-      const adoption = await adoptLegacyIdentityForPairing(pairing, profile);
-      if (adoption.adopted && adoption.identity) return adoption.identity;
-    } catch {
-      // fall through to the fresh store below
-    }
-  }
-  return storeFirebaseIdentity(pairingId ?? null, profile);
-}
+// NOTE (Fix 5, 2026-12-06): the former signInWithFirebaseIdToken
+// (verify + adopt-first + store) was DELETED here — it had ZERO live
+// callers (only the migration tests). The live POST /api/google/signin
+// route performs verify + adopt + store inline (server.ts), plus
+// pairing minting and owner-claim registration the helper never did,
+// so wiring the helper in would have meant a second Admin SDK
+// verification per sign-in (the route must verify BEFORE minting, per
+// LOW #5) and would have changed the route's observable outcome: the
+// helper returns the adopted legacy copy (stale name, older
+// verifiedAtMs), while the route unconditionally stores the fresh
+// verified profile afterwards, so the fresh profile wins live. The
+// adopt-first copy semantics live on in adoptLegacyIdentity /
+// adoptLegacyIdentityForPairing (S1 in
+// test-legacy-pairing-migration.ts); the sign-in seam is tested
+// there via the route-faithful composition (verify → adopt → store).
