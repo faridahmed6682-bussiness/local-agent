@@ -14,6 +14,15 @@
 //      contains no preview/fetch failure, proving preview never ran.
 //   E. A session with no code files at all passes (plain-HTML sites
 //      are not blocked by the gate).
+//   F. (F4 audit fix 2) A plain-JS session whose .js file imports a bare
+//      package provided via CDN/importmap (not in package.json) AND has
+//      a dangling relative import passes the gate — the gate is scoped
+//      to .ts/.tsx sessions. Non-vacuity: the same fixture DOES produce
+//      issues from checkProjectImportsAndTypes directly, so it would
+//      have failed the gate before the fix.
+//   G. (F4 audit fix 2) A plain-JS session with a malformed tsconfig.json
+//      still passes — the skip covers the tsconfig check too, since
+//      nothing reads tsconfig.json when there are no .ts/.tsx files.
 //
 // Repo style: standalone `npx tsx server/agent/__tests__/test-shop-type-gate.ts`,
 // node:assert, temp cwd, env before import. Run from the repo root.
@@ -50,7 +59,7 @@ process.chdir(tmp);
 
 const { runPostMergeTypeGate } = await import('../typeGate.ts');
 const { verifyBuiltSite } = await import('../apiOrchestrator.ts');
-const { clearProjectCheckCache } = await import('../projectTypeCheck.ts');
+const { checkProjectImportsAndTypes, clearProjectCheckCache } = await import('../projectTypeCheck.ts');
 
 const failures: string[] = [];
 let total = 0;
@@ -238,6 +247,68 @@ await check('session with no code files passes the gate', async () => {
   const res = await runPostMergeTypeGate(dir);
   assert.equal(res.ok, true, `plain-HTML session must pass the gate: ${res.brief}`);
   assert.equal(res.filesChecked, 0);
+});
+
+// ---------------------------------------------------------------- (F)
+// Plain-JS session: a .js file importing a bare package provided via
+// CDN/importmap (canvas-confetti, not in package.json) AND a dangling
+// relative import. Before fix 2 this hard-failed the gate; now it skips.
+const JS_MAIN = `import confetti from 'canvas-confetti';
+import { helper } from './missing.js';
+import { greet } from './util.js';
+
+export function init() {
+  confetti();
+  greet(helper);
+}
+`;
+
+const JS_UTIL = `export function greet(x) {
+  console.log('hi', x);
+}
+`;
+
+async function writeJsFixture(sessionId: string): Promise<string> {
+  const dir = path.join(tmp, 'projects', sessionId);
+  await fsp.mkdir(path.join(dir, 'src'), { recursive: true });
+  await fsp.writeFile(path.join(dir, 'package.json'), PKG_JSON);
+  await fsp.writeFile(path.join(dir, 'index.html'), '<!DOCTYPE html><html><head><title>JS shop</title></head><body><script type="module" src="/src/main.js"></script></body></html>');
+  await fsp.writeFile(path.join(dir, 'src', 'main.js'), JS_MAIN);
+  await fsp.writeFile(path.join(dir, 'src', 'util.js'), JS_UTIL);
+  return dir;
+}
+
+const jsDir = await writeJsFixture('sess-type-gate-js-imports');
+await check('plain-JS session with CDN bare import + dangling import passes the gate', async () => {
+  clearProjectCheckCache();
+  // Non-vacuity: the checker itself DOES flag this fixture — the
+  // unlisted-dependency (canvas-confetti) and the missing relative
+  // import (./missing.js) — so the gate would have failed it pre-fix.
+  const direct = await checkProjectImportsAndTypes(jsDir);
+  assert.equal(direct.ok, false, 'checker must flag the JS fixture directly (else the test is vacuous)');
+  assert.ok(
+    direct.issues.some((i) => i.category === 'unlisted-dependency' && i.message.includes('canvas-confetti')),
+    `expected an unlisted-dependency issue for canvas-confetti, got: ${JSON.stringify(direct.issues)}`,
+  );
+  assert.ok(
+    direct.issues.some((i) => i.category === 'missing-import' && i.message.includes('./missing.js')),
+    `expected a missing-import issue for ./missing.js, got: ${JSON.stringify(direct.issues)}`,
+  );
+  clearProjectCheckCache();
+  const res = await runPostMergeTypeGate(jsDir);
+  assert.equal(res.ok, true, `plain-JS session must pass the gate: ${res.brief}`);
+  assert.equal(res.filesChecked, 0, 'skipped gate checks no files');
+  assert.ok(res.brief.includes('skipped'), `brief must say the gate was skipped: ${res.brief}`);
+  assert.deepEqual(res.issues, []);
+});
+
+// ---------------------------------------------------------------- (G)
+await check('plain-JS session with malformed tsconfig.json still passes the gate', async () => {
+  clearProjectCheckCache();
+  await fsp.writeFile(path.join(jsDir, 'tsconfig.json'), '{ "compilerOptions": { "strict": true, ');
+  const res = await runPostMergeTypeGate(jsDir);
+  assert.equal(res.ok, true, `plain-JS session must pass despite a malformed tsconfig: ${res.brief}`);
+  assert.equal(res.tsconfigError, undefined, 'no tsconfig error on a skipped gate');
 });
 
 summary();

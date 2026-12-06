@@ -1030,6 +1030,45 @@ function setProjectCheckCache(key: string, entry: ProjectCheckCacheEntry): void 
 }
 
 /**
+ * F4 audit fix 2 (2026-12-06): does a session hold any TypeScript code
+ * files the gate can type-check? The gate is a TYPE gate — it exists to
+ * catch TS errors (live shop session: 25 TS errors) — and the in-process
+ * type-check itself returns [] with zero .ts/.tsx files, so on a
+ * plain-JS session the gate could only ever fire on the
+ * import/export/unlisted-dependency categories, which plain-JS sessions
+ * never saw before F4 (compile_applet short-circuits with zero
+ * .ts/.tsx; preview was HTTP/DOM/JS-syntax only). A .js file importing
+ * a bare package provided via CDN/importmap, or a dangling relative
+ * import in a never-loaded file, hard-failed verification and burned
+ * repair rounds. So the gate skips (passes) sessions with no .ts/.tsx
+ * code files. Mirrors the checker's own file selection: same ignored
+ * dirs, same .d.ts / config-tool exclusions (a session whose only .ts
+ * file is vite.config.ts is still a plain-JS session for the gate).
+ * Uncapped walk, stops at the first hit — the checker's 80-file cap
+ * must not hide a .ts file sitting past it.
+ */
+export async function hasTypeScriptCodeFiles(projectDir: string): Promise<boolean> {
+  const resolvedDir = path.resolve(projectDir);
+  const walk = async (dir: string): Promise<boolean> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        if (await walk(path.join(dir, entry.name))) return true;
+      } else if (entry.isFile()) {
+        const rel = toPosix(path.relative(resolvedDir, path.join(dir, entry.name)));
+        if (!isCodeFile(rel) || isConfigOrToolFile(rel)) continue;
+        const lower = rel.toLowerCase();
+        if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return true;
+      }
+    }
+    return false;
+  };
+  return walk(resolvedDir);
+}
+
+/**
  * Validate cross-file imports, named/default exports, declared dependencies, and
  * TypeScript semantics inside a session project directory.
  */

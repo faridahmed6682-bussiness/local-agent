@@ -36,8 +36,20 @@
  * Strictness: a malformed/unparseable tsconfig.json is a gate FAILURE
  * (getTsconfigParseError), never a silent fallback to non-strict
  * defaults — loadCompilerOptions would otherwise hide the breakage.
+ *
+ * Scope (F4 audit fix 2, 2026-12-06): the gate runs ONLY for sessions
+ * holding .ts/.tsx code files. A plain-JS session skips the gate
+ * (passes, filesChecked 0) — before F4 those sessions never saw this
+ * checker, and the only issues it can raise on them are the non-type
+ * categories (missing-import / export-mismatch / unlisted-dependency),
+ * e.g. a .js file importing a bare package provided via CDN/importmap
+ * or a dangling relative import in a never-loaded file. Those used to
+ * hard-fail verification with deterministicFailure:true and burn up to
+ * 3 repair rounds. The skip covers the tsconfig check too: with no
+ * .ts/.tsx files nothing reads tsconfig.json, so a malformed one is
+ * harmless there.
  */
-import { checkProjectImportsAndTypes, getTsconfigParseError, type ProjectIssue } from './projectTypeCheck.ts';
+import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, type ProjectIssue } from './projectTypeCheck.ts';
 
 export interface TypeGateResult {
   ok: boolean;
@@ -56,6 +68,19 @@ export interface TypeGateResult {
 const MAX_BRIEF_ISSUES = 10;
 
 export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGateResult> {
+  // F4 audit fix 2: plain-JS sessions skip the gate entirely (pass).
+  // The gate is a TYPE gate; with no .ts/.tsx code files the in-process
+  // type-check would return [] anyway, and the only remaining issues
+  // would be non-type categories these sessions never saw before F4.
+  if (!(await hasTypeScriptCodeFiles(sessionDir))) {
+    return {
+      ok: true,
+      brief: 'Type gate skipped — no .ts/.tsx code files in this session (plain-JS session); nothing to type-check.',
+      filesChecked: 0,
+      issues: [],
+    };
+  }
+
   const tsconfigError = getTsconfigParseError(sessionDir);
   if (tsconfigError !== null) {
     return {
