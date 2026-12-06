@@ -8,6 +8,8 @@
 // the Firebase uid —
 //   nexus_users/{uid}/keyPools/{provider}
 //   (doc id exactly `gemini` / `groq` / `openrouter`)
+// and prefs live separately at nexus_users/{uid}/settings/preferences
+// (userKeyPools.ts header) — prefs are not pool docs.
 // and the stored `ownerUid` must equal the parent id AND the token uid.
 // The nexus_users/{uid} doc itself is never written.
 //
@@ -214,11 +216,19 @@ async function main(): Promise<void> {
       assert.equal(await deletePoolKey(UID, 'groq', rows[0].id), false);
     });
 
-    await check('prefs: write then read back under the account keyPools tree', async () => {
+    await check('prefs: write then read back at nexus_users/{uid}/settings/preferences', async () => {
       await writePreferences(UID, { defaultModel: 'gemini-3.8-flash' });
       const prefs = await readPreferences(UID);
       assert.equal(prefs?.defaultModel, 'gemini-3.8-flash');
-      assert.ok(storeKeys().some((k) => k.startsWith(`nexus_users/${UID}/keyPools/`) && k.includes('preferences')), 'prefs doc lives under the account keyPools tree');
+      // Prefs are NOT pool docs: the layout pinned in userKeyPools.ts
+      // (header) keeps provider pools at nexus_users/{uid}/keyPools/{provider}
+      // and prefs at nexus_users/{uid}/settings/preferences. Nothing in
+      // the repo reads prefs from the keyPools tree (no production caller
+      // of readPreferences/writePreferences exists yet), and the keyPools
+      // doc ids are pinned to exactly gemini/groq/openrouter — so the
+      // prefs doc belongs under settings/, not keyPools/.
+      assert.ok(storeKeys().includes(`nexus_users/${UID}/settings/preferences`), 'prefs doc lives at nexus_users/{uid}/settings/preferences');
+      assert.ok(!storeKeys().some((k) => k.startsWith(`nexus_users/${UID}/keyPools/`) && k.includes('preferences')), 'no prefs doc under the keyPools tree');
     });
 
     await check('tampered ownerUid: a doc stamped with another owner reads as not-found', async () => {
