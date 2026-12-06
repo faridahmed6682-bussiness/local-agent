@@ -15,6 +15,7 @@
  */
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ts } from 'ts-morph';
@@ -589,6 +590,69 @@ function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
   }
 }
 
+/**
+ * F4 (shop post-merge type gate): strict tsconfig parse check.
+ * loadCompilerOptions above silently falls back to strict:false defaults
+ * when the session tsconfig.json fails to parse/convert — a gate MUST
+ * treat that as a failure, not a fallback, so a malformed tsconfig can
+ * never hide type errors behind lenient defaults. Returns the first
+ * parse/convert error message, or null when there is no tsconfig.json
+ * or it parses cleanly. Does NOT resolve `extends` (a missing extends
+ * base is left to the real tsc run, as in loadCompilerOptions).
+ */
+export function getTsconfigParseError(projectDir: string): string | null {
+  const tsconfigPath = path.join(projectDir, 'tsconfig.json');
+  if (!fsSync.existsSync(tsconfigPath)) return null;
+  let raw: string;
+  try {
+    raw = fsSync.readFileSync(tsconfigPath, 'utf-8');
+  } catch (err: unknown) {
+    return `tsconfig.json could not be read: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  const parsed = ts.parseConfigFileTextToJson(tsconfigPath, raw);
+  if (parsed.error) {
+    return `tsconfig.json: ${ts.flattenDiagnosticMessageText(parsed.error.messageText, ' ')}`;
+  }
+  if (!isRecord(parsed.config)) {
+    return 'tsconfig.json: top-level value must be a JSON object';
+  }
+  const converted = ts.convertCompilerOptionsFromJson(
+    isRecord(parsed.config.compilerOptions) ? parsed.config.compilerOptions : {},
+    projectDir,
+  );
+  if (converted.errors.length > 0) {
+    return `tsconfig.json: ${converted.errors.map((e) => ts.flattenDiagnosticMessageText(e.messageText, ' ')).join('; ')}`;
+  }
+  return null;
+}
+
+/**
+ * F4 (shop type gate): directory holding the REAL typescript package's
+ * standard-library .d.ts files, resolved via that compiler's own
+ * default-lib location. ts-morph 28's bundled compiler resolves its
+ * default lib to `@ts-morph/common/dist/lib.*.full.d.ts` — a file that
+ * package does NOT ship — so a program created from it loads NO
+ * standard library and every global (Error, console, setTimeout, ...)
+ * is a spurious TS2304/TS2584. The raw `typescript` package (a direct
+ * repo dependency) resolves to `@typescript/old/lib/` under TS 6,
+ * which does ship the libs. Cached; null when the package cannot be
+ * resolved (callers fall back to the previous behaviour).
+ */
+let cachedRawTypeScriptLibDir: string | null | undefined;
+function rawTypeScriptLibDir(): string | null {
+  if (cachedRawTypeScriptLibDir !== undefined) return cachedRawTypeScriptLibDir;
+  try {
+    const req = createRequire(import.meta.url);
+    const rawTs = req('typescript') as {
+      createCompilerHost: (opts: ts.CompilerOptions) => ts.CompilerHost;
+    };
+    cachedRawTypeScriptLibDir = path.dirname(rawTs.createCompilerHost({}).getDefaultLibFileName({}));
+  } catch {
+    cachedRawTypeScriptLibDir = null;
+  }
+  return cachedRawTypeScriptLibDir;
+}
+
 function runInProcessTypeCheck(
   projectDir: string,
   codeFilesAbs: string[],
@@ -628,8 +692,29 @@ function runInProcessTypeCheck(
     if (fsSync.existsSync(localLib)) return localLib;
     const wsLib = path.join(workspaceTsLibDir, baseName);
     if (fsSync.existsSync(wsLib)) return wsLib;
-    return origGetDefaultLibFileName(opts);
+    const origLib = origGetDefaultLibFileName(opts);
+    if (fsSync.existsSync(origLib)) return origLib;
+    // F4: ts-morph 28's bundled compiler resolves its default lib to
+    // @ts-morph/common/dist/lib.*.full.d.ts, which that package does
+    // not ship — without this step the program loads NO standard
+    // library and every global is a spurious TS2304/TS2584. Fall back
+    // to the real typescript package's lib dir (see rawTypeScriptLibDir).
+    const rawLibDir = rawTypeScriptLibDir();
+    if (rawLibDir) {
+      const rawLib = path.join(rawLibDir, baseName);
+      if (fsSync.existsSync(rawLib)) return rawLib;
+    }
+    return origLib;
   };
+  // F4: getDefaultLibLocation is computed INDEPENDENTLY of
+  // getDefaultLibFileName — it does NOT follow the override above
+  // (verified: overriding the file name alone still leaves the
+  // location at @ts-morph/common/dist and every global a spurious
+  // TS2304/TS2584). Point it at the directory of the resolved
+  // default-lib file so `lib` entries resolve against real files.
+  if (host.getDefaultLibLocation) {
+    host.getDefaultLibLocation = () => path.dirname(host.getDefaultLibFileName(options));
+  }
 
   const origGetDirectories = host.getDirectories?.bind(host);
   const origResolveModuleNameLiterals = host.resolveModuleNameLiterals?.bind(host);

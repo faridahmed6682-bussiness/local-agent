@@ -68,6 +68,7 @@ import {
 import { describeImage, describeLiveView, describeLivePageText, isLoginPage, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getLiveSnapshot, formatLiveElements, livePageText, getScreenshot, canAccessLiveSession } from "./browserWorker.ts";
 import { runPostBuildGates } from "./verifyGates.ts";
+import { runPostMergeTypeGate } from "./typeGate.ts";
 import { runAxeAccessibilityScan, formatAxeViolationFindings } from "./axeScan.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
@@ -4380,6 +4381,27 @@ export async function verifyBuiltSite(
         } catch (scaffoldErr: unknown) {
           console.warn(`[scaffold] verifyBuiltSite scaffold check failed for ${execCtx.sessionId}: ${scaffoldErr instanceof Error ? scaffoldErr.message : String(scaffoldErr)}`);
         }
+      }
+    }
+    // F4 (shop post-merge type gate, 2026-12-06): AUTOMATIC deterministic
+    // type gate, BEFORE any preview work. Hook-point choice: here, at the
+    // top of verifyBuiltSite, rather than at the omo_coordinate merge
+    // site — every verify path (in-loop hook, final-tool-round hook,
+    // post-loop final check, resume/FB paths) funnels through this
+    // function, so the gate runs immediately after the parallel merge
+    // AND after every later file mutation, with no per-call-site wiring.
+    // A failure returns the same { ok:false, brief,
+    // deterministicFailure:true } shape every caller already feeds into
+    // verifyRepairPrompt (max 3 repair rounds) — a type error is a
+    // deterministic failure, so the 3rd repair round may be spent on it.
+    // No session → no session dir to gate (same L3 rule as the
+    // post-build gates below: never scan the shared 'projects/' dir).
+    // Dependency-free in-process checker — needs no node_modules, so it
+    // does not depend on the install slice's work.
+    if (execCtx.sessionId) {
+      const typeGate = await runPostMergeTypeGate(sessionDir);
+      if (!typeGate.ok) {
+        return { ok: false, brief: truncateFindingsAtBullet(typeGate.brief), deterministicFailure: true };
       }
     }
     let multiPage = false;

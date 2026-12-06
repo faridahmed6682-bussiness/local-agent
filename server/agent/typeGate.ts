@@ -1,0 +1,99 @@
+/**
+ * F4 (shop post-merge type gate, 2026-12-06): AUTOMATIC deterministic
+ * type gate that runs immediately after code generation (parallel merge
+ * or any file mutation) and BEFORE verify_live_preview.
+ *
+ * Why this gate exists: in the live shop session (session_f9d47627) the
+ * build failed with 25 TS type errors — `products` typed `{}`, and
+ * `promoCode` / `cartDiscount` consumed by CartDrawer.tsx but missing
+ * from ShopContextValue — yet the preview still reported OK (HTTP 200
+ * on the stale build). No check caught "component consumes a context
+ * field the context type does not declare" before compile_applet, and
+ * compile_applet is a TOOL the model must choose to call, not an
+ * automatic gate. The reviewer pass never sees ShopContext.tsx /
+ * CartDrawer.tsx (its brief carries only index.html, package.json and
+ * the first 1500 chars of src/App.tsx), and the post-build gates
+ * (Knip + aislop) do not check context shape.
+ *
+ * Hook point (documented choice): the gate is invoked at the top of
+ * `verifyBuiltSite` (apiOrchestrator.ts), before ANY preview work.
+ * Every verify path — the in-loop verify-then-fix hook, the final-tool-
+ * round hook, the post-loop final check, and the resume/FB paths —
+ * funnels through verifyBuiltSite, so this single hook point covers
+ * "immediately after the parallel merge AND after any file mutation"
+ * with no per-call-site wiring. A failure returns the same
+ * { ok:false, brief, deterministicFailure:true } shape every caller
+ * already feeds into verifyRepairPrompt (max 3 repair rounds), so no
+ * second repair loop was needed.
+ *
+ * The gate reuses checkProjectImportsAndTypes (projectTypeCheck.ts) on
+ * its dependency-free in-process checker path — it needs no
+ * node_modules (Sandpack resolves npm deps client-side; the checker
+ * falls back to the repo's workspace node_modules for types) and does
+ * NOT depend on the install slice's work. Its M9 fingerprint cache
+ * makes repeat calls over unchanged files cheap.
+ *
+ * Strictness: a malformed/unparseable tsconfig.json is a gate FAILURE
+ * (getTsconfigParseError), never a silent fallback to non-strict
+ * defaults — loadCompilerOptions would otherwise hide the breakage.
+ */
+import { checkProjectImportsAndTypes, getTsconfigParseError, type ProjectIssue } from './projectTypeCheck.ts';
+
+export interface TypeGateResult {
+  ok: boolean;
+  brief: string;
+  filesChecked: number;
+  issues: ProjectIssue[];
+  /** Set when the gate failed on tsconfig.json itself. */
+  tsconfigError?: string;
+  /** Set when the in-process type-check itself crashed (no TS verdict). */
+  typeCheckError?: string;
+}
+
+/** Issues named in the repair brief — the checker already caps each
+ * message at 220 chars, so 10 issues stay inside the ~3000-char tool-
+ * result truncation the repair prompt survives. */
+const MAX_BRIEF_ISSUES = 10;
+
+export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGateResult> {
+  const tsconfigError = getTsconfigParseError(sessionDir);
+  if (tsconfigError !== null) {
+    return {
+      ok: false,
+      brief: `Type gate failed — ${tsconfigError}. The checker would silently fall back to non-strict defaults, so a broken tsconfig.json must be fixed before the build can be trusted. Fix tsconfig.json so it parses as valid JSON with valid compilerOptions.`,
+      filesChecked: 0,
+      issues: [],
+      tsconfigError,
+    };
+  }
+
+  const result = await checkProjectImportsAndTypes(sessionDir);
+  if (result.ok) {
+    return {
+      ok: true,
+      brief: `Type gate passed — ${String(result.filesChecked)} file(s) checked, no import/export/type errors.`,
+      filesChecked: result.filesChecked,
+      issues: [],
+    };
+  }
+
+  const shown = result.issues.slice(0, MAX_BRIEF_ISSUES);
+  const lines = shown.map(
+    (issue) => `- ${issue.file}${issue.line !== undefined ? `:${String(issue.line)}` : ''} [${issue.code}] ${issue.message}`,
+  );
+  const extra =
+    result.issues.length > shown.length
+      ? `\n- …and ${String(result.issues.length - shown.length)} more issue(s)`
+      : '';
+  const crash =
+    result.typeCheckError !== undefined
+      ? `\n- (the in-process type-check itself crashed, so no TypeScript verdict exists: ${result.typeCheckError})`
+      : '';
+  return {
+    ok: false,
+    brief: `Type gate failed — ${String(result.issues.length)} type/import issue(s) in ${String(result.filesChecked)} file(s), caught before preview (fix these in the workspace files, then verify again):\n${lines.join('\n')}${extra}${crash}`,
+    filesChecked: result.filesChecked,
+    issues: result.issues,
+    ...(result.typeCheckError !== undefined ? { typeCheckError: result.typeCheckError } : {}),
+  };
+}
