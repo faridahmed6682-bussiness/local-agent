@@ -7,7 +7,8 @@
 //
 // Covers:
 //   A. Prompt guardrail — verifyRepairPrompt + the system prompt's VERIFY
-//      AFTER EDITING line both carry the config-edit guardrail.
+//      AFTER EDITING line + both reviewer-pass repair payloads (OpenAI +
+//      Gemini loops in apiOrchestrator.ts) all carry the config-edit guardrail.
 //   B. buildRepairFileSummary (pure) — tsc / vite / in-process error
 //      shapes collapse to a per-file count, most errors first, capped.
 //   C. verifyProjectBuildAndTests — the brief starts with the file
@@ -27,6 +28,9 @@ import assert from 'node:assert';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 process.env.GEMINI_API_KEYS = '';
 process.env.GROQ_API_KEYS = '';
@@ -137,6 +141,17 @@ await check('system prompt VERIFY AFTER EDITING line carries the guardrail', () 
   const sys = getNexusSystemInstruction();
   assert.ok(sys.includes(REPAIR_CONFIG_GUARDRAIL), 'system prompt must carry the guardrail');
   assert.ok(sys.includes('Fix every error, max 3 repair rounds, before finishing.'), 'the VERIFY line must stay intact');
+});
+await check('reviewer-pass repair payloads (both loops) carry the guardrail', async () => {
+  // The two payloads are inline template literals inside the streaming
+  // loops (not exported helpers), so assert on the source text — same
+  // pattern as the other suites that read apiOrchestrator.ts.
+  const src = await fsp.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
+  const payloads = src.split('\n').filter((l) => l.includes('[REVIEWER PASS — repair round'));
+  assert.equal(payloads.length, 2, `expected exactly 2 reviewer-pass repair payloads, found ${payloads.length}`);
+  for (const p of payloads) {
+    assert.ok(p.includes('${REPAIR_CONFIG_GUARDRAIL}'), `reviewer payload must interpolate the guardrail: ${p.trim().slice(0, 160)}`);
+  }
 });
 
 // ---------------------------------------------------------------- B. summary

@@ -54,7 +54,7 @@ import {
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
 // pure / filesystem-only — no import cycles with this orchestrator.
-import { escalationDecision, verifyRepairPrompt, escalationLogLine, finalCheckGiveUpDecision, MAX_REPAIR_ROUNDS, MAX_FINAL_ROUND_EXTENSIONS, TURN_MAX_MS, repairBudgetCheck, repairCapStopNote, type RepairBudgetCheck } from "./verifyEscalation.ts";
+import { escalationDecision, verifyRepairPrompt, escalationLogLine, REPAIR_CONFIG_GUARDRAIL, finalCheckGiveUpDecision, MAX_REPAIR_ROUNDS, MAX_FINAL_ROUND_EXTENSIONS, TURN_MAX_MS, repairBudgetCheck, repairCapStopNote, type RepairBudgetCheck } from "./verifyEscalation.ts";
 import {
   dedupeToolCalls,
   createLoopTracker,
@@ -6478,7 +6478,7 @@ The server will execute it immediately and send back the result so you can conti
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
-            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
+            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. ${REPAIR_CONFIG_GUARDRAIL}` });
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
             continue;
             }
@@ -7678,7 +7678,7 @@ export async function runGeminiAgentLoop(
               // R1 F-10: see the verification-failure extension above
               // (R2 F-02: +2 so the repair round actually offers tools).
               if (round === maxRounds - 1) maxRounds += 2;
-              nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+              nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it. ${REPAIR_CONFIG_GUARDRAIL}`;
               sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
               continue;
             }
