@@ -76,8 +76,11 @@ const PAIRING_B = 'd'.repeat(32);
 
 const ADMIN_EMAIL = 'faridahmed6682@gmail.com';
 const OTHER_EMAIL = 'someone.else@example.com';
-const LEGACY_VERIFIED_AT_MS = 1700000000000;
-const PAIRING_VERIFIED_AT_MS = 1690000000000;
+// Fresh verification times: the 30-day identity TTL (F2c) reads a
+// 2023 timestamp as expired, so fixtures must be recent for adoption
+// (and the TTL) to see them at all.
+const LEGACY_VERIFIED_AT_MS = Date.now() - 60_000;
+const PAIRING_VERIFIED_AT_MS = Date.now() - 120_000;
 
 process.env.SERVER_AUTH_TOKEN = 'test-server-token-for-signin-retry';
 

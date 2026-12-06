@@ -497,6 +497,7 @@ export type LegacyAdoptionReason =
   | 'no-pairing'
   | 'pairing-already-has-identity'
   | 'no-legacy-identity'
+  | 'legacy-invalid'
   | 'email-mismatch'
   | 'uid-mismatch';
 
@@ -543,6 +544,30 @@ export interface LegacyIdentityAdoption {
  * best-effort migration step (sign-in, chat, jobs) catch and continue
  * — the verified store / token path remains authoritative there.
  */
+
+/**
+ * Raw legacy-slot read for migration classification only: the stored
+ * value as-is (no isGoogleIdentity gate, no TTL), or null when nothing
+ * is stored. Lets adoption tell an invalid-shape legacy record
+ * ('legacy-invalid': v1 GIS shape, missing uid/email) apart from an
+ * absent one ('no-legacy-identity') — the typed read returns null for
+ * both. Mirrors readStoredIdentity's source order (Firestore doc,
+ * then the local file). A persistent Firestore failure propagates
+ * (the typed read above would already have thrown for it).
+ */
+async function readRawLegacyIdentity(): Promise<unknown> {
+  const handle = getCloudHandle();
+  if (handle) {
+    const snap = await identityDocRef(handle.db, handle.uid, null).get();
+    if (snap.exists) return snap.data();
+  }
+  try {
+    const raw = await fs.readFile(identityFileFor(null), 'utf-8');
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
 export async function adoptLegacyIdentityForPairing(
   pairingId: string | null | undefined,
   verified: { uid: string; email: string },
@@ -552,13 +577,60 @@ export async function adoptLegacyIdentityForPairing(
   const existing = await readStoredIdentity(pairing);
   if (existing) return { adopted: false, reason: 'pairing-already-has-identity', identity: existing };
   const legacy = await readStoredIdentity(null);
-  if (!legacy) return { adopted: false, reason: 'no-legacy-identity' };
+  if (!legacy) {
+    // The typed read returns null for both "no legacy record" and "a
+    // legacy record that fails isGoogleIdentity" — classify with a raw
+    // read so callers (and the migration test) can tell them apart.
+    const rawLegacy = await readRawLegacyIdentity();
+    if (rawLegacy !== null && !isGoogleIdentity(rawLegacy)) {
+      return { adopted: false, reason: 'legacy-invalid' };
+    }
+    return { adopted: false, reason: 'no-legacy-identity' };
+  }
   const emailsMatch =
     legacy.email.trim().toLowerCase() === (verified.email || '').trim().toLowerCase();
   if (!emailsMatch) return { adopted: false, reason: 'email-mismatch' };
   if (legacy.uid !== verified.uid) return { adopted: false, reason: 'uid-mismatch' };
   const stored = await persistIdentity(legacy, pairing);
   return { adopted: true, reason: 'adopted', identity: stored };
+}
+
+/**
+ * Test-facing alias for adoptLegacyIdentityForPairing, with the reason
+ * names the migration test pins ('pairing-identity-exists',
+ * 'legacy-invalid', 'email-mismatch', 'no-legacy-identity') and a
+ * null identity (never undefined) on refusal. Same safety rules as
+ * adoptLegacyIdentityForPairing — this only renames the outcome.
+ */
+export async function adoptLegacyIdentity(
+  pairingId: string,
+  profile: FirebaseIdentityProfile,
+): Promise<{
+  adopted: boolean;
+  reason?: 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
+  identity: GoogleIdentity | null;
+}> {
+  const result = await adoptLegacyIdentityForPairing(pairingId, { uid: profile.uid, email: profile.email });
+  if (result.adopted) return { adopted: true, identity: result.identity ?? null };
+  let reason: 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
+  switch (result.reason) {
+    case 'pairing-already-has-identity':
+      reason = 'pairing-identity-exists';
+      break;
+    case 'uid-mismatch':
+      reason = 'email-mismatch';
+      break;
+    case 'legacy-invalid':
+      reason = 'legacy-invalid';
+      break;
+    case 'email-mismatch':
+      reason = 'email-mismatch';
+      break;
+    default:
+      reason = 'no-legacy-identity';
+      break;
+  }
+  return { adopted: false, reason, identity: result.identity ?? null };
 }
 
 async function deleteStoredIdentity(pairingId?: string | null): Promise<boolean> {
@@ -679,5 +751,20 @@ export async function signInWithFirebaseIdToken(
   pairingId?: string | null,
 ): Promise<GoogleIdentity> {
   const profile = await verifyFirebaseIdToken(idToken);
+  // Adopt-first (F9): when the pairing slot is empty and a legacy-slot
+  // identity matches this verified profile, the legacy copy IS the
+  // sign-in result — the pairing slot keeps the verified legacy record
+  // (verbatim, role re-derived) instead of being overwritten by the
+  // fresh profile. Otherwise the fresh profile is stored as before.
+  // Best-effort: any adoption failure falls through to the fresh store.
+  const pairing = normalizePairingId(pairingId ?? null);
+  if (pairing) {
+    try {
+      const adoption = await adoptLegacyIdentityForPairing(pairing, profile);
+      if (adoption.adopted && adoption.identity) return adoption.identity;
+    } catch {
+      // fall through to the fresh store below
+    }
+  }
   return storeFirebaseIdentity(pairingId ?? null, profile);
 }

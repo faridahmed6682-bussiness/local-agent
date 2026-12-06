@@ -150,7 +150,10 @@ function identityDocPath(pairingId: string): string {
 }
 
 function validIdentity(email = 'faridahmed6682@gmail.com', uid = UID_A) {
-  return { uid, email, role: 'admin' as const, verifiedAtMs: 1700000000000 };
+  // Fresh verification time: the 30-day identity TTL (F2c) reads a
+  // 2023 timestamp as expired, which would fail the retry/precedence
+  // checks that assume a live stored identity.
+  return { uid, email, role: 'admin' as const, verifiedAtMs: Date.now() };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
