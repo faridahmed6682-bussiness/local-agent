@@ -505,6 +505,29 @@ export function clearProjectCheckCache(): void {
   projectCheckCache.clear();
 }
 
+/** BVF compile (plan §3 step 3a): drop one session dir's cached
+ * verdict after a verified install changed its node_modules. The
+ * cache is keyed by the resolved dir, so resolve here to match.
+ * Targeted — never call the global clear in production (it would
+ * evict other sessions' entries). */
+export function invalidateProjectCheckCache(dir: string): void {
+  projectCheckCache.delete(path.resolve(dir));
+}
+
+/** BVF compile (plan §3 step 3b): read the installed version of one
+ * top-level node_modules entry for the fingerprint inventory.
+ * Returns '?' when the version cannot be read (missing/unparseable
+ * package.json) — still a stable inventory token. */
+function installedPackageVersion(entryDir: string): string {
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(path.join(entryDir, 'package.json'), 'utf-8')) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && typeof (parsed as Record<string, unknown>).version === 'string') {
+      return (parsed as Record<string, unknown>).version as string;
+    }
+  } catch { /* fall through */ }
+  return '?';
+}
+
 function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): string {
   const parts: string[] = [];
   const seen = new Set<string>();
@@ -558,6 +581,36 @@ function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): strin
     parts.push(`lockversions:${versions.slice(0, 500).join(',')}`);
   } catch {
     parts.push('lockversions:missing');
+  }
+  // BVF compile (plan §3 step 3b): close the fingerprint blind spot —
+  // the old fingerprint never inventoried node_modules contents, only
+  // node_modules/.package-lock.json, so an install that changed
+  // node_modules without touching a lockfile replayed the stale
+  // verdict. Include a sorted inventory of top-level
+  // node_modules/<name>@<version> entries (scoped packages expanded
+  // to @scope/name@version), bounded like the lockversions list.
+  try {
+    const nmDir = path.join(resolvedDir, 'node_modules');
+    const entries = fsSync.readdirSync(nmDir, { withFileTypes: true });
+    const installed: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('@')) {
+        try {
+          const scoped = fsSync.readdirSync(path.join(nmDir, entry.name), { withFileTypes: true });
+          for (const sub of scoped) {
+            if (!sub.isDirectory()) continue;
+            installed.push(`${entry.name}/${sub.name}@${installedPackageVersion(path.join(nmDir, entry.name, sub.name))}`);
+          }
+        } catch { /* unreadable scope — skip it */ }
+        continue;
+      }
+      installed.push(`${entry.name}@${installedPackageVersion(path.join(nmDir, entry.name))}`);
+    }
+    installed.sort();
+    parts.push(`node_modules:${installed.slice(0, 500).join(',')}`);
+  } catch {
+    parts.push('node_modules:missing');
   }
   let tsconfigPath = path.join(resolvedDir, 'tsconfig.json');
   for (let depth = 0; depth < 5; depth++) {

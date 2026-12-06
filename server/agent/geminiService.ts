@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
-import { checkProjectImportsAndTypes } from "./projectTypeCheck.ts";
+import { checkProjectImportsAndTypes, invalidateProjectCheckCache } from "./projectTypeCheck.ts";
 import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
@@ -5115,6 +5115,35 @@ export async function inlineSkillFullText(skill: {
  * Runs esbuild TSX/TS/JSX syntax validation and placeholder scans across project files
  * without needing a Vite server process or headless browser compilation.
  */
+// BVF compile (plan §3 step 2): fail-fast messages when a session
+// project has TS files but no package.json. Without package.json the
+// in-process checker cannot detect unlisted deps (that branch is
+// gated on it), so running it emits a TS issue dump that goes stale
+// the moment an install lands. Exact texts per the plan — do not
+// reword: the model acts on the message, and tests assert it verbatim.
+const NO_PACKAGE_JSON_COMPILE_MESSAGE =
+  'Cannot compile — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and compile again.';
+const NO_PACKAGE_JSON_LINT_MESSAGE =
+  'Cannot lint — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and lint again.';
+
+// BVF compile (audit 06:45): the no-package.json fail-fast keys on a
+// React signal — .tsx/.jsx files, or a react import in a .ts file —
+// NOT on bare .ts files. A plain .ts session without React has no npm
+// deps to declare, so it proceeds to the checker as before. This keeps
+// the compile/lint fail-fast consistent with the §1 step 4 gate, which
+// keys on the same React signal.
+const REACT_IMPORT_RE = /(?:from\s+|import\s+|require\(\s*)['"]react(?:-dom|-router-dom)?(?:\/[^'"]*)?['"]/;
+async function sessionHasReactSignal(tsFiles: string[]): Promise<boolean> {
+  if (tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'))) return true;
+  for (const f of tsFiles.slice(0, 50)) {
+    try {
+      const code = await fs.readFile(f, 'utf-8');
+      if (REACT_IMPORT_RE.test(code)) return true;
+    } catch { /* unreadable file — ignore */ }
+  }
+  return false;
+}
+
 async function verifySandpackReactProject(
   rawTarget: string,
   execCtx?: ToolExecutionContext
@@ -5256,8 +5285,20 @@ async function verifySandpackReactProject(
 
   // Cross-file import/export, dependency, and TypeScript semantic validation
   // (catches missing relative modules, export mismatches, unlisted npm deps, and TS errors)
-  const crossFileCheck = await checkProjectImportsAndTypes(sessionDirAbs);
-  for (const issue of crossFileCheck.issues) {
+  // BVF compile (plan §3 step 2): without package.json the checker
+  // cannot know which deps are declared, so it emits a TS dump that
+  // goes stale the moment an install lands. Report the missing
+  // package.json instead of re-emitting the stale dump.
+  const crossFileCheck = pkgEntry
+    ? await checkProjectImportsAndTypes(sessionDirAbs)
+    : null;
+  if (!pkgEntry) {
+    jsSyntaxErrors.push({
+      url: `/${sessionDirRel}`,
+      error: NO_PACKAGE_JSON_COMPILE_MESSAGE,
+    });
+  }
+  for (const issue of (crossFileCheck?.issues ?? [])) {
     const loc = issue.line ? `:${String(issue.line)}` : '';
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}/${issue.file}${loc}`,
@@ -5266,7 +5307,7 @@ async function verifySandpackReactProject(
   }
   // M14: a crashed type-check must not read as a clean verification —
   // record that TypeScript was not verified.
-  if (crossFileCheck.typeCheckError) {
+  if (crossFileCheck?.typeCheckError) {
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}`,
       error: `Type-check could not run (${crossFileCheck.typeCheckError}) — TypeScript was not verified`,
@@ -5648,6 +5689,16 @@ const tscRunCache = new Map<string, TscRunCacheEntry>();
 export function clearTscRunCache(): void {
   tscRunCache.clear();
 }
+
+/** BVF compile (plan §3 step 3a): drop one session dir's cached tsc
+ * verdict after a verified install changed its node_modules. The
+ * cache is keyed by the project dir, so resolve here to match.
+ * Targeted — never call the global clear in production (it would
+ * evict other sessions' entries). */
+export function invalidateTscRunCache(dir: string): void {
+  tscRunCache.delete(path.resolve(dir));
+}
+
 function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
   if (!tscRunCache.has(key) && tscRunCache.size >= TSC_RUN_CACHE_MAX_ENTRIES) {
     const oldest = tscRunCache.keys().next().value;
@@ -5705,6 +5756,43 @@ async function tscRunFingerprint(projectDir: string, files: string[]): Promise<s
     parts.push(`lockversions:${crypto.createHash('sha256').update(versions.join(',')).digest('hex').slice(0, 16)}`);
   } catch {
     parts.push('lockversions:missing');
+  }
+  // BVF compile (plan §3 step 3b): close the fingerprint blind spot —
+  // the old fingerprint never inventoried node_modules contents, only
+  // node_modules/.package-lock.json, so an install that changed
+  // node_modules without touching a lockfile replayed the stale
+  // verdict. Include a sorted inventory of top-level
+  // node_modules/<name>@<version> entries (scoped packages expanded
+  // to @scope/name@version), bounded like the lockversions list.
+  try {
+    const nmDir = path.join(projectDir, 'node_modules');
+    const entries = await fs.readdir(nmDir, { withFileTypes: true });
+    const installed: string[] = [];
+    const readVersion = async (entryDir: string): Promise<string> => {
+      try {
+        const parsed = JSON.parse(await fs.readFile(path.join(entryDir, 'package.json'), 'utf-8')) as unknown;
+        if (isRecord(parsed) && typeof parsed.version === 'string') return parsed.version;
+      } catch { /* fall through */ }
+      return '?';
+    };
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('@')) {
+        try {
+          const scoped = await fs.readdir(path.join(nmDir, entry.name), { withFileTypes: true });
+          for (const sub of scoped) {
+            if (!sub.isDirectory()) continue;
+            installed.push(`${entry.name}/${sub.name}@${await readVersion(path.join(nmDir, entry.name, sub.name))}`);
+          }
+        } catch { /* unreadable scope — skip it */ }
+        continue;
+      }
+      installed.push(`${entry.name}@${await readVersion(path.join(nmDir, entry.name))}`);
+    }
+    installed.sort();
+    parts.push(`node_modules:${installed.slice(0, 500).join(',')}`);
+  } catch {
+    parts.push('node_modules:missing');
   }
   let tsconfigPath = path.join(projectDir, 'tsconfig.json');
   for (let depth = 0; depth < 5; depth++) {
@@ -6883,6 +6971,13 @@ export async function executeServerTool(
           if (installMissing.length > 0) {
             return { error: `npm install reported success but ${installMissing.map((m) => m.name).join(', ')} is not present in ${owned.dir}/node_modules — the install did not land in this session project. Check that ${owned.dir}/package.json exists and re-run install_applet_package.` };
           }
+          // BVF compile (plan §3 step 3a): a successful install changed
+          // this session dir's node_modules, so drop its cached check
+          // verdicts — otherwise the next compile/lint replays the
+          // pre-install result. Placed after the verified-success point
+          // above, so only a genuinely landed install invalidates.
+          invalidateProjectCheckCache(owned.dir);
+          invalidateTscRunCache(owned.dir);
           return {
             success: true,
             packages: stringPackages,
@@ -6982,6 +7077,17 @@ export async function executeServerTool(
           const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
           const depsError = await verifyDepsInstall();
           if (depsError) return { error: depsError };
+          // BVF compile (plan §3 step 3a): a successful install changed
+          // node_modules under installDir, so drop the cached check
+          // verdicts for it (and the session dir, when installDir is a
+          // subdirectory of it) — otherwise the next compile/lint
+          // replays the pre-install result.
+          invalidateProjectCheckCache(installDir);
+          invalidateTscRunCache(installDir);
+          if (installDir !== owned.dir) {
+            invalidateProjectCheckCache(owned.dir);
+            invalidateTscRunCache(owned.dir);
+          }
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
         } catch (firstErr: unknown) {
           // M6: the second full install with --legacy-peer-deps only
@@ -6999,6 +7105,15 @@ export async function executeServerTool(
             const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
             const depsError = await verifyDepsInstall();
             if (depsError) return { error: depsError };
+            // BVF compile (plan §3 step 3a): same invalidation as the
+            // first-attempt success above — the install changed
+            // node_modules, so the cached verdicts must go.
+            invalidateProjectCheckCache(installDir);
+            invalidateTscRunCache(installDir);
+            if (installDir !== owned.dir) {
+              invalidateProjectCheckCache(owned.dir);
+              invalidateTscRunCache(owned.dir);
+            }
             return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
           } catch (legacyErr: unknown) {
             const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
@@ -7025,6 +7140,21 @@ export async function executeServerTool(
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
         const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {
+          // BVF compile (plan §3 step 2): without package.json the
+          // checker cannot know which deps are declared (unlisted-dep
+          // detection is gated on it), so running it emits a TS dump
+          // that goes stale the moment an install lands. Fail fast
+          // instead — do not run the checker, do not return a TS dump.
+          // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
+          // react import), not on bare .ts files — a plain .ts session
+          // has no npm deps to declare and proceeds to the checker.
+          // No fatal tsconfig.json check (defaults cover it) and no
+          // node_modules requirement (this Sandpack path is legitimate
+          // once package.json exists and declares the deps).
+          const hasPkgJson = await fs.stat(path.join(projectDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
+          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles))) {
+            return { success: false, message: NO_PACKAGE_JSON_COMPILE_MESSAGE, output: '' };
+          }
           // M9: checkProjectImportsAndTypes caches per project dir +
           // file mtimes, so lint_applet in the same turn reuses this
           // result instead of re-running the check (H7).
@@ -7127,6 +7257,21 @@ export async function executeServerTool(
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
         const hasLocalNodeModules = await fs.stat(path.join(lintDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {
+          // BVF compile (plan §3 step 2): without package.json the
+          // checker cannot know which deps are declared (unlisted-dep
+          // detection is gated on it), so running it emits a TS dump
+          // that goes stale the moment an install lands. Fail fast
+          // instead — do not run the checker, do not return a TS dump.
+          // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
+          // react import), not on bare .ts files — a plain .ts session
+          // has no npm deps to declare and proceeds to the checker.
+          // No fatal tsconfig.json check (defaults cover it) and no
+          // node_modules requirement (this Sandpack path is legitimate
+          // once package.json exists and declares the deps).
+          const hasPkgJson = await fs.stat(path.join(lintDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
+          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles))) {
+            return { success: false, message: NO_PACKAGE_JSON_LINT_MESSAGE, output: '' };
+          }
           // M9/H7: shares compile_applet's cached result when the files
           // are unchanged — the second call costs ~0 (see projectTypeCheck).
           const checkRes = await checkProjectImportsAndTypes(lintDir);
