@@ -330,7 +330,7 @@ async function main(): Promise<void> {
       assert.ok(routeText.includes("authHeader.startsWith('Bearer ')"), 'only the Bearer scheme is accepted');
       assert.ok(!routeText.includes('googleSub:'), 'the route must never set googleSub from the request');
       assert.ok(!/googleSub\s*=/.test(routeText), 'the route must never assign googleSub from the request');
-      assert.ok(!routeText.includes('googleSubForRequest('), 'the route must never resolve identity from the stored slot — the Bearer <redacted> is the only credential (a comment may name googleSubForRequest)');
+      assert.ok(!routeText.includes('googleSubForRequest('), 'the route must never resolve identity from the stored slot — the Bearer credential is the only one (a comment may name googleSubForRequest)');
       assert.ok(!routeText.includes('req.query'), 'the route must never read identity from the query string');
       assert.ok(!routeText.includes('body.googleSub'), 'the route must never read a body googleSub');
       assert.ok(!routeText.includes('body.uid'), 'the route must never read a body uid');
