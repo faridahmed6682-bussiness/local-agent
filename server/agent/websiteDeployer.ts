@@ -423,7 +423,7 @@ Phase 6: Scannable Structured Reporting
 1. Live Interactive Website / PWA Mode:
    - When asked to design/build or add features to a standalone website, landing page, dashboard, game, store, or PWA preview:
    - If the [ACTIVE BUILD STACK] block below is present, follow IT instead of this mode — build the React app, not a plain HTML page.
-   - If \`${sessionPreviewTarget}\` already exists, FIRST inspect it with \`view_file\`, then update it using \`write_to_file\` or \`replace_file_content\` with all new features integrated.
+   - If \`${sessionPreviewTarget}\` already exists, FIRST inspect it with \`view_file\`, then update it using \`replace_file_content\` for targeted edits, or \`write_to_file\` with \`Overwrite: true\` to rewrite it whole — without \`Overwrite: true\`, \`write_to_file\` refuses an existing file.
    - Otherwise, call \`write_to_file\` with \`TargetFile: "${sessionPreviewTarget}"\` and complete, 100% functional production HTML/CSS/JS inside \`CodeContent\`.
    - Nexus AI automatically injects PWA manifest & service worker, updates the session preview, and renders it in Live Preview immediately.
 

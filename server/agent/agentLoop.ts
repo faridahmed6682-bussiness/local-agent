@@ -81,90 +81,252 @@ export function stableStringify(value: unknown): string {
 }
 
 /**
- * R3 N4: the primary path key per file tool, with the alias spellings the
- * model may use for the same slot. The executor prefers the primary key
- * (view_file reads AbsolutePath before filePath; write_to_file reads
- * TargetFile before filePath; list_dir reads DirectoryPath before
- * dirPath), so canonicalising to it makes the fingerprint mean "the
- * call the executor will actually run" — view_file({AbsolutePath: X})
- * and view_file({filePath: X}) then dedupe instead of both executing.
- * Only the executor-read spellings are listed: keys the executor never
- * reads (e.g. a stray `path` on view_file) are left alone, so an
- * erroring call never fingerprints equal to a succeeding one.
- * R4 N4: a tool may have several path slots — `move` has two
- * (SourcePath/sourcePath, DestinationPath/destinationPath; the executor
- * reads the capitalised spelling first for both), so each tool maps to
- * a LIST of slots, canonicalised in order.
+ * F3 (tool-arg normalisation): the table used to cover the PATH slot only
+ * (R3 N4 / R4 N4). The model sends the other slots in variant spellings
+ * too — lowercase keys (`targetfile`), camelCase (`filePath`, `oldText`),
+ * legacy names (`content` for CodeContent, `newText` for
+ * ReplacementContent) and `"true"` strings for the booleans — and the
+ * executor read them case-sensitively, so a well-formed call failed with
+ * "Missing required arguments". The table now covers EVERY slot of the
+ * file tools, key matching is case-insensitive, and bool slots coerce
+ * `"true"`/`"false"` strings to real booleans. The executor applies this
+ * at the top of executeServerTool (geminiService.ts) so the canonical
+ * spelling is the only spelling any case reads — the per-case alias
+ * chains are gone, and the fingerprint still means "the call the
+ * executor will actually run": view_file({AbsolutePath: X}) and
+ * view_file({filePath: X}) dedupe instead of both executing.
+ * Only the executor-read spellings plus the variants above are listed:
+ * keys no slot matches are left alone, so an erroring call never
+ * fingerprints equal to a succeeding one.
+ * R4 N4: a tool may have several slots — `move` has two
+ * (SourcePath/sourcePath, DestinationPath/destinationPath), so each tool
+ * maps to a LIST of slots, canonicalised in order.
  */
-interface ToolPathSlot {
+type ToolArgSlotKind = 'string' | 'bool' | 'number' | 'stringArray' | 'chunks';
+
+interface ToolArgSlot {
   primary: string;
   aliases: readonly string[];
+  kind: ToolArgSlotKind;
 }
-const TOOL_PATH_KEY: Record<string, readonly ToolPathSlot[] | undefined> = {
-  view_file: [{ primary: 'AbsolutePath', aliases: ['filePath'] }],
-  fileRead: [{ primary: 'AbsolutePath', aliases: ['filePath'] }],
-  write_to_file: [{ primary: 'TargetFile', aliases: ['filePath'] }],
-  fileWrite: [{ primary: 'TargetFile', aliases: ['filePath'] }],
-  replace_file_content: [{ primary: 'TargetFile', aliases: ['filePath'] }],
+
+/** The file slot every file tool shares (write/replace/multi/delete/diff/debug). */
+const TARGET_FILE_SLOT: ToolArgSlot = {
+  primary: 'TargetFile',
+  aliases: ['filePath', 'path', 'file', 'target_file', 'AbsolutePath'],
+  kind: 'string',
+};
+/** The read slot (view_file / fileRead keep their own primary). */
+const ABSOLUTE_PATH_SLOT: ToolArgSlot = {
+  primary: 'AbsolutePath',
+  aliases: ['filePath', 'path', 'file'],
+  kind: 'string',
+};
+const DIRECTORY_PATH_SLOT: ToolArgSlot = {
+  primary: 'DirectoryPath',
+  aliases: ['dirPath'],
+  kind: 'string',
+};
+const CODE_CONTENT_SLOT: ToolArgSlot = {
+  primary: 'CodeContent',
+  aliases: ['content', 'codeContent'],
+  kind: 'string',
+};
+const TARGET_CONTENT_SLOT: ToolArgSlot = {
+  primary: 'TargetContent',
+  aliases: ['oldText', 'targetContent', 'content', 'search'],
+  kind: 'string',
+};
+const REPLACEMENT_CONTENT_SLOT: ToolArgSlot = {
+  primary: 'ReplacementContent',
+  aliases: ['newText', 'replacementContent', 'newContent'],
+  kind: 'string',
+};
+const DESCRIPTION_SLOT: ToolArgSlot = { primary: 'Description', aliases: [], kind: 'string' };
+const INSTRUCTION_SLOT: ToolArgSlot = { primary: 'Instruction', aliases: [], kind: 'string' };
+const START_LINE_SLOT: ToolArgSlot = { primary: 'StartLine', aliases: [], kind: 'number' };
+const END_LINE_SLOT: ToolArgSlot = { primary: 'EndLine', aliases: [], kind: 'number' };
+/** Bool slots coerce "true"/"false" strings (see slotValue). AllowMultiple
+ * is bool for the same reason as Overwrite/Append: a "false" string is
+ * truthy, so without coercion it would silently replace ALL matches. */
+const OVERWRITE_SLOT: ToolArgSlot = { primary: 'Overwrite', aliases: [], kind: 'bool' };
+const APPEND_SLOT: ToolArgSlot = { primary: 'Append', aliases: [], kind: 'bool' };
+const ALLOW_MULTIPLE_SLOT: ToolArgSlot = { primary: 'AllowMultiple', aliases: [], kind: 'bool' };
+const FORCE_SLOT: ToolArgSlot = { primary: 'Force', aliases: [], kind: 'bool' };
+const REPLACEMENT_CHUNKS_SLOT: ToolArgSlot = {
+  primary: 'ReplacementChunks',
+  aliases: [],
+  kind: 'chunks',
+};
+const FILE_PATHS_SLOT: ToolArgSlot = { primary: 'FilePaths', aliases: [], kind: 'stringArray' };
+const PROPOSED_CONTENT_SLOT: ToolArgSlot = {
+  primary: 'ProposedContent',
+  aliases: [],
+  kind: 'string',
+};
+const ERROR_MESSAGE_SLOT: ToolArgSlot = { primary: 'ErrorMessage', aliases: [], kind: 'string' };
+
+/** The slots inside one multi_replace chunk (no TargetFile — the chunk inherits the call's). */
+const REPLACE_CHUNK_SLOTS: readonly ToolArgSlot[] = [
+  TARGET_CONTENT_SLOT,
+  REPLACEMENT_CONTENT_SLOT,
+  START_LINE_SLOT,
+  END_LINE_SLOT,
+];
+
+const TOOL_ARG_SLOTS: Record<string, readonly ToolArgSlot[] | undefined> = {
+  view_file: [ABSOLUTE_PATH_SLOT],
+  fileRead: [ABSOLUTE_PATH_SLOT],
+  write_to_file: [TARGET_FILE_SLOT, CODE_CONTENT_SLOT, DESCRIPTION_SLOT, OVERWRITE_SLOT, APPEND_SLOT],
+  fileWrite: [TARGET_FILE_SLOT, CODE_CONTENT_SLOT, DESCRIPTION_SLOT, OVERWRITE_SLOT, APPEND_SLOT],
+  replace_file_content: [
+    TARGET_FILE_SLOT,
+    TARGET_CONTENT_SLOT,
+    REPLACEMENT_CONTENT_SLOT,
+    INSTRUCTION_SLOT,
+    DESCRIPTION_SLOT,
+    START_LINE_SLOT,
+    END_LINE_SLOT,
+    ALLOW_MULTIPLE_SLOT,
+  ],
   // R5 N4: fileEdit is the alias tool name for replace_file_content —
   // the executor reads TargetFile before filePath for BOTH spellings,
   // so the same edit under its two spellings fingerprinted differently
   // and executed twice. (fileRead / fileWrite were already in the
   // table; fileEdit was the one missed alias of the set.)
-  fileEdit: [{ primary: 'TargetFile', aliases: ['filePath'] }],
-  delete_file: [{ primary: 'TargetFile', aliases: ['filePath'] }],
-  list_dir: [{ primary: 'DirectoryPath', aliases: ['dirPath'] }],
-  move: [
-    { primary: 'SourcePath', aliases: ['sourcePath'] },
-    { primary: 'DestinationPath', aliases: ['destinationPath'] },
+  fileEdit: [
+    TARGET_FILE_SLOT,
+    TARGET_CONTENT_SLOT,
+    REPLACEMENT_CONTENT_SLOT,
+    INSTRUCTION_SLOT,
+    DESCRIPTION_SLOT,
+    START_LINE_SLOT,
+    END_LINE_SLOT,
+    ALLOW_MULTIPLE_SLOT,
   ],
+  multi_replace_file_content: [TARGET_FILE_SLOT, REPLACEMENT_CHUNKS_SLOT],
+  delete_file: [TARGET_FILE_SLOT],
+  delete_dir: [DIRECTORY_PATH_SLOT, FORCE_SLOT],
+  list_dir: [DIRECTORY_PATH_SLOT],
+  listDir: [DIRECTORY_PATH_SLOT],
+  move: [
+    { primary: 'SourcePath', aliases: ['sourcePath'], kind: 'string' },
+    { primary: 'DestinationPath', aliases: ['destinationPath'], kind: 'string' },
+  ],
+  read_multiple_files: [FILE_PATHS_SLOT],
+  compute_file_diff: [TARGET_FILE_SLOT, PROPOSED_CONTENT_SLOT],
+  debug_error_analysis: [TARGET_FILE_SLOT, ERROR_MESSAGE_SLOT],
 };
 
 /**
- * Canonicalise one tool call's args for fingerprinting: for each of the
- * tool's path slots, promote the first present alias to the primary key
- * and drop the other spellings. A call that already uses the primary key
- * is unchanged; a call with both spellings keeps the primary value
- * (the executor's preference) and drops the ignored one. Non-record
- * args and tools outside the table pass through untouched. Exported
- * for tests.
+ * The canonical value for one slot, or `undefined` when the raw value is
+ * not usable for it (a non-string for a string slot, an empty string, a
+ * non-finite number, a non-array for an array slot). Bool slots accept a
+ * real boolean or a "true"/"false" string (any case, surrounding space
+ * ignored) — the model sends `"true"` strings, and without coercion
+ * `Overwrite !== true` ignored them while a truthy `"false"` for
+ * AllowMultiple/Force would have done the OPPOSITE of what was asked.
+ * Anything else stays unusable, so it is left alone rather than guessed.
  */
-export function canonicalizeToolArgs(name: string, args: unknown): unknown {
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
-  const specs = TOOL_PATH_KEY[name];
-  if (!specs) return args;
-  let record = args as Record<string, unknown>;
+function slotValue(slot: ToolArgSlot, value: unknown): unknown {
+  switch (slot.kind) {
+    case 'string':
+      return typeof value === 'string' && value !== '' ? value : undefined;
+    case 'bool': {
+      if (typeof value === 'boolean') return value;
+      if (typeof value === 'string') {
+        const lowered = value.trim().toLowerCase();
+        if (lowered === 'true') return true;
+        if (lowered === 'false') return false;
+      }
+      return undefined;
+    }
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+    case 'stringArray':
+      return Array.isArray(value) ? value : undefined;
+    case 'chunks': {
+      if (!Array.isArray(value)) return undefined;
+      let changed = false;
+      const out = value.map((chunk) => {
+        if (typeof chunk !== 'object' || chunk === null || Array.isArray(chunk)) return chunk;
+        const canon = canonicalizeRecord(chunk as Record<string, unknown>, REPLACE_CHUNK_SLOTS);
+        if (canon !== chunk) changed = true;
+        return canon;
+      });
+      return changed ? out : value;
+    }
+  }
+}
+
+/** The record key spelling a slot name, preferring the exact-case key. */
+function findSlotKey(keys: readonly string[], name: string): string | undefined {
+  const exact = keys.find((k) => k === name);
+  if (exact !== undefined) return exact;
+  const lowered = name.toLowerCase();
+  return keys.find((k) => k.toLowerCase() === lowered);
+}
+
+/**
+ * Canonicalise one record against a slot list: for each slot, promote the
+ * first usable spelling (primary first, then aliases as listed) to the
+ * primary key and drop the other spellings. A call that already uses the
+ * primary key is unchanged; a call with both spellings keeps the primary
+ * value (the executor's preference) and drops the ignored one. Returns
+ * the original record when nothing changed.
+ */
+function canonicalizeRecord(
+  record: Record<string, unknown>,
+  specs: readonly ToolArgSlot[],
+): Record<string, unknown> {
+  let out = record;
   let changed = false;
   for (const spec of specs) {
-    const primary = record[spec.primary];
-    if (typeof primary === 'string' && primary !== '') {
-      // Primary present: drop any alias spellings (the executor ignores them).
-      // (hasOwnProperty, not `in`: TS reads `a in Record<string, unknown>`
-      // as always-true via the index signature.)
-      if (!spec.aliases.some((a) => Object.prototype.hasOwnProperty.call(record, a))) continue;
-      const out: Record<string, unknown> = {};
-      for (const k of Object.keys(record)) {
-        if (!spec.aliases.includes(k)) out[k] = record[k];
-      }
-      record = out;
-      changed = true;
-      continue;
+    const keys = Object.keys(out);
+    const candidates: string[] = [];
+    for (const name of [spec.primary, ...spec.aliases]) {
+      const hit = findSlotKey(keys, name);
+      if (hit !== undefined && !candidates.includes(hit)) candidates.push(hit);
     }
-    for (const alias of spec.aliases) {
-      const v = record[alias];
-      if (typeof v === 'string' && v !== '') {
-        const out: Record<string, unknown> = {};
-        for (const k of Object.keys(record)) {
-          if (k !== alias && !spec.aliases.includes(k)) out[k] = record[k];
-        }
-        out[spec.primary] = v;
-        record = out;
-        changed = true;
+    if (candidates.length === 0) continue;
+    let winnerKey: string | undefined;
+    let winnerValue: unknown;
+    for (const k of candidates) {
+      const v = slotValue(spec, out[k]);
+      if (v !== undefined) {
+        winnerKey = k;
+        winnerValue = v;
         break;
       }
     }
+    if (winnerKey === undefined) continue;
+    const matchSet = new Set(candidates);
+    if (winnerKey === spec.primary && candidates.length === 1 && out[spec.primary] === winnerValue) continue;
+    const next: Record<string, unknown> = {};
+    for (const k of Object.keys(out)) {
+      if (!matchSet.has(k)) next[k] = out[k];
+    }
+    next[spec.primary] = winnerValue;
+    out = next;
+    changed = true;
   }
-  return changed ? record : args;
+  return changed ? out : record;
+}
+
+/**
+ * Canonicalise one tool call's args: for each of the tool's slots,
+ * promote the first usable spelling to the primary key and drop the
+ * other spellings, matching keys case-insensitively. Applied by the
+ * executor before execution (so it is also the fingerprint: a call
+ * that already uses the primary keys is unchanged). Non-record args
+ * and tools outside the table pass through untouched. Exported for
+ * tests.
+ */
+export function canonicalizeToolArgs(name: string, args: unknown): unknown {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
+  const specs = TOOL_ARG_SLOTS[name];
+  if (!specs) return args;
+  return canonicalizeRecord(args as Record<string, unknown>, specs);
 }
 
 /** Fingerprint of one tool call: name + stable args (Qwen's tool-call fingerprint, same idea). */

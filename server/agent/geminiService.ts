@@ -22,6 +22,7 @@ import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.t
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, ownerMatches, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
 import { canonicalizePath } from "./pathSafety.ts";
+import { canonicalizeToolArgs } from "./agentLoop.ts";
 import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 import { recordLesson } from "./lessons.ts";
@@ -222,6 +223,18 @@ export function strField(value: unknown, key: string): string | undefined {
   if (!isRecord(value)) return undefined;
   const field: unknown = value[key];
   return typeof field === 'string' ? field : undefined;
+}
+
+/**
+ * F3: the keys a tool call actually arrived with, for missing-args
+ * errors — keys only, never values (a value could be file contents).
+ * Naming the received keys makes the next variant-spelling failure
+ * diagnosable from the error alone instead of a silent "missing".
+ */
+function receivedArgKeys(value: unknown): string {
+  if (!isRecord(value)) return '(none)';
+  const keys = Object.keys(value);
+  return keys.length > 0 ? keys.join(', ') : '(none)';
 }
 
 /** The named number field of an unknown value, or `undefined` when absent / not a number. */
@@ -489,7 +502,7 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
 
 const writeToFileTool: FunctionDeclaration = {
   name: "write_to_file",
-  description: "Use this tool to create new files. The file and any parent directories will be created for you if they do not already exist. Write files in one complete, pristine block.",
+  description: "Use this tool to create new files. The file and any parent directories will be created for you if they do not already exist. Write files in one complete, pristine block. To replace an existing file, set Overwrite: true — without it the write is refused; set Append: true to add to the end of an existing file instead.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -6459,7 +6472,15 @@ export async function executeServerTool(
 ): Promise<unknown> {
   // Tool args arrive from the model as untyped JSON — narrow once here;
   // every use below reads a typed field off `toolArgs`.
-  const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
+  // F3: normalise FIRST — canonicalizeToolArgs (agentLoop.ts) promotes
+  // every variant spelling (lowercase keys, camelCase aliases, "true"
+  // strings for the booleans) to the schema's primary key, so every case
+  // below reads the primary key only and there is ONE alias table. A
+  // record that already uses the primary keys comes back unchanged.
+  const toolArgs: Record<string, unknown> = canonicalizeToolArgs(
+    name,
+    isRecord(args) ? args : {},
+  ) as Record<string, unknown>;
   if (onAction) {
     const packageNames = strArrayField(toolArgs, 'PackageNames') ?? [strField(toolArgs, 'packageName')].filter((s): s is string => typeof s === 'string');
     const actionMap: Record<string, string> = {
@@ -6471,15 +6492,15 @@ export async function executeServerTool(
       'rename_symbol': `Renaming symbol ${strField(toolArgs, 'Symbol') || ''} to ${strField(toolArgs, 'NewName') || ''}...`,
       'move_file': `Moving ${strField(toolArgs, 'SourcePath') || 'file'} with import updates...`,
       'find_by_name': `Finding files matching "${strField(toolArgs, 'Pattern') || ''}"...`,
-      'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath') || 'file'}...`,
-      'fileRead': `Reading ${strField(toolArgs, 'filePath') || strField(toolArgs, 'AbsolutePath') || 'file'}...`,
-      'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
-      'fileWrite': `Writing ${strField(toolArgs, 'filePath') || strField(toolArgs, 'TargetFile') || 'file'}...`,
-      'replace_file_content': `Editing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
-      'fileEdit': `Editing ${strField(toolArgs, 'filePath') || strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || 'file'}...`,
+      'fileRead': `Reading ${strField(toolArgs, 'AbsolutePath') || 'file'}...`,
+      'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'fileWrite': `Writing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'replace_file_content': `Editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'fileEdit': `Editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
       'multi_replace_file_content': `Batch editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
-      'list_dir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.'}...`,
-      'listDir': `Listing directory ${strField(toolArgs, 'dirPath') || strField(toolArgs, 'DirectoryPath') || '.'}...`,
+      'list_dir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || '.'}...`,
+      'listDir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || '.'}...`,
       'run_command': `Running: ${strField(toolArgs, 'CommandLine') || strField(toolArgs, 'command') || ''}...`,
       'manage_task': `Managing background task (${strField(toolArgs, 'Action') || ''})...`,
       'bash': `Running: ${strField(toolArgs, 'command') || strField(toolArgs, 'CommandLine') || ''}...`,
@@ -6493,7 +6514,7 @@ export async function executeServerTool(
       'run_build': `Running project build...`,
       'restart_dev_server': `Refreshing dev server...`,
       'restartServer': `Refreshing dev server...`,
-      'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || ''}...`,
+      'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || ''}...`,
       'delete_dir': `Deleting directory ${strField(toolArgs, 'DirectoryPath') || ''}...`,
       'move': `Moving ${strField(toolArgs, 'SourcePath') || ''} to ${strField(toolArgs, 'DestinationPath') || ''}...`,
       'git_status': `Checking git status...`,
@@ -6557,7 +6578,7 @@ export async function executeServerTool(
     switch (name) {
       case 'view_file':
       case 'fileRead': {
-        const targetPath = strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath');
+        const targetPath = strField(toolArgs, 'AbsolutePath');
         if (!targetPath) return { error: "Path is required" };
         // R3 N2: reads re-root bare targets into the session exactly like
         // writes do — a bare `index.html` view must read the session's
@@ -6592,10 +6613,10 @@ export async function executeServerTool(
 
       case 'write_to_file':
       case 'fileWrite': {
-        const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
-        const code = toolArgs.CodeContent !== undefined ? toolArgs.CodeContent : toolArgs.content;
-        if (!rawTarget) return { error: "TargetFile is required" };
-        if (typeof code !== 'string') return { error: "CodeContent string is required" };
+        const rawTarget = strField(toolArgs, 'TargetFile');
+        const code = toolArgs.CodeContent;
+        if (!rawTarget) return { error: `TargetFile is required (received args: ${receivedArgKeys(toolArgs)})` };
+        if (typeof code !== 'string') return { error: `CodeContent string is required (received args: ${receivedArgKeys(toolArgs)})` };
 
         const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -6696,12 +6717,12 @@ export async function executeServerTool(
 
       case 'replace_file_content':
       case 'fileEdit': {
-        const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
-        const targetText = strField(toolArgs, 'TargetContent') ?? strField(toolArgs, 'oldText');
-        const replacementText = strField(toolArgs, 'ReplacementContent') ?? strField(toolArgs, 'newText');
+        const rawTarget = strField(toolArgs, 'TargetFile');
+        const targetText = strField(toolArgs, 'TargetContent');
+        const replacementText = strField(toolArgs, 'ReplacementContent');
 
         if (!rawTarget || targetText === undefined || replacementText === undefined) {
-          return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
+          return { error: `Missing required arguments: TargetFile, TargetContent, and ReplacementContent (received args: ${receivedArgKeys(toolArgs)})` };
         }
 
         // Qwen Code edit rule (also the Aider rule in aiderEditFormat.ts):
@@ -6839,7 +6860,7 @@ export async function executeServerTool(
         const rawTarget = strField(toolArgs, 'TargetFile');
         const chunks: unknown = toolArgs.ReplacementChunks || [];
         if (!rawTarget || !Array.isArray(chunks)) {
-          return { error: "TargetFile and ReplacementChunks array are required" };
+          return { error: `TargetFile and ReplacementChunks array are required (received args: ${receivedArgKeys(toolArgs)})` };
         }
 
         // R1 H3: same session re-root as replace_file_content above.
@@ -6949,7 +6970,7 @@ export async function executeServerTool(
       }
 
       case 'list_dir': {
-        const dirArg = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath');
+        const dirArg = strField(toolArgs, 'DirectoryPath');
         const dir = dirArg || '.';
         // R5 N2: REVERSAL of the R4 N2 scope limit — an explicit bare
         // directory name re-roots into the session too. The R4 comment
@@ -8012,8 +8033,9 @@ export async function executeServerTool(
       }
 
       case 'delete_file': {
-        const toolArgs = args as Record<string, unknown>;
-        const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || (typeof toolArgs.filePath === 'string' && toolArgs.filePath) || '';
+        // F3: reads the canonicalised outer toolArgs (no shadowing) —
+        // TargetFile already covers the filePath/path variants.
+        const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || '';
         // R4 N1: a bare delete re-roots into the session like the bare
         // writes do (R3 N2) — the old call unlinked the repo-root file
         // (index.html, the Vite entry, is a valid bare target) while the
@@ -8037,7 +8059,7 @@ export async function executeServerTool(
       }
 
       case 'delete_dir': {
-        const toolArgs = args as Record<string, unknown>;
+        // F3: reads the canonicalised outer toolArgs (no shadowing).
         const rawTarget = typeof toolArgs.DirectoryPath === 'string' ? toolArgs.DirectoryPath : '';
         const { abs, relative, isSecret } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -8079,9 +8101,10 @@ export async function executeServerTool(
       }
 
       case 'move': {
-        const toolArgs = args as Record<string, unknown>;
-        const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || (typeof toolArgs.sourcePath === 'string' && toolArgs.sourcePath) || '';
-        const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || (typeof toolArgs.destinationPath === 'string' && toolArgs.destinationPath) || '';
+        // F3: reads the canonicalised outer toolArgs (no shadowing) —
+        // SourcePath/DestinationPath already cover the camelCase variants.
+        const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || '';
+        const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || '';
         // Secret guard (bug-hunt HIGH, fixed 2026-12-02): move used to
         // bypass every secret guard — a model could move .secrets.json /
         // router-keys.json out into projects/ and read them. Both ends go
@@ -8502,7 +8525,7 @@ export async function executeServerTool(
       }
 
       case 'read_multiple_files': {
-        const toolArgs = args as Record<string, unknown>;
+        // F3: reads the canonicalised outer toolArgs (no shadowing).
         const paths: string[] = Array.isArray(toolArgs.FilePaths)
           ? toolArgs.FilePaths.filter((p): p is string => typeof p === 'string').slice(0, 10)
           : [];
@@ -8534,7 +8557,7 @@ export async function executeServerTool(
       }
 
       case 'compute_file_diff': {
-        const toolArgs = args as Record<string, unknown>;
+        // F3: reads the canonicalised outer toolArgs (no shadowing).
         const rawTarget = typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : '';
         if (!rawTarget) return { error: 'TargetFile is required' };
         // R4 N5: a bare diff re-roots into the session like the bare
@@ -8571,7 +8594,7 @@ export async function executeServerTool(
       }
 
       case 'debug_error_analysis': {
-        const toolArgs = args as Record<string, unknown>;
+        // F3: reads the canonicalised outer toolArgs (no shadowing).
         return await runDebugErrorAnalysis(
           typeof toolArgs.ErrorMessage === 'string' ? toolArgs.ErrorMessage : undefined,
           typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : undefined,

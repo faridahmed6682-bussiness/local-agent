@@ -62,6 +62,7 @@ import {
   batchFingerprint,
   nativeToolCallIdentity,
   loopDetectedNote,
+  canonicalizeToolArgs,
   LOOP_DETECTION_REPEATS,
 } from "./agentLoop.ts";
 import { describeImage, describeLiveView, describeLivePageText, isLoginPage, visualQACheck, asksAboutImage } from "./vision.ts";
@@ -3731,22 +3732,21 @@ export function shouldRunReviewerPass(state: ReviewerGateState): { run: boolean;
 }
 
 // Chars actually written by one file-write tool call — the reviewer gate's
-// "large diff" signal. Mirrors the executor's arg shapes in geminiService
-// (write_to_file/fileWrite: CodeContent|content; replace_file_content/
-// fileEdit: ReplacementContent|newText; multi_replace_file_content:
-// ReplacementChunks[].ReplacementContent). Unknown shapes count 0.
+// "large diff" signal. F3: args are canonicalised first (agentLoop.ts),
+// so this reads the same primary keys the executor reads instead of
+// mirroring its alias chains. Unknown shapes count 0.
 export function writtenCharsForToolCall(toolName: string, args: unknown): number {
   if (!isRecord(args)) return 0;
+  const canon = canonicalizeToolArgs(toolName, args);
+  if (!isRecord(canon)) return 0;
   if (toolName === 'write_to_file' || toolName === 'fileWrite') {
-    const code = args.CodeContent !== undefined ? args.CodeContent : args.content;
-    return typeof code === 'string' ? code.length : 0;
+    return typeof canon.CodeContent === 'string' ? canon.CodeContent.length : 0;
   }
   if (toolName === 'replace_file_content' || toolName === 'fileEdit') {
-    const rep = args.ReplacementContent !== undefined ? args.ReplacementContent : args.newText;
-    return typeof rep === 'string' ? rep.length : 0;
+    return typeof canon.ReplacementContent === 'string' ? canon.ReplacementContent.length : 0;
   }
   if (toolName === 'multi_replace_file_content') {
-    const chunks: unknown[] = Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [];
+    const chunks: unknown[] = Array.isArray(canon.ReplacementChunks) ? canon.ReplacementChunks : [];
     return chunks.reduce<number>((n, c) => n + (isRecord(c) && typeof c.ReplacementContent === 'string' ? c.ReplacementContent.length : 0), 0);
   }
   return 0;
