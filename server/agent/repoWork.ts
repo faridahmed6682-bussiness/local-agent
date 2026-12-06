@@ -799,12 +799,12 @@ export const REPO_WORK_PUBLISH_MODULE_MISSING_MESSAGE =
 export async function loadRepoWorkPublish(): Promise<RepoWorkPublishModule> {
   let mod: unknown;
   try {
-    // Non-literal specifier ON PURPOSE: a computed specifier is typed
-    // Promise<any> and resolves at runtime; the export check below is
-    // the real guard. (The module now exists in this worktree; the
-    // dynamic import is kept so the publish step loads lazily.)
-    const specifier = './repoWorkPublish.ts';
-    mod = await import(specifier);
+    // Literal dynamic import: lazy (evaluated only when the publish
+    // step runs), but with a static specifier — P1 forbids
+    // variable-specifier dynamic imports in server/agent/*.ts, and
+    // the module exists in this worktree now, so no computed
+    // specifier is needed. The export check below is the real guard.
+    mod = await import('./repoWorkPublish.ts');
   } catch (err) {
     throw new Error(
       `${REPO_WORK_PUBLISH_MODULE_MISSING_MESSAGE} (${err instanceof Error ? err.message : String(err)})`,
