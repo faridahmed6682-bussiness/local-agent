@@ -4,7 +4,7 @@
 // Exit 0 on pass, non-zero on failure.
 //
 // No live GitHub, no real MCP server, no real credentials: executeMcpTool
-// is replaced by an injected mock (the RepoWorkPublishDeps.executeMcp
+// is replaced by an injected mock (the RepoWorkPublishDeps.executeMcpTool
 // seam), and the uid / allow-list reads are injected too. The mock is
 // the ONLY write path the code under test can reach — a test asserts
 // every call went through it, so "no other write attempted" is checked
@@ -46,6 +46,14 @@ const {
   parseRepoWorkRepo,
 } = await import('../repoWorkPublish.ts');
 import type { RepoWorkPublishDeps } from '../repoWorkPublish.ts';
+// Checkpoint store (M1 provenance: a pre-existing branch is only
+// pushed to when this session's checkpoint records the same repo +
+// branch). Imported after the chdir above, like the module above.
+const { saveRepoWorkCheckpoint } = await import('../repoWork.ts');
+import type { RepoWorkState } from '../repoWork.ts';
+
+/** Session id whose checkpoint records this run's repo + branch. */
+const PROVENANCE_SESSION = 'sess_repo_work_provenance';
 
 interface MockCall {
   name: string;
@@ -60,7 +68,7 @@ function mockMcp(script: Record<string, Array<Record<string, unknown>>>) {
   const calls: MockCall[] = [];
   const queues = new Map<string, Array<Record<string, unknown>>>();
   for (const [tool, results] of Object.entries(script)) queues.set(tool, [...results]);
-  const executeMcp: NonNullable<RepoWorkPublishDeps['executeMcp']> = async (name, args, ctx) => {
+  const executeMcpTool: NonNullable<RepoWorkPublishDeps['executeMcpTool']> = async (name, args, ctx) => {
     calls.push({ name, args, ctx });
     const queue = queues.get(name);
     if (!queue || queue.length === 0) {
@@ -68,7 +76,7 @@ function mockMcp(script: Record<string, Array<Record<string, unknown>>>) {
     }
     return queue.shift() as Record<string, unknown>;
   };
-  return { calls, executeMcp };
+  return { calls, executeMcpTool };
 }
 
 function jsonResult(value: unknown): Record<string, unknown> {
@@ -81,14 +89,14 @@ function errorResult(message: string): Record<string, unknown> {
 
 /** Deps with the allow-list containing the test repo. */
 function depsWithMock(
-  executeMcp: NonNullable<RepoWorkPublishDeps['executeMcp']>,
+  executeMcpTool: NonNullable<RepoWorkPublishDeps['executeMcpTool']>,
   allowed: readonly string[] = [REPO],
   uid: string | null = TEST_UID,
 ): RepoWorkPublishDeps {
   return {
     resolveUid: async (pairingId) => (pairingId ? uid : null),
     resolveAllowedRepos: async () => allowed,
-    executeMcp,
+    executeMcpTool,
   };
 }
 
@@ -147,7 +155,7 @@ await check('parseRepoWorkRepo: lower-cases and splits owner/repo', () => {
 await check('assert: empty allow-list refuses (fail closed)', async () => {
   const mock = mockMcp({});
   await assert.rejects(
-    () => assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcp, [])),
+    () => assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcpTool, [])),
     /allow-list is empty/,
   );
   assert.strictEqual(mock.calls.length, 0, 'no MCP call before the guard');
@@ -156,7 +164,7 @@ await check('assert: empty allow-list refuses (fail closed)', async () => {
 await check('assert: non-listed repo refuses', async () => {
   const mock = mockMcp({});
   await assert.rejects(
-    () => assertRepoWorkPublishAllowed(OTHER_REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcp, [REPO])),
+    () => assertRepoWorkPublishAllowed(OTHER_REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcpTool, [REPO])),
     /not in the GitHub allow-list/,
   );
   assert.strictEqual(mock.calls.length, 0);
@@ -164,7 +172,7 @@ await check('assert: non-listed repo refuses', async () => {
 
 await check('assert: listed repo passes', async () => {
   const mock = mockMcp({});
-  await assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcp, [REPO]));
+  await assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcpTool, [REPO]));
   assert.strictEqual(mock.calls.length, 0);
 });
 
@@ -172,7 +180,7 @@ await check('assert: protected branches rejected (main, master, Main, padded)', 
   for (const bad of ['main', 'master', 'Main', ' MASTER ']) {
     const mock = mockMcp({});
     await assert.rejects(
-      () => assertRepoWorkPublishAllowed(REPO, bad, TEST_PAIRING_ID, depsWithMock(mock.executeMcp)),
+      () => assertRepoWorkPublishAllowed(REPO, bad, TEST_PAIRING_ID, depsWithMock(mock.executeMcpTool)),
       /protected branch/,
       bad,
     );
@@ -184,7 +192,7 @@ await check('assert: branch === base branch rejected', async () => {
   const mock = mockMcp({});
   await assert.rejects(
     () => assertRepoWorkPublishAllowed(REPO, 'develop', TEST_PAIRING_ID, {
-      ...depsWithMock(mock.executeMcp),
+      ...depsWithMock(mock.executeMcpTool),
       baseBranch: 'develop',
     }),
     /is the base branch/,
@@ -194,11 +202,11 @@ await check('assert: branch === base branch rejected', async () => {
 await check('assert: no verified identity refuses (null pairing / null uid)', async () => {
   const mock = mockMcp({});
   await assert.rejects(
-    () => assertRepoWorkPublishAllowed(REPO, BRANCH, null, depsWithMock(mock.executeMcp)),
+    () => assertRepoWorkPublishAllowed(REPO, BRANCH, null, depsWithMock(mock.executeMcpTool)),
     /no verified signed-in identity/,
   );
   await assert.rejects(
-    () => assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcp, [REPO], null)),
+    () => assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, depsWithMock(mock.executeMcpTool, [REPO], null)),
     /no verified signed-in identity/,
   );
 });
@@ -208,7 +216,7 @@ await check('assert: unreadable allow-list fails closed', async () => {
   const deps: RepoWorkPublishDeps = {
     resolveUid: async () => TEST_UID,
     resolveAllowedRepos: async () => { throw new Error('firestore down'); },
-    executeMcp: mock.executeMcp,
+    executeMcpTool: mock.executeMcpTool,
   };
   await assert.rejects(
     () => assertRepoWorkPublishAllowed(REPO, BRANCH, TEST_PAIRING_ID, deps),
@@ -220,7 +228,7 @@ await check('assert: unreadable allow-list fails closed', async () => {
 
 await check('publish: push success + PR creation success, exact MCP arg shapes', async () => {
   const mock = mockMcp(happyScript());
-  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp));
+  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
   assert.deepStrictEqual(result, { branch: BRANCH, prNumber: 42, prUrl: PR_URL });
 
   const names = mock.calls.map((c) => c.name);
@@ -271,7 +279,7 @@ await check('publish: default branch read via MCP wins over stale opts.baseBranc
   const mock = mockMcp(script);
   const opts = baseOpts();
   opts.baseBranch = 'develop'; // stale caller value; MCP says main
-  const result = await publishRepoWorkChange(opts, depsWithMock(mock.executeMcp));
+  const result = await publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool));
   assert.strictEqual(result.prNumber, 42);
   const pr = mock.calls[4].args as Record<string, unknown>;
   assert.strictEqual(pr.base, 'main', 'PR base is the MCP-read default branch');
@@ -281,30 +289,91 @@ await check('publish: failed default-branch read falls back to opts.baseBranch',
   const script = happyScript();
   script.mcp_github_search_repositories = [errorResult('search unavailable')];
   const mock = mockMcp(script);
-  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp));
+  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
   assert.strictEqual(result.prNumber, 42);
   const pr = mock.calls[4].args as Record<string, unknown>;
   assert.strictEqual(pr.base, 'main');
 });
 
-await check('publish: issueNumber appends Closes #N to the PR body', async () => {
+await check('publish: issueNumber does NOT append a second link (L1: Fixes #N only)', async () => {
   const mock = mockMcp(happyScript());
   const opts = baseOpts();
   opts.issueNumber = 7;
-  await publishRepoWorkChange(opts, depsWithMock(mock.executeMcp));
+  await publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool));
   const pr = mock.calls[4].args as Record<string, unknown>;
-  assert.strictEqual(pr.body, 'Test PR body.\n\nCloses #7.');
+  assert.strictEqual(pr.body, 'Test PR body.');
 });
 
 // --- publishRepoWorkChange: idempotency ---------------------------------
 
-await check('publish: branch already exists continues to push + PR', async () => {
+await check('publish: branch already exists continues to push + PR (branch is ours)', async () => {
   const script = happyScript();
   script.mcp_github_create_branch = [errorResult('Validation Failed: Reference already exists')];
   const mock = mockMcp(script);
-  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp));
+  // M1 provenance: this session's checkpoint records the same repo +
+  // branch, so the pre-existing branch is this run's own.
+  const provenanceState: RepoWorkState = {
+    sessionId: PROVENANCE_SESSION,
+    pairingId: TEST_PAIRING_ID,
+    repo: REPO,
+    task: 'example change',
+    branch: BRANCH,
+    baseBranch: BASE,
+    phase: 'tested',
+    filesChanged: ['server/agent/example.ts'],
+    testSummary: '',
+  };
+  await saveRepoWorkCheckpoint(provenanceState);
+  const opts = baseOpts();
+  opts.sessionId = PROVENANCE_SESSION;
+  const result = await publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool));
   assert.deepStrictEqual(result, { branch: BRANCH, prNumber: 42, prUrl: PR_URL });
   assert.ok(mock.calls.some((c) => c.name === 'mcp_github_push_files'), 'push still ran');
+});
+
+await check('publish: branch already exists with NO checkpoint refuses (not ours)', async () => {
+  const script = happyScript();
+  script.mcp_github_create_branch = [errorResult('Validation Failed: Reference already exists')];
+  const mock = mockMcp(script);
+  const opts = baseOpts();
+  opts.sessionId = 'sess_no_such_checkpoint';
+  await assert.rejects(
+    () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
+    /already exists.*not recorded for this repo-work run/i,
+  );
+  assert.strictEqual(
+    mock.calls.filter((c) => c.name === 'mcp_github_push_files').length,
+    0,
+    'no push to a foreign branch',
+  );
+});
+
+await check('publish: branch already exists with a checkpoint for ANOTHER branch refuses', async () => {
+  const script = happyScript();
+  script.mcp_github_create_branch = [errorResult('Validation Failed: Reference already exists')];
+  const mock = mockMcp(script);
+  await saveRepoWorkCheckpoint({
+    sessionId: 'sess_other_branch',
+    pairingId: TEST_PAIRING_ID,
+    repo: REPO,
+    task: 'some other change',
+    branch: 'repo-work/other-change',
+    baseBranch: BASE,
+    phase: 'tested',
+    filesChanged: ['server/agent/example.ts'],
+    testSummary: '',
+  });
+  const opts = baseOpts();
+  opts.sessionId = 'sess_other_branch';
+  await assert.rejects(
+    () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
+    /already exists.*not recorded for this repo-work run/i,
+  );
+  assert.strictEqual(
+    mock.calls.filter((c) => c.name === 'mcp_github_push_files').length,
+    0,
+    'no push to a foreign branch',
+  );
 });
 
 await check('publish: existing open PR returned, no second create call', async () => {
@@ -313,7 +382,7 @@ await check('publish: existing open PR returned, no second create call', async (
     jsonResult([{ number: 9, html_url: 'https://github.com/x/y/pull/9', head: { ref: BRANCH }, state: 'open' }]),
   ];
   const mock = mockMcp(script);
-  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp));
+  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
   assert.deepStrictEqual(result, {
     branch: BRANCH,
     prNumber: 9,
@@ -336,7 +405,7 @@ await check('publish: duplicate 422 from create re-lists and returns the existin
     errorResult('Validation Failed: A pull request already exists for faridahmed6682-bussiness:repo-work/test-change.'),
   ];
   const mock = mockMcp(script);
-  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp));
+  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
   assert.deepStrictEqual(result, {
     branch: BRANCH,
     prNumber: 11,
@@ -359,7 +428,7 @@ await check('publish: MCP-unavailable throws loudly and the mock is the only cal
     mcp_github_create_branch: [errorResult('MCP server "github" is unavailable.')],
   });
   await assert.rejects(
-    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp)),
+    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool)),
     /MCP GitHub branch creation refused.*unavailable.*no other write path/i,
   );
   // The mock is the only thing that was ever called, and only MCP tool
@@ -375,7 +444,7 @@ await check('publish: push failure throws loudly, no PR attempted', async () => 
   script.mcp_github_push_files = [errorResult('MCP server "github" is unavailable.')];
   const mock = mockMcp(script);
   await assert.rejects(
-    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp)),
+    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool)),
     /file push refused.*unavailable/i,
   );
   assert.strictEqual(mock.calls.filter((c) => c.name === 'mcp_github_create_pull_request').length, 0);
@@ -384,7 +453,7 @@ await check('publish: push failure throws loudly, no PR attempted', async () => 
 await check('publish: empty allow-list throws before ANY MCP call', async () => {
   const mock = mockMcp(happyScript());
   await assert.rejects(
-    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp, [])),
+    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool, [])),
     /allow-list is empty/,
   );
   assert.strictEqual(mock.calls.length, 0, 'guard runs before any MCP call');
@@ -395,7 +464,7 @@ await check('publish: protected branch throws before ANY MCP call', async () => 
   const opts = baseOpts();
   opts.branch = 'Main';
   await assert.rejects(
-    () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcp)),
+    () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
     /protected branch/,
   );
   assert.strictEqual(mock.calls.length, 0);
@@ -407,7 +476,7 @@ await check('publish: branch === opts.baseBranch throws before ANY MCP call', as
   opts.branch = 'develop';
   opts.baseBranch = 'develop'; // non-protected base, so the base-branch rule is the one that fires
   await assert.rejects(
-    () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcp)),
+    () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
     /is the base branch/,
   );
   assert.strictEqual(mock.calls.length, 0);
@@ -417,10 +486,33 @@ await check('publish: empty files / empty commit message refused before ANY MCP 
   const mock = mockMcp(happyScript());
   const noFiles = baseOpts();
   noFiles.files = [];
-  await assert.rejects(() => publishRepoWorkChange(noFiles, depsWithMock(mock.executeMcp)), /non-empty list/);
+  await assert.rejects(() => publishRepoWorkChange(noFiles, depsWithMock(mock.executeMcpTool)), /non-empty list/);
   const noMsg = baseOpts();
   noMsg.commitMessage = '  ';
-  await assert.rejects(() => publishRepoWorkChange(noMsg, depsWithMock(mock.executeMcp)), /commitMessage/);
+  await assert.rejects(() => publishRepoWorkChange(noMsg, depsWithMock(mock.executeMcpTool)), /commitMessage/);
+  assert.strictEqual(mock.calls.length, 0);
+});
+
+await check('publish: unsafe push file paths refused before ANY MCP call', async () => {
+  const mock = mockMcp(happyScript());
+  for (const badPath of [
+    '../escape.ts',
+    'src/../../escape.ts',
+    '/abs/path.ts',
+    'C:\\windows\\evil.ts',
+    'a//b.ts',
+    '.github/workflows/ci.yml',
+    '.github/workflows/x.yml',
+    '.github/WORKFLOWS/ci.yml',
+  ]) {
+    const opts = baseOpts();
+    opts.files = [{ path: badPath, content: 'x' }];
+    await assert.rejects(
+      () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
+      /unsafe push file path/,
+      badPath,
+    );
+  }
   assert.strictEqual(mock.calls.length, 0);
 });
 
@@ -429,7 +521,7 @@ await check('publish: PR creation returning no number/URL refuses to report succ
   script.mcp_github_create_pull_request = [jsonResult({ number: 'not-a-number' })];
   const mock = mockMcp(script);
   await assert.rejects(
-    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcp)),
+    () => publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool)),
     /no pull-request number\/URL/,
   );
 });

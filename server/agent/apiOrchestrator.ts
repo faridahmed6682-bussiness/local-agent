@@ -8496,6 +8496,10 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
         prBody: buildRepoWorkPrBody(prState),
         ...(ctx.issueNumber !== undefined ? { issueNumber: ctx.issueNumber } : {}),
         pairingId: ctx.pairingId,
+        // M1 provenance: the publish step checks this session's
+        // checkpoint for the same repo + branch before pushing to
+        // an already-existing branch.
+        sessionId: ctx.sessionId,
       });
       return { prNumber: result.prNumber, prUrl: result.prUrl };
     },
@@ -8777,7 +8781,7 @@ export async function handleOrchestratedChat(
       || /github\.com\//i.test(initialLastMessage)
       || REPO_WORK_TRIGGER_RE.test(initialLastMessage));
   const existingRepoWork = (repoWorkIsTrigger || req.resumeFromRestart)
-    ? await loadRepoWorkCheckpoint(effectiveSessionId)
+    ? await loadRepoWorkCheckpoint(effectiveSessionId, req.pairingId ?? null)
     : null;
   const repoWorkResume = !repoWorkParsed && !!existingRepoWork
     && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'

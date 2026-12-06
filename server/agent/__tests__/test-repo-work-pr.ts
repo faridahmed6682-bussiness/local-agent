@@ -62,7 +62,7 @@ class FakeMcp {
    * duplicate 422 — so the duplicate-PR case needs two answers). */
   respond: Map<string, Record<string, unknown> | Error | Array<Record<string, unknown> | Error>> = new Map();
 
-  executor: NonNullable<RepoWorkPublishDeps['executeMcp']> = async (name, args) => {
+  executor: NonNullable<RepoWorkPublishDeps['executeMcpTool']> = async (name, args) => {
     this.calls.push({ name, args: args as Record<string, unknown> });
     let canned = this.respond.get(name);
     if (Array.isArray(canned)) canned = canned.shift();
@@ -83,7 +83,7 @@ class FakeMcp {
 const PR_URL = 'https://github.com/owner/repo/pull/42';
 
 function publishDeps(fake: FakeMcp): RepoWorkPublishDeps {
-  return { executeMcp: fake.executor, resolveUid: async () => 'test-uid' };
+  return { executeMcpTool: fake.executor, resolveUid: async () => 'test-uid' };
 }
 
 function publishOpts(overrides: Partial<RepoWorkPublishOpts> = {}): RepoWorkPublishOpts {

@@ -31,6 +31,7 @@ process.chdir(TMP_DIR);
 
 const { saveRepoWorkCheckpoint, loadRepoWorkCheckpoint, resumeRepoWork } =
   await import('../repoWork.ts');
+const { ensureSessionAccess } = await import('../sessionOwnership.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -101,6 +102,16 @@ try {
 
   await check('checkpoint: load of an unknown session returns null', async () => {
     assert.strictEqual(await loadRepoWorkCheckpoint('sess_does_not_exist'), null);
+  });
+
+  await check('checkpoint: load with a different pairing refuses (ownership, M2)', async () => {
+    const state = fullState({ sessionId: 'sess_resume_owner', pairingId: 'aa'.repeat(16) });
+    await saveRepoWorkCheckpoint(state);
+    // First claim the session for pairing A; a different pairing
+    // must not be able to read the checkpoint at all.
+    assert.strictEqual(ensureSessionAccess(state.sessionId, 'aa'.repeat(16)), true);
+    assert.strictEqual(await loadRepoWorkCheckpoint(state.sessionId, 'bb'.repeat(16)), null);
+    assert.deepStrictEqual(await loadRepoWorkCheckpoint(state.sessionId, 'aa'.repeat(16)), state);
   });
 
   await check('checkpoint: later save overwrites the earlier phase', async () => {

@@ -28,6 +28,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { getCheckpointsDir, sanitizeCheckpointSessionId, RESUME_STALENESS_MS } from './turnState.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { ensureSessionAccess } from './sessionOwnership.ts';
 
 // ---------------------------------------------------------------------------
 // State
@@ -142,12 +143,24 @@ export function parseRepoWorkRequest(
     const token = urlToken[1];
     const parts = /github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9_.-]+)/i.exec(token);
     if (parts) {
+      // Issue reference inside the URL: '/issues/N' first, then a
+      // trailing '#N' on the repo URL ('.../owner/repo#123' — the
+      // '#N' is part of the URL token, so it must be read here,
+      // not left for the bare-slug path).
       const issueInUrl = /\/issues\/(\d+)/.exec(token);
+      const hashInUrl = issueInUrl ? null : /#(\d+)/.exec(token);
+      const rawIssue = issueInUrl ? Number(issueInUrl[1])
+        : hashInUrl ? Number(hashInUrl[1]) : undefined;
+      const issueNumber = rawIssue !== undefined && rawIssue > 0 ? rawIssue : undefined;
+      // A trailing '.git' is the clone suffix, not part of the name.
+      const repoName = stripTrailingRepoPunct(
+        stripTrailingRepoPunct(parts[2]).replace(/\.git$/i, ''),
+      );
       const task = cleanRemainderToTask(trimmed.replace(urlToken[1], ' '), null);
       if (!task) return null;
       return {
-        repo: `${parts[1]}/${stripTrailingRepoPunct(parts[2])}`,
-        ...(issueInUrl ? { issueNumber: Number(issueInUrl[1]) } : {}),
+        repo: `${parts[1]}/${repoName}`,
+        ...(issueNumber !== undefined ? { issueNumber } : {}),
         task,
       };
     }
@@ -171,8 +184,10 @@ export function parseRepoWorkRequest(
   if (!slugMatch) return null;
   const repo = `${slugMatch[1]}/${stripTrailingRepoPunct(slugMatch[2])}`;
   // Issue reference: "issue #?N" first, then a bare "#N".
+  // Issue numbers are positive: '#0' is not an issue (L2).
   const issueRef = /(?:issue\s+#?(\d+))|#(\d+)/i.exec(noUrls);
-  const issueNumber = issueRef ? Number(issueRef[1] ?? issueRef[2]) : undefined;
+  const rawIssue = issueRef ? Number(issueRef[1] ?? issueRef[2]) : undefined;
+  const issueNumber = rawIssue !== undefined && rawIssue > 0 ? rawIssue : undefined;
   const remainder = noUrls.slice(0, slugMatch.index) + ' ' + noUrls.slice(slugMatch.index + slugMatch[0].length);
   const task = cleanRemainderToTask(remainder, issueRef ? issueRef[0] : null);
   if (!task) return null;
@@ -221,7 +236,7 @@ export function deriveRepoWorkBranch(repo: string, issueNumber?: number, task?: 
   // issue + task slug — see the doc comment above.
   void repo;
   const slug = slugifyRepoWorkTask(task);
-  const hasIssue = typeof issueNumber === 'number' && Number.isFinite(issueNumber);
+  const hasIssue = typeof issueNumber === 'number' && Number.isFinite(issueNumber) && issueNumber > 0;
   let branch = 'repo-work/';
   if (hasIssue) branch += `issue-${Math.trunc(issueNumber as number)}`;
   if (slug) branch += `${hasIssue ? '-' : ''}${slug}`;
@@ -274,7 +289,7 @@ export function buildRepoWorkPrBody(state: RepoWorkState): string {
   lines.push('');
   lines.push(state.task || '(no task description)');
   lines.push('');
-  if (state.issueNumber !== undefined) {
+  if (typeof state.issueNumber === 'number' && state.issueNumber > 0) {
     lines.push(`Fixes #${state.issueNumber}: https://github.com/${state.repo}/issues/${state.issueNumber}`);
     lines.push('');
   }
@@ -317,7 +332,9 @@ export function buildRepoWorkPrBody(state: RepoWorkState): string {
 // interrupted run is never auto-resumed. The file wraps the state with
 // its save time ({ updatedAt, state }) so the round-trip returns the
 // state EXACTLY as saved (no added fields — the R3 resume suite
-// deepStrictEquals the round-trip).
+// deepStrictEquals the round-trip). Loads verify the caller owns the
+// session when a pairing is supplied (ensureSessionAccess — M2 audit
+// fix, 2026-12-07); writes are atomic (tmp file + rename).
 
 function resolveRepoWorkCheckpointPath(sessionId: string): string {
   const baseDir = getCheckpointsDir();
@@ -343,7 +360,7 @@ function isValidRepoWorkState(v: unknown): v is RepoWorkState {
   if (typeof v.phase !== 'string' || !(REPO_WORK_PHASES as readonly string[]).includes(v.phase)) return false;
   if (!Array.isArray(v.filesChanged) || !v.filesChanged.every((f) => typeof f === 'string')) return false;
   if (typeof v.testSummary !== 'string') return false;
-  if (v.issueNumber !== undefined && typeof v.issueNumber !== 'number') return false;
+  if (v.issueNumber !== undefined && (typeof v.issueNumber !== 'number' || !(v.issueNumber > 0))) return false;
   if (v.prNumber !== undefined && typeof v.prNumber !== 'number') return false;
   if (v.prUrl !== undefined && typeof v.prUrl !== 'string') return false;
   if (v.error !== undefined && typeof v.error !== 'string') return false;
@@ -379,12 +396,24 @@ export async function saveRepoWorkCheckpoint(state: RepoWorkState): Promise<void
 
 /**
  * Load a repo-work checkpoint, or null when there is none, it is
- * unreadable/invalid, or it is older than the boot-resume staleness
- * bound (RESUME_STALENESS_MS). Never throws — a missing checkpoint
- * reads as "no interrupted run", never as a turn failure.
+ * unreadable/invalid, it is older than the boot-resume staleness
+ * bound (RESUME_STALENESS_MS), or — when a pairing is supplied —
+ * the caller does not own the session (M2: ensureSessionAccess,
+ * first-claims an unclaimed session for the caller, exactly like the
+ * turn path). Never throws — a missing checkpoint reads as "no
+ * interrupted run", never as a turn failure.
+ *
+ * Store: the EXISTING turn-checkpoint directory (getCheckpointsDir),
+ * a separate `<session>.repo-work.json` file so a later non-repo-work
+ * turn never overwrites it, written atomically (tmp + rename) with
+ * the save time wrapped in ({ updatedAt, state }).
  */
-export async function loadRepoWorkCheckpoint(sessionId: string): Promise<RepoWorkState | null> {
+export async function loadRepoWorkCheckpoint(
+  sessionId: string,
+  pairingId?: string | null,
+): Promise<RepoWorkState | null> {
   if (!sessionId) return null;
+  if (pairingId !== undefined && !ensureSessionAccess(sessionId, pairingId)) return null;
   try {
     const target = resolveRepoWorkCheckpointPath(sessionId);
     const raw = await fs.readFile(target, 'utf-8');
@@ -417,6 +446,9 @@ export interface ResumeRepoWorkDeps {
    * itself or { testSummary }. Only ever invoked for a state at phase
    * 'changed'. */
   runTests?: (state: RepoWorkState) => Promise<string | { testSummary: string }>;
+  /** Pairing of the caller, for the checkpoint ownership check on
+   * load (M2). When omitted, the load is unchecked (test path). */
+  pairingId?: string | null;
 }
 
 /**
@@ -446,7 +478,7 @@ export async function resumeRepoWork(
   sessionId: string,
   deps?: ResumeRepoWorkDeps,
 ): Promise<RepoWorkState | null> {
-  const state = await loadRepoWorkCheckpoint(sessionId);
+  const state = await loadRepoWorkCheckpoint(sessionId, deps?.pairingId);
   if (!state) {
     // No checkpoint: nothing to resume. Null (not a throw) — the
     // caller distinguishes "no interrupted run" from a real failure.
@@ -739,6 +771,9 @@ export interface RepoWorkPublishModule {
       prBody: string;
       issueNumber?: number;
       pairingId?: string | null;
+      /** Chat session id of the run (M1 provenance: the publish
+       * step checks the checkpoint for this session). */
+      sessionId?: string;
     },
     deps?: unknown,
   ) => Promise<{ branch: string; prNumber?: number; prUrl?: string }>;

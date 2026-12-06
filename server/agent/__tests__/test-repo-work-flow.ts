@@ -487,6 +487,24 @@ try {
     assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/7');
   });
 
+  await check('flow: resume at tested skips to publish (publish once, done)', async () => {
+    const resumed = fullState({ sessionId: 'sess_flow_run', phase: 'tested' });
+    delete resumed.prNumber;
+    delete resumed.prUrl;
+    const { calls, deps } = mockDeps();
+    const result = await runRepoWorkFlow(flowInput(resumed), deps);
+    assert.strictEqual(calls.importRepo, 0, 'import must not re-run at tested');
+    assert.strictEqual(calls.readIssue, 0);
+    assert.strictEqual(calls.applyCodeChange, 0);
+    assert.strictEqual(calls.verify, 0, 'tests must not re-run at tested');
+    assert.strictEqual(calls.publish, 1, 'resume at tested must publish exactly once');
+    assert.strictEqual(result.phase, 'done');
+    assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/7');
+    assert.strictEqual(result.prNumber, 7);
+    const saved = await loadRepoWorkCheckpoint('sess_flow_run');
+    assert.strictEqual(saved?.phase, 'done');
+  });
+
   await check('flow: resume at done/failed runs nothing', async () => {
     for (const phase of ['done', 'failed'] as const) {
       const resumed = fullState({ sessionId: 'sess_flow_run', phase });

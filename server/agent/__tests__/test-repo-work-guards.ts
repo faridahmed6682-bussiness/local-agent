@@ -159,6 +159,36 @@ try {
     await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/../main', null, UID_DEPS);
   }, 'protected branch');
 
+  // H1 branch-shape validation (audit fix): '..' is rejected
+  // outright — normalizing-then-comparing is NOT enough, because
+  // 'repo-work/x/../../heads/main' normalizes to 'heads/main'
+  // (not protected) while fetch URL-normalization still lands the
+  // push on main.
+  await expectRefused('allow-list: traversal branch refused by shape (repo-work/x/../../heads/main)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/x/../../heads/main', null, UID_DEPS);
+  }, 'valid git branch');
+
+  await expectRefused('allow-list: branch that IS ".." refused by shape (repo-work/..)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/..', null, UID_DEPS);
+  }, 'valid git branch');
+
+  await expectRefused('allow-list: ".." inside a segment refused by shape (repo-work/a..b)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/a..b', null, UID_DEPS);
+  }, 'valid git branch');
+
+  await expectRefused('allow-list: traversal without prefix refused by shape (x/../../heads/main)', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'x/../../heads/main', null, UID_DEPS);
+  }, 'valid git branch');
+
+  await expectRefused('allow-list: refs/heads/main is not a repo-work branch', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'refs/heads/main', null, UID_DEPS);
+  }, 'repo-work/*');
+
   // -----------------------------------------------------------------------
   // 2. New-branch-only: deriveRepoWorkBranch / isProtectedBranch
   // -----------------------------------------------------------------------
@@ -230,6 +260,10 @@ try {
       deriveRepoWorkBranch('owner/repo', undefined, 'fix café bug'),
       'repo-work/fix-cafe-bug',
     );
+  });
+
+  await check('derive: issueNumber 0 behaves like no issue (L2)', async () => {
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', 0, 'fix the login bug'), 'repo-work/fix-the-login-bug');
   });
 
   await check('derive: very long task is truncated, no trailing dash', async () => {
@@ -315,6 +349,12 @@ try {
     assert.ok(body.includes('npm test: 2 failures in login.test.ts'), body);
   });
 
+  await check('pr-body: issueNumber 0 emits no Fixes line (L2)', async () => {
+    const body = buildRepoWorkPrBody(baseState({ issueNumber: 0 }));
+    assert.ok(!body.includes('Fixes #'), body);
+    assert.ok(!body.includes('/issues/'), body);
+  });
+
   // -----------------------------------------------------------------------
   // 4. parseRepoWorkRequest
   // -----------------------------------------------------------------------
@@ -361,6 +401,48 @@ try {
   await check('parse: repo-only text with no task -> null', async () => {
     assert.strictEqual(parseRepoWorkRequest('owner/repo'), null);
     assert.strictEqual(parseRepoWorkRequest('owner/repo#123'), null);
+  });
+
+  // H3 URL inputs (audit fix — the real R1 parser, verified verbatim):
+  // a full GitHub URL, a URL with a trailing '#N', a URL with a
+  // trailing '.git', and text containing an earlier host/path
+  // substring that must NOT win over the real owner/repo.
+  await check('parse: full GitHub URL with #N', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('https://github.com/owner/repo#123 fix the login bug'), {
+      repo: 'owner/repo',
+      issueNumber: 123,
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: GitHub URL with trailing .git', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('https://github.com/owner/repo.git fix the login bug'), {
+      repo: 'owner/repo',
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: GitHub URL with /issues/N', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('https://github.com/owner/repo/issues/123 fix the login bug'), {
+      repo: 'owner/repo',
+      issueNumber: 123,
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: earlier host/path substring ignored, later owner/repo wins', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('see evil.com/foo/bar and fix owner/repo#9 the thing'), {
+      repo: 'owner/repo',
+      issueNumber: 9,
+      task: 'see evil.com/foo/bar and fix the thing',
+    });
+  });
+
+  await check('parse: issue #0 is not an issue (L2)', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo#0 fix the thing'), {
+      repo: 'owner/repo',
+      task: 'fix the thing',
+    });
   });
 } finally {
   if (ORIGINAL_ALLOW_LIST === undefined) delete process.env.GITHUB_MCP_ALLOWED_REPOS;

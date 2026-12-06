@@ -45,7 +45,7 @@
 // the single implementation, with '.' / '..' normalization, trim and
 // case-folding. It is re-exported here so existing import sites
 // (R2's publish suite) keep working; there is exactly ONE copy.
-import { isProtectedBranch } from './repoWork.ts';
+import { isProtectedBranch, loadRepoWorkCheckpoint } from './repoWork.ts';
 export { isProtectedBranch } from './repoWork.ts';
 import { googleUidForPairing } from './googleSignIn.ts';
 import { executeMcpTool, type McpTurnContext } from '../mcp/tools.ts';
@@ -71,6 +71,32 @@ export function parseRepoWorkRepo(repo: string): RepoWorkRepoParts {
   return { owner: parts[0], repo: parts[1] };
 }
 
+/**
+ * Git branch-name shape validation — the upstream
+ * `@modelcontextprotocol/server-github` `validateBranchName` rules
+ * (dist/common/utils.js:42-60), plus a `.` / empty segment rejection.
+ * The pinned server NEVER calls its own validator (zero call sites),
+ * and `fetch` normalizes dot-segments in the URL path, so a branch
+ * like `x/../../heads/main` would otherwise land its push_files GET +
+ * force-PATCH on `main`. isProtectedBranch (normalize-then-compare)
+ * does NOT catch that (`x/../../heads/main` normalizes to
+ * `heads/main`, which is not protected) — so shape is rejected
+ * outright here, before any MCP call. A derived repo-work branch
+ * (`repo-work/issue-<n>-<slug>`, charset [a-z0-9-]) always passes.
+ */
+export function isValidGitBranchName(branch: string): boolean {
+  const clean = (branch ?? '').trim();
+  if (!clean) return false;
+  if (clean.includes('..')) return false;
+  if (/[\s~^:?*[\]\\]/.test(clean)) return false;
+  if (clean.startsWith('/') || clean.endsWith('/')) return false;
+  if (clean.endsWith('.lock')) return false;
+  for (const segment of clean.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false;
+  }
+  return true;
+}
+
 /** Test seams. Production call sites pass no deps (defaults below). */
 export interface RepoWorkPublishDeps {
   /** Resolve the verified Firebase uid for a pairing (default:
@@ -85,7 +111,7 @@ export interface RepoWorkPublishDeps {
    * orchestrator uses, with its audit log, rate limit, owner checks,
    * and allow-list re-check). Tests inject a mock here; production
    * NEVER passes a different implementation. */
-  executeMcp?: (
+  executeMcpTool?: (
     name: string,
     args: unknown,
     ctx: McpTurnContext,
@@ -96,22 +122,22 @@ export interface RepoWorkPublishDeps {
   baseBranch?: string;
 }
 
-const DEFAULT_DEPS: Required<Pick<RepoWorkPublishDeps, 'resolveUid' | 'resolveAllowedRepos' | 'executeMcp'>> = {
+const DEFAULT_DEPS: Required<Pick<RepoWorkPublishDeps, 'resolveUid' | 'resolveAllowedRepos' | 'executeMcpTool'>> = {
   resolveUid: (pairingId) => googleUidForPairing(pairingId),
   resolveAllowedRepos: (uid) => resolveGitHubAllowedRepos(uid),
-  executeMcp: (name, args, ctx) => executeMcpTool(name, args, ctx),
+  executeMcpTool: (name, args, ctx) => executeMcpTool(name, args, ctx),
 };
 
 function resolveDeps(deps?: RepoWorkPublishDeps): {
   resolveUid: NonNullable<RepoWorkPublishDeps['resolveUid']>;
   resolveAllowedRepos: NonNullable<RepoWorkPublishDeps['resolveAllowedRepos']>;
-  executeMcp: NonNullable<RepoWorkPublishDeps['executeMcp']>;
+  executeMcpTool: NonNullable<RepoWorkPublishDeps['executeMcpTool']>;
   baseBranch?: string;
 } {
   return {
     resolveUid: deps?.resolveUid ?? DEFAULT_DEPS.resolveUid,
     resolveAllowedRepos: deps?.resolveAllowedRepos ?? DEFAULT_DEPS.resolveAllowedRepos,
-    executeMcp: deps?.executeMcp ?? DEFAULT_DEPS.executeMcp,
+    executeMcpTool: deps?.executeMcpTool ?? DEFAULT_DEPS.executeMcpTool,
     baseBranch: deps?.baseBranch,
   };
 }
@@ -123,6 +149,9 @@ function resolveDeps(deps?: RepoWorkPublishDeps): {
  *   case-insensitive, trimmed, after '.' / '..' resolution);
  * - branch is not the base branch (when deps.baseBranch is known —
  *   publishRepoWorkChange always supplies it);
+ * - branch AND base branch are valid git branch names (no '..',
+ *   no invalid ref characters, no '.' / '..' / empty segments —
+ *   the MCP server never validates names, see isValidGitBranchName);
  * - branch starts with "repo-work/" (repo-work mode publishes only
  *   to its own derived branches — never to an arbitrary branch);
  * - the pairing resolves to a verified uid (no identity => no publish);
@@ -157,6 +186,24 @@ export async function assertRepoWorkPublishAllowed(
     throw new Error(
       `Repo-work publish refused: branch "${cleanBranch}" is the base branch (${baseBranch}). `
       + 'Publish to a new branch, never to the base branch.',
+    );
+  }
+  // Branch-shape validation (H1): reject '..', invalid ref characters,
+  // leading/trailing '/', '.lock', and '.' / '..' / empty segments —
+  // the MCP server never validates branch names and fetch normalizes
+  // dot-segments, so a traversal branch would otherwise target main.
+  // Runs AFTER the protected check so a traversal to main is still
+  // reported as a protected branch.
+  if (!isValidGitBranchName(cleanBranch)) {
+    throw new Error(
+      `Repo-work publish refused: branch "${cleanBranch}" is not a valid git branch name — `
+      + 'it must not contain "..", whitespace, or ~ ^ : ? * [ \\, must not start or end with "/", '
+      + 'must not end with ".lock", and must not contain "." / ".." / empty path segments.',
+    );
+  }
+  if (baseBranch && !isValidGitBranchName(baseBranch)) {
+    throw new Error(
+      `Repo-work publish refused: base branch "${baseBranch}" is not a valid git branch name.`,
     );
   }
   if (!cleanBranch.toLowerCase().startsWith('repo-work/')) {
@@ -217,6 +264,27 @@ export interface RepoWorkPublishOpts {
   prBody: string;
   issueNumber?: number;
   pairingId?: string | null;
+  /** Chat session id of the repo-work run. Required for the M1
+   * branch-provenance check: when create_branch reports the branch
+   * already exists, the checkpoint for this session must record the
+   * same repo + branch, or the push is refused. */
+  sessionId?: string;
+}
+
+/**
+ * Push file paths must be repo-relative, must not escape the repo
+ * ('..' segments, absolute paths), and must not touch
+ * `.github/workflows/` (a workflow file in the change set would run
+ * on merge — it deserves a human review, not a silent push).
+ */
+export function isSafeRepoWorkPushPath(filePath: string): boolean {
+  if (typeof filePath !== 'string') return false;
+  const clean = filePath.replace(/\\/g, '/').trim();
+  if (!clean || clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) return false;
+  const segments = clean.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) return false;
+  if (clean.toLowerCase().startsWith('.github/workflows/')) return false;
+  return true;
 }
 
 export interface RepoWorkPublishResult {
@@ -225,13 +293,13 @@ export interface RepoWorkPublishResult {
   prUrl?: string;
 }
 
-/** One MCP tool call through the (possibly mocked) executeMcp path.
+/** One MCP tool call through the (possibly mocked) executeMcpTool path.
  * executeMcpTool returns { content } on success and { error } on any
  * failure (it never throws for a per-server failure) — so an { error }
  * result is turned into a LOUD throw here. Never silent, never a
  * fallback to another write path. */
 async function callMcp(
-  executeMcp: NonNullable<RepoWorkPublishDeps['executeMcp']>,
+  executeMcpTool: NonNullable<RepoWorkPublishDeps['executeMcpTool']>,
   ctx: McpTurnContext,
   toolName: string,
   args: Record<string, unknown>,
@@ -239,7 +307,7 @@ async function callMcp(
 ): Promise<Record<string, unknown>> {
   let result: Record<string, unknown>;
   try {
-    result = await executeMcp(toolName, args, ctx);
+    result = await executeMcpTool(toolName, args, ctx);
   } catch (err) {
     throw new Error(
       `Repo-work publish failed: MCP GitHub ${what} threw (${toolName}): `
@@ -314,11 +382,15 @@ function pullRequestIdentity(pr: McpPullRequest): { prNumber: number; prUrl: str
  *     fails or finds nothing, opts.baseBranch is used. If the resolved
  *     default differs from opts.baseBranch, branch !== resolved-default
  *     is re-checked before anything is written.
- * (d) Idempotency: a branch that already exists (create_branch 422) or
- *     a push that reports "already exists" continues to the PR step;
- *     an already-open PR for the branch is returned (number + URL)
- *     instead of opening a duplicate — detected with list_pull_requests
- *     before creating, and again after a duplicate 422 from create.
+ * (d) Idempotency: a branch that already exists (create_branch 422)
+ *     continues to the PR step ONLY when the checkpoint for this
+ *     session records the same repo + branch (M1 provenance — a
+ *     foreign same-named branch is refused, never pushed to). A push
+ *     failure is never tolerated (M4 — the upstream push has no
+ *     "already exists" success path). An already-open PR for the
+ *     branch is returned (number + URL) instead of opening a
+ *     duplicate — detected with list_pull_requests before creating,
+ *     and again after a duplicate 422 from create.
  * (e) If MCP GitHub is unavailable, misconfigured, or the allow-list
  *     is empty, this THROWS loudly. It NEVER falls back to git CLI,
  *     githubAuth, or a direct GitHub API call.
@@ -343,6 +415,12 @@ export async function publishRepoWorkChange(
     if (!file || typeof file.path !== 'string' || !file.path.trim()
       || typeof file.content !== 'string') {
       throw new Error('Repo-work publish refused: every file needs a non-empty path and a string content.');
+    }
+    if (!isSafeRepoWorkPushPath(file.path)) {
+      throw new Error(
+        `Repo-work publish refused: unsafe push file path ${JSON.stringify(file.path)} — `
+        + 'paths must be repo-relative, must not escape with "..", and must not touch .github/workflows/.',
+      );
     }
   }
   if (!(opts.commitMessage || '').trim()) {
@@ -385,7 +463,7 @@ export async function publishRepoWorkChange(
   let defaultBranch = baseBranchOpt;
   try {
     const search = await callMcp(
-      d.executeMcp,
+      d.executeMcpTool,
       ctx,
       'mcp_github_search_repositories',
       { query: `repo:${repoLabel}` },
@@ -420,11 +498,20 @@ export async function publishRepoWorkChange(
 
   // (b) Create the branch from the default branch. push_files cannot
   // create it (it GETs the ref first), so this step is required.
-  // "Reference already exists" (422) means a previous run already
-  // created it — continue to the push instead of failing.
+  // "Reference already exists" (422) continues ONLY when the branch
+  // is ours: the checkpoint for this session must record the same
+  // repo + branch (M1 provenance). A foreign same-named branch is
+  // refused loudly — never push to a branch this run did not create.
+  // (Also validate the resolved default branch shape: it feeds
+  // from_branch, which lands in a URL path.)
+  if (!isValidGitBranchName(defaultBranch)) {
+    throw new Error(
+      `Repo-work publish refused: resolved default branch "${defaultBranch}" is not a valid git branch name.`,
+    );
+  }
   try {
     await callMcp(
-      d.executeMcp,
+      d.executeMcpTool,
       ctx,
       'mcp_github_create_branch',
       { owner, repo: repoName, branch, from_branch: defaultBranch },
@@ -432,34 +519,46 @@ export async function publishRepoWorkChange(
     );
   } catch (err) {
     if (!isAlreadyExistsError(err)) throw err;
+    const sessionId = (opts.sessionId || '').trim();
+    let ours = false;
+    if (sessionId) {
+      const state = await loadRepoWorkCheckpoint(sessionId, opts.pairingId ?? null);
+      ours = !!state
+        && state.repo.toLowerCase() === repoLabel
+        && state.branch === branch;
+    }
+    if (!ours) {
+      throw new Error(
+        `Repo-work publish refused: branch "${branch}" already exists in ${repoLabel} `
+        + 'and is not recorded for this repo-work run — refusing to push to a branch this run '
+        + 'did not create. Re-run the request with a different task so a new branch is derived.',
+      );
+    }
   }
 
-  // (b) Push the files in a single commit to the new branch.
-  try {
-    await callMcp(
-      d.executeMcp,
-      ctx,
-      'mcp_github_push_files',
-      {
-        owner,
-        repo: repoName,
-        branch,
-        files: opts.files.map((f) => ({ path: f.path.trim(), content: f.content })),
-        message: opts.commitMessage,
-      },
-      'file push',
-    );
-  } catch (err) {
-    if (!isAlreadyExistsError(err)) throw err;
-    // "already exists / already pushed" from push_files: the content
-    // is already on the branch — continue to the PR step.
-  }
+  // (b) Push the files in a single commit to the new branch. Any
+  // failure here fails LOUDLY (M4): the upstream push has no
+  // "already exists" success path, so tolerating a failed push would
+  // silently yield a PR for unpushed content.
+  await callMcp(
+    d.executeMcpTool,
+    ctx,
+    'mcp_github_push_files',
+    {
+      owner,
+      repo: repoName,
+      branch,
+      files: opts.files.map((f) => ({ path: f.path.trim(), content: f.content })),
+      message: opts.commitMessage,
+    },
+    'file push',
+  );
 
   // (d) Duplicate-PR detection before creating: an open PR whose head
   // is this branch (same base) is the existing PR — return it.
   const listOpenPrsForBranch = async (): Promise<McpPullRequest | null> => {
     const listed = await callMcp(
-      d.executeMcp,
+      d.executeMcpTool,
       ctx,
       'mcp_github_list_pull_requests',
       { owner, repo: repoName, state: 'open', head: `${owner}:${branch}`, base: defaultBranch },
@@ -494,13 +593,14 @@ export async function publishRepoWorkChange(
   }
 
   // (b) Open the PR: head = new branch, base = repo default branch.
-  const prBody = typeof opts.issueNumber === 'number' && Number.isFinite(opts.issueNumber)
-    ? `${opts.prBody}\n\nCloses #${opts.issueNumber}.`
-    : opts.prBody;
+  // The issue link lives in the PR body already (buildRepoWorkPrBody
+  // emits 'Fixes #N') — no second 'Closes #N' is appended here (L1:
+  // one link, not two).
+  const prBody = opts.prBody;
   let created: Record<string, unknown>;
   try {
     created = await callMcp(
-      d.executeMcp,
+      d.executeMcpTool,
       ctx,
       'mcp_github_create_pull_request',
       { owner, repo: repoName, title: opts.prTitle, body: prBody, head: branch, base: defaultBranch },
