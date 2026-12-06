@@ -40,6 +40,7 @@ const {
 } = await import('../agentLoop.ts');
 const {
   normalizePlanFile, buildPlanFiles, planSliceForPart, persistPlanFiles,
+  parsePlanParts, extractPlanFiles,
 } = await import('../planFile.ts');
 const {
   splitPlanIntoParts, sessionFileTarget, runParallelCoders,
@@ -249,6 +250,107 @@ await check('L13: normalizePlanFile refuses protected basenames, keeps bare site
   assert.ok(parts);
   assert.ok(!parts.flatMap((p) => p.files).includes('package.json'), 'protected file never reaches a coder part');
   assert.ok(parts.flatMap((p) => p.files).includes('index.html'));
+});
+
+// --- BVF §1 step 1: bare scaffold names are session-targeted ---------------
+// (Live Swapnopur PARTS entry: the planner spells the scaffold files bare
+// and the old normaliser dropped all three before any coder saw them.)
+const LIVE_SCAFFOLD_PLAN = [
+  'ARCHITECTURE: Swapnopur Supershop e-commerce, React + TypeScript + Tailwind.',
+  'FILE OPERATIONS: create the scaffold and core types, then the shop pages.',
+  'PARTS:',
+  '1. Scaffold & Core Types — files: package.json, vite.config.ts, tsconfig.json, index.html, src/index.css, src/main.tsx, src/types/index.ts, src/data/mockData.ts',
+  '2. Shop pages — files: src/App.tsx, src/components/Header.tsx',
+].join('\n');
+
+await check('BVF-1: normalizePlanFile maps bare scaffold names to the session target when a session exists, still refuses them without one', () => {
+  for (const name of ['package.json', 'tsconfig.json', 'vite.config.ts']) {
+    assert.strictEqual(normalizePlanFile(name, 'sess-bvf1'), `projects/sess-bvf1/${name}`);
+    assert.strictEqual(normalizePlanFile(name), null);
+    assert.strictEqual(normalizePlanFile(name, ''), null);
+  }
+  // Not in the session-writable set: still refused with or without a session.
+  assert.strictEqual(normalizePlanFile('package-lock.json', 'sess-bvf1'), null);
+  assert.strictEqual(normalizePlanFile('server.ts', 'sess-bvf1'), null);
+  assert.strictEqual(normalizePlanFile('projects/package.json', 'sess-bvf1'), null);
+});
+
+await check('BVF-1: live PARTS entry survives splitPlanIntoParts with all 8 files, union part empty', () => {
+  const parts = splitPlanIntoParts(LIVE_SCAFFOLD_PLAN, 4, 'sess-bvf1');
+  assert.ok(parts);
+  assert.strictEqual(parts.length, 2, `no union part expected, got ${JSON.stringify(parts.map((p) => p.title))}`);
+  const scaffold = parts[0];
+  assert.strictEqual(scaffold.files.length, 8, `scaffold part must keep all 8 files, got ${JSON.stringify(scaffold.files)}`);
+  for (const name of ['package.json', 'vite.config.ts', 'tsconfig.json']) {
+    assert.ok(scaffold.files.includes(`projects/sess-bvf1/${name}`), `missing session-target ${name} in ${JSON.stringify(scaffold.files)}`);
+  }
+  for (const name of ['index.html', 'src/index.css', 'src/main.tsx', 'src/types/index.ts', 'src/data/mockData.ts']) {
+    assert.ok(scaffold.files.includes(name), `missing ${name} in ${JSON.stringify(scaffold.files)}`);
+  }
+  // No session: the three bare scaffold names are still dropped.
+  const noSession = splitPlanIntoParts(LIVE_SCAFFOLD_PLAN, 4);
+  assert.ok(noSession);
+  assert.strictEqual(noSession[0].files.length, 5, `no-session scaffold part must keep only 5 files, got ${JSON.stringify(noSession[0].files)}`);
+  assert.ok(!noSession.flatMap((p) => p.files).some((f) => f.includes('package.json') || f.includes('vite.config') || f.includes('tsconfig')));
+});
+
+await check('BVF-1: parsePlanParts / extractPlanFiles / buildPlanFiles thread the session id', () => {
+  const entries = parsePlanParts(LIVE_SCAFFOLD_PLAN, 'sess-bvf1');
+  assert.strictEqual(entries.length, 2);
+  assert.strictEqual(entries[0].files.length, 8);
+  assert.ok(entries[0].files.includes('projects/sess-bvf1/package.json'));
+  const noSessionEntries = parsePlanParts(LIVE_SCAFFOLD_PLAN);
+  assert.strictEqual(noSessionEntries[0].files.length, 5);
+  const extracted = extractPlanFiles(LIVE_SCAFFOLD_PLAN, 'sess-bvf1');
+  assert.ok(extracted.includes('projects/sess-bvf1/package.json'), `extractPlanFiles must include the session-target package.json, got ${JSON.stringify(extracted)}`);
+  assert.ok(!extractPlanFiles(LIVE_SCAFFOLD_PLAN).some((f) => f.includes('package.json')));
+  const built = buildPlanFiles('Build Swapnopur Supershop', LIVE_SCAFFOLD_PLAN, 'sess-bvf1');
+  assert.ok(built.tasksMd.includes('projects/sess-bvf1/package.json'), 'tasks.md must list the session-target package.json');
+  assert.ok(built.tasksMd.includes('projects/sess-bvf1/vite.config.ts'), 'tasks.md must list the session-target vite.config.ts');
+  assert.ok(built.sanity.ok, `sanity must not flag the session-targeted scaffold names: ${JSON.stringify(built.sanity.issues)}`);
+});
+
+await check('BVF-1 (audit probe): extractPlanFiles with a session returns bare index.html + scaffold names, and buildPlanFiles lists them under Unassigned files', () => {
+  const plan = [
+    'ARCHITECTURE: Swapnopur Supershop e-commerce, React + TypeScript + Tailwind.',
+    'FILE OPERATIONS: create package.json, vite.config.ts, tsconfig.json, index.html, src/main.tsx, src/App.tsx.',
+    'PARTS:',
+    '1. App — files: src/App.tsx, src/main.tsx',
+  ].join('\n');
+  const extracted = extractPlanFiles(plan, 'sess-bvf1u');
+  assert.deepStrictEqual(extracted, [
+    'projects/sess-bvf1u/package.json',
+    'projects/sess-bvf1u/vite.config.ts',
+    'projects/sess-bvf1u/tsconfig.json',
+    'index.html',
+    'src/main.tsx',
+    'src/App.tsx',
+  ], `extractPlanFiles must return the bare scaffold names + index.html, got ${JSON.stringify(extracted)}`);
+  assert.deepStrictEqual(extractPlanFiles(plan), ['src/main.tsx', 'src/App.tsx'], 'no session: bare names stay unextracted');
+  const built = buildPlanFiles('Build Swapnopur Supershop', plan, 'sess-bvf1u');
+  assert.ok(built.tasksMd.includes('## Unassigned files'), `tasks.md must have an Unassigned files section, got:\n${built.tasksMd}`);
+  for (const f of ['projects/sess-bvf1u/package.json', 'projects/sess-bvf1u/vite.config.ts', 'projects/sess-bvf1u/tsconfig.json', 'index.html']) {
+    assert.ok(built.tasksMd.includes(`- [ ] ${f}`), `tasks.md must list unassigned ${f}, got:\n${built.tasksMd}`);
+  }
+});
+
+// --- BVF §1 step 2: phantom miner -------------------------------------------
+await check('BVF-2: vite.config.ts in plan prose mines vite.config.ts, never a phantom config.ts', () => {
+  const plan = [
+    'ARCHITECTURE: React shop; the build uses vite.config.ts for the Vite setup.',
+    'FILE OPERATIONS: create the Vite config (vite.config.ts) and the app entry.',
+    'PARTS:',
+    '1. Pages — files: index.html',
+    '2. App — files: src/App.tsx',
+  ].join('\n');
+  const parts = splitPlanIntoParts(plan, 4, 'sess-bvf2');
+  assert.ok(parts);
+  const all = parts.flatMap((p) => p.files);
+  assert.ok(all.some((f) => f.endsWith('vite.config.ts')), `vite.config.ts must reach a part, got ${JSON.stringify(all)}`);
+  assert.ok(!all.some((f) => /(^|\/)config\.ts$/.test(f)), `phantom config.ts must never appear, got ${JSON.stringify(all)}`);
+  const union = parts.find((p) => p.title.startsWith('Scaffold & remaining files:'));
+  assert.ok(union, `union part must carry the mined vite.config.ts, got ${JSON.stringify(parts.map((p) => p.title))}`);
+  assert.deepStrictEqual(union.files, ['projects/sess-bvf2/vite.config.ts']);
 });
 
 // --- L5: foreign session paths are left as-is --------------------------------

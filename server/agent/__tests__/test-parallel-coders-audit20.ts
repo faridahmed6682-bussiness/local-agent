@@ -156,6 +156,41 @@ check('L37: package.json / package-lock.json are dropped from the plan', () => {
   assert.ok(!all.some((f) => f.includes('package-lock.json')));
 });
 
+// --- BVF §1 step 1: bare scaffold names are session-targeted -----------------
+// (The planner prompt spells them bare; with a session they map to
+// projects/<session>/…, without one the L37 drop above still applies.)
+check('BVF-1: bare package.json / vite.config.ts / tsconfig.json reach a coder part in session-target form', () => {
+  const parts = splitPlanIntoParts(
+    'PARTS:\n1. Scaffold — files: package.json, vite.config.ts, tsconfig.json, index.html, src/main.tsx, src/index.css\n2. App — files: src/App.tsx\n',
+    4, 'sess-bvf1',
+  );
+  assert.ok(parts);
+  assert.strictEqual(parts.length, 2, `no union part expected, got ${JSON.stringify(parts.map((p) => p.title))}`);
+  assert.strictEqual(parts[0].files.length, 6, `scaffold part must keep all 6 files, got ${JSON.stringify(parts[0].files)}`);
+  for (const name of ['package.json', 'vite.config.ts', 'tsconfig.json']) {
+    assert.ok(parts[0].files.includes(`projects/sess-bvf1/${name}`), `missing ${name} in ${JSON.stringify(parts[0].files)}`);
+  }
+  // Without a session the bare scaffold names are still dropped (L37 stays).
+  const noSession = splitPlanIntoParts(
+    'PARTS:\n1. Scaffold — files: package.json, vite.config.ts, tsconfig.json, index.html, src/main.tsx, src/index.css\n2. App — files: src/App.tsx\n',
+    4,
+  );
+  assert.ok(noSession);
+  assert.deepStrictEqual(noSession[0].files, ['index.html', 'src/main.tsx', 'src/index.css']);
+});
+
+// --- BVF §1 step 2: phantom miner --------------------------------------------
+check('BVF-2: mining vite.config.ts yields vite.config.ts, never a phantom config.ts', () => {
+  const parts = splitPlanIntoParts(
+    'ARCHITECTURE: React shop using vite.config.ts.\nFILE OPERATIONS: write vite.config.ts and the app.\nPARTS:\n1. Pages — files: index.html\n2. App — files: src/App.tsx\n',
+    4, 'sess-bvf2',
+  );
+  assert.ok(parts);
+  const all = parts.flatMap((p) => p.files);
+  assert.ok(all.some((f) => f.endsWith('vite.config.ts')), `vite.config.ts must be mined, got ${JSON.stringify(all)}`);
+  assert.ok(!all.some((f) => /(^|\/)config\.ts$/.test(f)), `phantom config.ts must never appear, got ${JSON.stringify(all)}`);
+});
+
 // --- H13: token cap scaling ----------------------------------------------------
 check('H13: per-part cap scales with file count, capped at 32000', () => {
   assert.strictEqual(parallelCoderMaxTokensForPart(1), 8000);

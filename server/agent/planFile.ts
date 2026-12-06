@@ -64,14 +64,25 @@ export const SITE_ASSET_EXTENSIONS = new Set([
 ]);
 
 /** Normalise a planner-mentioned path to a safe workspace-relative file,
- * or null (same rule as parallelBuild.normalizePlanFile — bare or global
- * `projects/<file>` protected names stay refused, while explicit
- * `projects/<sessionId>/package.json|tsconfig.json|vite.config.ts` pass). */
-export function normalizePlanFile(raw: string): string | null {
+ * or null (same rule as parallelBuild.normalizePlanFile — bare protected
+ * names stay refused without a session, while explicit
+ * `projects/<sessionId>/package.json|tsconfig.json|vite.config.ts` pass
+ * and bare scaffold names map to that session-target form when a
+ * session id is given). */
+export function normalizePlanFile(raw: string, sessionId?: string | null): string | null {
   const f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
   if (!f || f.includes('..')) return null;
-  if (isProtectedWorkspaceFile(f)) return null;
   const base = (f.split('/').pop() || '').toLowerCase();
+  // Session-aware (BVF §1 step 1): a bare scaffold name (package.json /
+  // tsconfig.json / vite.config.ts) is a session-targeted file when a
+  // session id is available — the planner prompt spells them bare, so
+  // refusing them here dropped all three before any coder saw them.
+  // Without a session the repo-root protection is unchanged (refused).
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safe && !f.includes('/') && SESSION_WRITABLE_CONFIG_FILES.has(base)) {
+    return `projects/${safe}/${base}`;
+  }
+  if (isProtectedWorkspaceFile(f)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
@@ -81,13 +92,21 @@ export function normalizePlanFile(raw: string): string | null {
 }
 
 /** Every file path the plan names (normalised, deduped, in plan order). */
-export function extractPlanFiles(planText: string): string[] {
+export function extractPlanFiles(planText: string, sessionId?: string | null): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
-  const re = /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  // With a session, bare scaffold names (package.json / tsconfig.json /
+  // vite.config.ts) and bare index.html are session-targeted files too —
+  // match them alongside the projects//src/-prefixed paths so tasks.md
+  // lists them (BVF §1: the prefixed-only regex never matched bare
+  // names, so index.html and the scaffold files were missing from
+  // tasks.md's unassigned-files section).
+  const re = sessionId
+    ? /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json)|package\.json|tsconfig\.json|vite\.config\.ts|index\.html)\b/g
+    : /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(planText || ''))) {
-    const f = normalizePlanFile(m[1]);
+    const f = normalizePlanFile(m[1], sessionId);
     if (f && !seen.has(f)) { seen.add(f); found.push(f); }
   }
   return found;
@@ -105,12 +124,12 @@ export interface PlanSanity {
  * protected repo files). Warn-only: a failing check never blocks the
  * build — the reviewer + verify gates stay the enforcement.
  */
-export function sanityCheckPlan(planText: string): PlanSanity {
+export function sanityCheckPlan(planText: string, sessionId?: string | null): PlanSanity {
   const issues: string[] = [];
   const text = planText || '';
   if (!/ARCHITECTURE:/i.test(text)) issues.push('plan has no ARCHITECTURE section');
   if (!/FILE OPERATIONS:/i.test(text)) issues.push('plan has no FILE OPERATIONS section');
-  const files = extractPlanFiles(text);
+  const files = extractPlanFiles(text, sessionId);
   if (files.length === 0) issues.push('plan names no files to create or edit');
   // Path-like tokens that FAILED normalisation (absolute paths, traversal,
   // protected files, or directory paths outside projects/ + src/) — likely
@@ -122,9 +141,11 @@ export function sanityCheckPlan(planText: string): PlanSanity {
   let tm: RegExpExecArray | null;
   while ((tm = tokenRe.exec(text))) {
     const raw = tm[1];
-    if (raw.startsWith('/') || raw.includes('..') || isProtectedWorkspaceFile(raw)) {
+    // A bare scaffold name is safe (session-targeted) when a session id
+    // is available — only flag it as protected when there is no session.
+    if (raw.startsWith('/') || raw.includes('..') || (isProtectedWorkspaceFile(raw) && !normalizePlanFile(raw, sessionId))) {
       if (!bad.includes(raw)) bad.push(raw);
-    } else if (raw.includes('/') && !normalizePlanFile(raw)) {
+    } else if (raw.includes('/') && !normalizePlanFile(raw, sessionId)) {
       if (!bad.includes(raw)) bad.push(raw);
     }
   }
@@ -148,7 +169,7 @@ export interface PlanPartEntry {
 
 /** Parse the plan's PARTS: section into entries (empty when the plan has
  * none / "PARTS: none"). */
-export function parsePlanParts(planText: string): PlanPartEntry[] {
+export function parsePlanParts(planText: string, sessionId?: string | null): PlanPartEntry[] {
   const text = planText || '';
   const partsIdx = text.search(/^PARTS:\s*$/im);
   if (partsIdx < 0) return [];
@@ -158,7 +179,7 @@ export function parsePlanParts(planText: string): PlanPartEntry[] {
     if (/^\s*none\s*$/i.test(line)) return [];
     const m = line.match(/^\s*\d+[.)]\s*(.+?)\s*[—–-]\s*files:\s*(.+)$/i);
     if (!m) continue;
-    const files = m[2].split(',').map(normalizePlanFile).filter((x): x is string => !!x);
+    const files = m[2].split(',').map((t) => normalizePlanFile(t, sessionId)).filter((x): x is string => !!x);
     if (files.length) entries.push({ title: m[1].trim().slice(0, 80), files });
   }
   return entries;
@@ -177,10 +198,10 @@ export interface PlanFiles {
  * function); tasks.md is the spec-kit-style checklist the reviewer /
  * tester check off against the plan instead of re-reading code.
  */
-export function buildPlanFiles(task: string, planText: string): PlanFiles {
-  const sanity = sanityCheckPlan(planText);
-  const files = extractPlanFiles(planText);
-  const parts = parsePlanParts(planText);
+export function buildPlanFiles(task: string, planText: string, sessionId?: string | null): PlanFiles {
+  const sanity = sanityCheckPlan(planText, sessionId);
+  const files = extractPlanFiles(planText, sessionId);
+  const parts = parsePlanParts(planText, sessionId);
   const planMd = [
     '# Plan',
     '',
@@ -307,7 +328,7 @@ export async function persistPlanFiles(
   try {
     const dir = path.resolve(process.cwd(), 'projects', safe);
     await fs.mkdir(dir, { recursive: true });
-    const built = buildPlanFiles(task, planText);
+    const built = buildPlanFiles(task, planText, safe);
     const planPath = path.join(dir, 'PLAN.md');
     const tasksPath = path.join(dir, 'tasks.md');
     await fs.writeFile(planPath, built.planMd, 'utf-8');

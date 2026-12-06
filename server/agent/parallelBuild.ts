@@ -42,7 +42,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
-import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS } from './planFile.ts';
+import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS, SESSION_WRITABLE_CONFIG_FILES } from './planFile.ts';
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
@@ -244,13 +244,22 @@ function sessionTargetKey(f: string, sessionId?: string): string {
  * sessionTargetFile then passed through untouched, so pages landed in the
  * GLOBAL projects/ dir. The bare form lets sessionTargetFile place the
  * file under projects/<session>/ instead. */
-function normalizePlanFile(raw: string): string | null {
+function normalizePlanFile(raw: string, sessionId?: string | null): string | null {
   const f0 = normalizeCoderPath(raw);
   if (!f0 || f0.includes('..')) return null;
   let f = f0;
   const prefix = /^(projects|src)\//i.exec(f);
   if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
   const base = (f.split('/').pop() || '').toLowerCase();
+  // Session-aware (BVF §1 step 1): a bare scaffold name (package.json /
+  // tsconfig.json / vite.config.ts) is a session-targeted file when a
+  // session id is available — the planner prompt spells them bare, so
+  // refusing them here dropped all three before any coder saw them.
+  // Without a session the repo-root protection is unchanged (refused).
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safe && !f.includes('/') && SESSION_WRITABLE_CONFIG_FILES.has(base)) {
+    return `projects/${safe}/${base}`;
+  }
   // Session-aware: projects/<session>/package.json (and tsconfig.json /
   // vite.config.ts) pass; bare, repo-root and global projects/<file>
   // protected names stay refused.
@@ -278,7 +287,7 @@ function parsePartFileList(raw: string, sessionId?: string): string[] {
     tok = tok.replace(/[.,;)]+$/, '').replace(/^\(+/, '').trim();
     tok = tok.replace(/^['"`]+|['"`]+$/g, '').trim();
     if (!tok || /\s/.test(tok)) continue;
-    const f = normalizePlanFile(tok);
+    const f = normalizePlanFile(tok, sessionId);
     if (!f) continue;
     const key = sessionTargetKey(f, sessionId);
     if (seen.has(key)) continue;
@@ -324,7 +333,7 @@ function minePlanFiles(planText: string, sessionId?: string): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
   const collect = (raw: string): void => {
-    const f = normalizePlanFile(raw);
+    const f = normalizePlanFile(raw, sessionId);
     if (!f) return;
     const key = sessionTargetKey(f, sessionId);
     if (seen.has(key)) return;
@@ -333,16 +342,22 @@ function minePlanFiles(planText: string, sessionId?: string): string[] {
   };
   // M30: widen the extension set (.svg, .xml, .webmanifest, .md, …) and
   // also match BARE site-asset names (shop.js, posts.json) with no
-  // projects//src/ prefix.
+  // projects//src/ prefix. The bare name class allows dots so a dotted
+  // scaffold name (vite.config.ts) matches whole instead of matching
+  // only its tail.
   const exts = [...SITE_ASSET_EXTENSIONS].join('|');
   const prefixedRe = new RegExp(`\\b((?:projects\\/|src\\/)[A-Za-z0-9_.\\-/]+\\.(?:${exts}))\\b`, 'g');
-  const bareRe = new RegExp(`\\b([A-Za-z0-9_-]+\\.(?:${exts}))\\b`, 'g');
+  const bareRe = new RegExp(`\\b([A-Za-z0-9_.-]+\\.(?:${exts}))\\b`, 'g');
   let m: RegExpExecArray | null;
   while ((m = prefixedRe.exec(planText))) collect(m[1]);
   // Bare names must not be the tail of a longer path (Card.tsx inside
-  // src/components/Card.tsx is the same file, not a second one).
+  // src/components/Card.tsx is the same file, not a second one) — and
+  // BVF §1 step 2: must not be the tail of a dotted name either
+  // (config.ts inside vite.config.ts is the same file, not a phantom
+  // second one — the live session gained a bogus config.ts this way).
   while ((m = bareRe.exec(planText))) {
-    if (m.index > 0 && planText[m.index - 1] === '/') continue;
+    const prev = m.index > 0 ? planText[m.index - 1] : '';
+    if (prev === '/' || prev === '.' || /[A-Za-z0-9_-]/.test(prev)) continue;
     collect(m[1]);
   }
   return found;
