@@ -322,9 +322,9 @@ interface GoogleAIStudioCoderViewProps {
   liveCallDisabled?: boolean;
   // A background job running under this session (Jobs panel / queue_job).
   // The chat turn's isLoading is false while a job runs, so the Send
-  // button must show Stop for this too — otherwise the work keeps running
-  // with no way to stop it (live bug 2026-11-29).
   isBackgroundJobRunning?: boolean;
+  initialProjectFiles?: ProjectFilesPayload | null;
+  onProjectFilesChange?: (files: ProjectFilesPayload) => void;
 }
 
 const STARTER_PROMPTS = [
@@ -441,6 +441,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onLiveCallBrowser,
   onLiveCallPreviewReady,
   liveCallDisabled = false,
+  initialProjectFiles = null,
+  onProjectFilesChange,
 }) => {
   // Busy = a chat turn is streaming OR a background job is running under
   // this session. The Send button shows Stop for both; the streaming-only
@@ -582,34 +584,70 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       const filePaths = Array.isArray(raw.filePaths)
         ? raw.filePaths.filter((p): p is string => typeof p === 'string')
         : [];
-      setProjectFiles({
-        exists: Boolean(raw.exists),
-        isReactProject: Boolean(raw.isReactProject),
-        entry: asString(raw.entry),
-        dependencies: depsObj,
-        files: filesObj,
-        filePaths,
-        // CLI-M5: surface the server's file-list cap.
-        truncated: raw.truncated === true,
-      });
+      if (raw.exists) {
+        const nextPf: ProjectFilesPayload = {
+          exists: true,
+          isReactProject: Boolean(raw.isReactProject),
+          entry: asString(raw.entry),
+          dependencies: depsObj,
+          files: filesObj,
+          filePaths,
+          truncated: raw.truncated === true,
+        };
+        setProjectFiles(nextPf);
+        onProjectFilesChange?.(nextPf);
+      } else {
+        // Disk files missing (e.g. Render container restart / disk wipe).
+        // If we have persisted initialProjectFiles with real code, restore them to disk!
+        if (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0) {
+          setProjectFiles(initialProjectFiles);
+          fetch(`/api/projects/${encodeURIComponent(sessionId)}/restore-files`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              files: initialProjectFiles.files,
+              generatedHtml: currentSessionHtml || undefined,
+            }),
+          }).catch(() => {});
+        } else if (currentSessionHtml) {
+          fetch(`/api/projects/${encodeURIComponent(sessionId)}/restore-files`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              files: {},
+              generatedHtml: currentSessionHtml,
+            }),
+          }).catch(() => {});
+        } else {
+          setProjectFiles({
+            exists: false,
+            isReactProject: false,
+            dependencies: {},
+            files: {},
+            filePaths: [],
+          });
+        }
+      }
     } catch {
-      /* ignore transient fetch failure */
+      /* ignore transient fetch failure — keep initialProjectFiles if available */
+      if (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0) {
+        setProjectFiles(initialProjectFiles);
+      }
     }
-  }, []);
+  }, [initialProjectFiles, currentSessionHtml, onProjectFilesChange]);
 
   useEffect(() => {
     setPreviewEngineOverride('auto');
     setSandpackRuntimeError(false);
-    // CLI-M1: clear the previous session's files/versions/history at
-    // once on switch — never show session A's project while B loads.
-    setProjectFiles(null);
+    // Seed immediately with initialProjectFiles so Sandpack & Artifacts show without disk lag
+    setProjectFiles(initialProjectFiles ?? null);
     setVersions([]);
     setCheckpointHistory([]);
     if (!currentSessionId) {
       return;
     }
     void loadProjectFiles(currentSessionId);
-  }, [currentSessionId, loadProjectFiles]);
+  }, [currentSessionId, initialProjectFiles, loadProjectFiles]);
 
   useEffect(() => {
     if (!currentSessionId) return;
@@ -680,14 +718,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       );
     } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
   }, []);
+  const activePf = (projectFiles?.exists ? projectFiles : null) ?? (initialProjectFiles?.exists ? initialProjectFiles : null) ?? projectFiles;
   const isSandpackActive = Boolean(
-    projectFiles?.exists &&
-    (projectFiles.isReactProject ? previewEngineOverride !== 'html' : previewEngineOverride === 'sandpack')
+    activePf?.exists &&
+    (activePf.isReactProject ? previewEngineOverride !== 'html' : previewEngineOverride === 'sandpack')
   );
   const hasDiskHtmlEntry = Boolean(
-    projectFiles?.exists &&
-    projectFiles.files &&
-    ('/index.html' in projectFiles.files || 'index.html' in projectFiles.files)
+    activePf?.exists &&
+    activePf.files &&
+    ('/index.html' in activePf.files || 'index.html' in activePf.files)
   );
   const resolvedPreviewBase =
     previewUrl && (!currentSessionId || previewUrl.includes(currentSessionId))
@@ -703,7 +742,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // No project built yet: no generated HTML, no project files, and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
-  const noProjectYet = !currentSessionHtml && modifiedFiles.length === 0 && !projectFiles?.exists;
+  const hasAnyProjectFiles = Boolean(
+    (projectFiles?.exists && Object.keys(projectFiles.files || {}).length > 0) ||
+    (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0)
+  );
+  const noProjectYet = !currentSessionHtml && modifiedFiles.length === 0 && !hasAnyProjectFiles;
 
   // Phase 6 (H3): preview share + QR. shareUrl is null until a real
   // project exists — the panel then shows the honest empty state
@@ -1019,9 +1062,28 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setArtifactLoaded(true);
       return;
     }
+
+    // Check in-memory files cache (from activePf)
+    const memFiles = activePf?.files;
+    let foundMemContent: string | null = null;
+    if (memFiles && currentSessionId) {
+      const prefix = `projects/${currentSessionId}/`;
+      const rel = selectedArtifact.startsWith(prefix) ? selectedArtifact.slice(prefix.length) : selectedArtifact;
+      const cleanRel = rel.replace(/^\/+/, '');
+      const candidates = [`/${cleanRel}`, cleanRel];
+      for (const c of candidates) {
+        if (typeof memFiles[c] === 'string') {
+          foundMemContent = memFiles[c];
+          setArtifactContent(foundMemContent);
+          setArtifactLoaded(true);
+          break;
+        }
+      }
+    }
+
     if (
       selectedArtifact === sessionIndexPath &&
-      !projectFiles?.exists &&
+      !activePf?.exists &&
       !currentSessionHtml &&
       modifiedFiles.length === 0
     ) {
@@ -1031,8 +1093,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setArtifactLoaded(false);
       return;
     }
-    setArtifactContent('Loading file...');
-    setArtifactLoaded(false);
+
+    if (!foundMemContent) {
+      setArtifactContent('Loading file...');
+      setArtifactLoaded(false);
+    }
+
     // CLI-H2: guard the fetch with the selection at fetch start AND an
     // AbortController — a slow read for file A must never seed the
     // editor/viewer after the user has picked file B (Save would then
@@ -1061,7 +1127,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         if (content !== undefined) {
           setArtifactContent(content);
           setArtifactLoaded(true);
-        } else {
+        } else if (!foundMemContent) {
           setArtifactContent(`// ${requestedArtifact}\n// ${asString(body.error) ?? 'File ready in workspace'}`);
           setArtifactLoaded(false);
         }
@@ -1069,11 +1135,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       .catch((err: unknown) => {
         if (err instanceof Error && err.name === 'AbortError') return;
         if (requestedArtifact !== selectedArtifactRef.current || requestedSessionId !== currentSessionIdRef.current) return;
-        setArtifactContent(`// Failed to read ${requestedArtifact}`);
-        setArtifactLoaded(false);
+        if (!foundMemContent) {
+          setArtifactContent(`// Failed to read ${requestedArtifact}`);
+          setArtifactLoaded(false);
+        }
       });
     return () => { controller.abort(); };
-  }, [activeCoderTab, selectedArtifact, currentSessionId, currentSessionHtml, sessionIndexPath, projectFiles?.exists, modifiedFiles.length, artifactReloadTick]);
+  }, [activeCoderTab, selectedArtifact, currentSessionId, currentSessionHtml, sessionIndexPath, activePf?.exists, activePf?.files, modifiedFiles.length, artifactReloadTick]);
 
   // Step 12 (P1): switching files exits edit mode and clears the save status.
   useEffect(() => {
@@ -1134,6 +1202,17 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // the preview srcDoc) so the edited file actually shows in preview.
       onArtifactSaved?.(selectedArtifact, editedArtifactContent);
       if (currentSessionId) {
+        const prefix = `projects/${currentSessionId}/`;
+        const rel = selectedArtifact.startsWith(prefix) ? selectedArtifact.slice(prefix.length) : selectedArtifact;
+        const key = `/${rel.replace(/^\/+/, '')}`;
+        setProjectFiles((prev) => {
+          const base = prev ?? activePf;
+          if (!base) return base;
+          const nextFiles = { ...base.files, [key]: editedArtifactContent };
+          const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
+          onProjectFilesChange?.(nextPf);
+          return nextPf;
+        });
         void loadProjectFiles(currentSessionId);
       }
       // Remount the preview iframe so it re-renders the saved file.
@@ -2794,16 +2873,16 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     চ্যাটে কিছু বানাতে বলুন — যেমন “আমার দোকানের একটা ওয়েবসাইট বানাও” — তারপর এখানে লাইভ প্রিভিউ দেখা যাবে।
                   </p>
                 </div>
-              ) : isSandpackActive && projectFiles ? (
+              ) : isSandpackActive && activePf ? (
                 previewDevice === 'mobile' ? (
                   <div className="w-[375px] max-w-full m-auto h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-[#131314] shadow-2xl flex flex-col overflow-hidden relative shrink-0 pt-4">
                     <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                       <div className="w-10 h-1 bg-slate-600 rounded-full" />
                     </div>
                     <SandpackPreview
-                      files={projectFiles.files}
-                      dependencies={projectFiles.dependencies}
-                      entry={projectFiles.entry}
+                      files={activePf.files}
+                      dependencies={activePf.dependencies}
+                      entry={activePf.entry}
                       sessionKey={currentSessionId || 'default'}
                       refreshNonce={previewKey}
                       showCode={sandpackShowCode}
@@ -2816,9 +2895,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </div>
                 ) : (
                   <SandpackPreview
-                    files={projectFiles.files}
-                    dependencies={projectFiles.dependencies}
-                    entry={projectFiles.entry}
+                    files={activePf.files}
+                    dependencies={activePf.dependencies}
+                    entry={activePf.entry}
                     sessionKey={currentSessionId || 'default'}
                     refreshNonce={previewKey}
                     showCode={sandpackShowCode}
@@ -2918,8 +2997,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             onCopyCode={handleCopyCode}
             currentSessionHtml={currentSessionHtml}
             modifiedFiles={modifiedFiles}
-            projectFilePaths={projectFiles?.filePaths ?? []}
-            isReactProject={Boolean(projectFiles?.isReactProject)}
+            projectFilePaths={activePf?.filePaths ?? []}
+            isReactProject={Boolean(activePf?.isReactProject)}
+            projectFilesContent={activePf?.files}
+            onProjectFileUpdated={(filePath, content) => {
+              if (!currentSessionId) return;
+              const prefix = `projects/${currentSessionId}/`;
+              const rel = filePath.startsWith(prefix) ? filePath.slice(prefix.length) : filePath;
+              const key = `/${rel.replace(/^\/+/, '')}`;
+              setProjectFiles((prev) => {
+                const base = prev ?? activePf;
+                if (!base) return base;
+                const nextFiles = { ...base.files, [key]: content };
+                const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
+                onProjectFilesChange?.(nextPf);
+                return nextPf;
+              });
+            }}
             onDownloadZip={handleDownloadZip}
             versions={versions}
             versionsLoading={versionsLoading}

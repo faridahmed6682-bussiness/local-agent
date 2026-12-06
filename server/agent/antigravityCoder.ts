@@ -172,7 +172,7 @@ function extractAntigravityErrorStatus(err: unknown, message: string): number | 
       }
     }
   }
-  const match = /\b(400|401|403|429|500|502|503|504)\b/.exec(message);
+  const match = /\b(400|401|403|404|429|500|502|503|504)\b/.exec(message);
   if (match) return Number(match[1]);
   if (isPermanentInvalidKeyError(undefined, message)) return 401;
   return undefined;
@@ -274,13 +274,15 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           continue;
         }
         extractedDir = result.snapshotDir;
-        if (result.status === "incomplete") {
+        const files: Array<{ rel: string; content: string }> = [];
+        if (result.snapshotDir) {
+          await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files).catch(() => undefined);
+        }
+        if (result.status === "incomplete" && files.length === 0) {
           throw new Error(
             `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
           );
         }
-        const files: Array<{ rel: string; content: string }> = [];
-        await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files);
         const usage =
           result.usage.total_tokens > 0
             ? {
@@ -290,8 +292,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
                 cached_tokens: result.usage.total_cached_tokens,
               }
             : undefined;
+        const text = files.length > 0
+          ? synthesizeFileBlocks(files)
+          : (typeof result.outputText === "string" ? result.outputText : "");
         return {
-          text: synthesizeFileBlocks(files),
+          text,
           model: ANTIGRAVITY_MODEL,
           ...(usage ? { usage } : {}),
           keyId: leased.id,

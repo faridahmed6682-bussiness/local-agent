@@ -116,6 +116,117 @@ function extractPackageRoot(specifier: string): string {
   return idx === -1 ? specifier : specifier.slice(0, idx);
 }
 
+interface TsPathConfig {
+  baseUrlRel: string; // posix relative to projectDir ('.' for project root)
+  paths: Record<string, string[]>;
+}
+
+const VIRTUAL_ASSET_EXT_RE = /\.(?:css|scss|sass|less|styl|svg|png|jpg|jpeg|webp|gif|ico|avif|woff2?|ttf|eot|json)(?:[?#].*)?$/i;
+
+function isStaticAssetOrStyleSpecifier(specifier: string): boolean {
+  return VIRTUAL_ASSET_EXT_RE.test(specifier.trim());
+}
+
+function normalizePosixSubpath(rel: string): string {
+  const norm = path.posix.normalize(rel.replace(/\\/g, '/'));
+  return norm === '.' ? '.' : norm.replace(/^\/+/, '');
+}
+
+function readMergedTsConfigJson(projectDir: string): {
+  compilerOptions: Record<string, unknown>;
+  extraTsConfigFiles: string[];
+} {
+  const tsconfigPath = path.join(projectDir, 'tsconfig.json');
+  const empty = { compilerOptions: {} as Record<string, unknown>, extraTsConfigFiles: [] as string[] };
+  if (!fsSync.existsSync(tsconfigPath)) return empty;
+  try {
+    const raw = fsSync.readFileSync(tsconfigPath, 'utf-8');
+    const parsed = ts.parseConfigFileTextToJson(tsconfigPath, raw);
+    if (parsed.error || !isRecord(parsed.config)) return empty;
+    const baseCompilerOpts = isRecord(parsed.config.compilerOptions)
+      ? { ...parsed.config.compilerOptions }
+      : {};
+    const extraTsConfigFiles: string[] = [];
+    // Vite 5/6 templates split compilerOptions (paths, baseUrl, jsx) into tsconfig.app.json via references.
+    if (Array.isArray(parsed.config.references)) {
+      for (const ref of parsed.config.references) {
+        if (!isRecord(ref) || typeof ref.path !== 'string') continue;
+        const refRel = ref.path.trim();
+        if (!refRel) continue;
+        const candidate = fsSync.existsSync(path.join(projectDir, refRel))
+          ? path.join(projectDir, refRel)
+          : path.join(projectDir, refRel, 'tsconfig.json');
+        if (!isPathInside(projectDir, candidate)) continue;
+        try {
+          if (!fsSync.statSync(candidate).isFile()) continue;
+          const refRaw = fsSync.readFileSync(candidate, 'utf-8');
+          const refParsed = ts.parseConfigFileTextToJson(candidate, refRaw);
+          if (!refParsed.error && isRecord(refParsed.config) && isRecord(refParsed.config.compilerOptions)) {
+            extraTsConfigFiles.push(toPosix(path.relative(projectDir, candidate)));
+            Object.assign(baseCompilerOpts, refParsed.config.compilerOptions, baseCompilerOpts);
+            if (!baseCompilerOpts.paths && isRecord(refParsed.config.compilerOptions.paths)) {
+              baseCompilerOpts.paths = refParsed.config.compilerOptions.paths;
+            }
+            if (!baseCompilerOpts.baseUrl && typeof refParsed.config.compilerOptions.baseUrl === 'string') {
+              baseCompilerOpts.baseUrl = refParsed.config.compilerOptions.baseUrl;
+            }
+          }
+        } catch {
+          // Ignore malformed referenced config
+        }
+      }
+    }
+    return { compilerOptions: baseCompilerOpts, extraTsConfigFiles };
+  } catch {
+    return empty;
+  }
+}
+
+function isPathInside(baseDir: string, targetPath: string): boolean {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function readTsPathConfig(projectDir: string): TsPathConfig {
+  const { compilerOptions } = readMergedTsConfigJson(projectDir);
+  const rawBaseUrl = typeof compilerOptions.baseUrl === 'string' ? compilerOptions.baseUrl.trim() : '.';
+  const baseUrlRel = normalizePosixSubpath(rawBaseUrl || '.');
+  const paths: Record<string, string[]> = {};
+  if (isRecord(compilerOptions.paths)) {
+    for (const [pattern, targets] of Object.entries(compilerOptions.paths)) {
+      if (Array.isArray(targets)) {
+        const list = targets.filter((t): t is string => typeof t === 'string' && t.trim().length > 0);
+        if (list.length > 0) paths[pattern] = list;
+      }
+    }
+  }
+  return { baseUrlRel, paths };
+}
+
+function resolveCandidateInSet(joined: string, allRelFilesSet: Set<string>): string | null {
+  const cleaned = joined.replace(/^\/+/, '');
+  if (!cleaned || cleaned.startsWith('..')) return null;
+
+  if (allRelFilesSet.has(cleaned)) return cleaned;
+
+  // TypeScript ESM convention: import './foo.js' -> './foo.ts' / './foo.tsx'
+  if (cleaned.endsWith('.js') || cleaned.endsWith('.jsx')) {
+    const stem = cleaned.replace(/\.(?:js|jsx)$/i, '');
+    for (const ext of ['.ts', '.tsx', '.js', '.jsx']) {
+      if (allRelFilesSet.has(stem + ext)) return stem + ext;
+    }
+  }
+
+  for (const ext of RESOLVE_EXTENSIONS) {
+    if (allRelFilesSet.has(cleaned + ext)) return cleaned + ext;
+  }
+  for (const idxExt of ['.tsx', '.ts', '.jsx', '.js']) {
+    const candidate = path.posix.join(cleaned, `index${idxExt}`);
+    if (allRelFilesSet.has(candidate)) return candidate;
+  }
+  return null;
+}
+
 function resolveRelativeTarget(
   fromRelPosix: string,
   specifier: string,
@@ -125,25 +236,75 @@ function resolveRelativeTarget(
   const cleanSpec = specifier.split('?')[0].split('#')[0];
   const joined = path.posix.normalize(fromDir === '.' ? cleanSpec : path.posix.join(fromDir, cleanSpec));
   if (joined.startsWith('..')) return null;
+  return resolveCandidateInSet(joined, allRelFilesSet);
+}
 
-  if (allRelFilesSet.has(joined)) return joined;
+function matchesTsPathPattern(
+  specifier: string,
+  pattern: string,
+): { matched: true; wildcard: string } | { matched: false } {
+  const starIdx = pattern.indexOf('*');
+  if (starIdx === -1) {
+    return specifier === pattern ? { matched: true, wildcard: '' } : { matched: false };
+  }
+  const prefix = pattern.slice(0, starIdx);
+  const suffix = pattern.slice(starIdx + 1);
+  if (specifier.length < prefix.length + suffix.length) return { matched: false };
+  if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) return { matched: false };
+  return {
+    matched: true,
+    wildcard: specifier.slice(prefix.length, specifier.length - suffix.length),
+  };
+}
 
-  // TypeScript ESM convention: import './foo.js' -> './foo.ts' / './foo.tsx'
-  if (joined.endsWith('.js') || joined.endsWith('.jsx')) {
-    const stem = joined.replace(/\.(?:js|jsx)$/i, '');
-    for (const ext of ['.ts', '.tsx', '.js', '.jsx']) {
-      if (allRelFilesSet.has(stem + ext)) return stem + ext;
+/**
+ * Checks whether a non-relative import matches a configured tsconfig path alias
+ * (or conventional `@/` / `~/` local alias) and resolves it inside `allRelFilesSet`.
+ */
+function resolveLocalAliasTarget(
+  specifier: string,
+  tsPaths: TsPathConfig,
+  allRelFilesSet: Set<string>,
+): { isAlias: boolean; resolved: string | null } {
+  const cleanSpec = specifier.split('?')[0].split('#')[0];
+  // Check explicit tsconfig paths patterns (longest prefix first)
+  const patterns = Object.keys(tsPaths.paths).sort((a, b) => b.length - a.length);
+  for (const pattern of patterns) {
+    const match = matchesTsPathPattern(cleanSpec, pattern);
+    if (!match.matched) continue;
+    for (const targetPattern of tsPaths.paths[pattern]) {
+      const substituted = targetPattern.replace('*', match.wildcard).replace(/^\.\//, '');
+      const joined = tsPaths.baseUrlRel === '.'
+        ? path.posix.normalize(substituted)
+        : path.posix.normalize(path.posix.join(tsPaths.baseUrlRel, substituted));
+      if (!joined.startsWith('..')) {
+        const resolved = resolveCandidateInSet(joined, allRelFilesSet);
+        if (resolved) return { isAlias: true, resolved };
+      }
+    }
+    return { isAlias: true, resolved: null };
+  }
+
+  // Conventional Vite/TS `@/` or `~/` local alias (never a valid npm package)
+  if (cleanSpec.startsWith('@/') || cleanSpec.startsWith('~/')) {
+    const sub = cleanSpec.slice(2);
+    for (const baseCandidate of [`src/${sub}`, sub]) {
+      const resolved = resolveCandidateInSet(path.posix.normalize(baseCandidate), allRelFilesSet);
+      if (resolved) return { isAlias: true, resolved };
+    }
+    return { isAlias: true, resolved: null };
+  }
+
+  // Direct baseUrl-relative module (e.g. `components/Button` when baseUrl is `src` or `.`)
+  if (tsPaths.baseUrlRel && tsPaths.baseUrlRel !== '.') {
+    const joined = path.posix.normalize(path.posix.join(tsPaths.baseUrlRel, cleanSpec));
+    if (!joined.startsWith('..')) {
+      const resolved = resolveCandidateInSet(joined, allRelFilesSet);
+      if (resolved) return { isAlias: true, resolved };
     }
   }
 
-  for (const ext of RESOLVE_EXTENSIONS) {
-    if (allRelFilesSet.has(joined + ext)) return joined + ext;
-  }
-  for (const idxExt of ['.tsx', '.ts', '.jsx', '.js']) {
-    const candidate = path.posix.join(joined, `index${idxExt}`);
-    if (allRelFilesSet.has(candidate)) return candidate;
-  }
-  return null;
+  return { isAlias: false, resolved: null };
 }
 
 function parseExportsAndImports(relPosix: string, code: string): { exports: ExportSummary; imports: ImportEntry[] } {
@@ -307,6 +468,88 @@ function readDeclaredPackages(pkgRaw: string): { hasPkgJson: boolean; declared: 
   }
 }
 
+const VIRTUAL_VITE_AMBIENT_DTS = `
+interface ImportMetaEnv {
+  readonly BASE_URL: string;
+  readonly MODE: string;
+  readonly DEV: boolean;
+  readonly PROD: boolean;
+  readonly SSR: boolean;
+  readonly [key: string]: string | boolean | undefined;
+}
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+declare module '*.css' {
+  const classes: Record<string, string>;
+  export default classes;
+}
+declare module '*.scss' {
+  const classes: Record<string, string>;
+  export default classes;
+}
+declare module '*.sass' {
+  const classes: Record<string, string>;
+  export default classes;
+}
+declare module '*.less' {
+  const classes: Record<string, string>;
+  export default classes;
+}
+declare module '*.styl' {
+  const classes: Record<string, string>;
+  export default classes;
+}
+declare module '*.svg' {
+  const src: string;
+  export default src;
+}
+declare module '*.png' {
+  const src: string;
+  export default src;
+}
+declare module '*.jpg' {
+  const src: string;
+  export default src;
+}
+declare module '*.jpeg' {
+  const src: string;
+  export default src;
+}
+declare module '*.webp' {
+  const src: string;
+  export default src;
+}
+declare module '*.gif' {
+  const src: string;
+  export default src;
+}
+declare module '*.ico' {
+  const src: string;
+  export default src;
+}
+declare module '*.avif' {
+  const src: string;
+  export default src;
+}
+declare module '*.woff' {
+  const src: string;
+  export default src;
+}
+declare module '*.woff2' {
+  const src: string;
+  export default src;
+}
+declare module '*.ttf' {
+  const src: string;
+  export default src;
+}
+declare module '*.eot' {
+  const src: string;
+  export default src;
+}
+`;
+
 function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
   const defaults: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2022,
@@ -325,23 +568,22 @@ function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
     lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
   };
 
-  const tsconfigPath = path.join(projectDir, 'tsconfig.json');
   try {
-    if (!fsSync.existsSync(tsconfigPath)) return defaults;
-    const raw = fsSync.readFileSync(tsconfigPath, 'utf-8');
-    const parsed = ts.parseConfigFileTextToJson(tsconfigPath, raw);
-    if (parsed.error || !isRecord(parsed.config)) return defaults;
-    const converted = ts.convertCompilerOptionsFromJson(
-      isRecord(parsed.config.compilerOptions) ? parsed.config.compilerOptions : {},
-      projectDir,
-    );
+    const { compilerOptions: rawOpts } = readMergedTsConfigJson(projectDir);
+    if (Object.keys(rawOpts).length === 0) return defaults;
+    const converted = ts.convertCompilerOptionsFromJson(rawOpts, projectDir);
     if (converted.errors.length > 0) return defaults;
-    return {
+    const merged: ts.CompilerOptions = {
       ...defaults,
       ...converted.options,
       noEmit: true,
       skipLibCheck: true,
     };
+    // Avoid failing on tsconfig `"types": ["vite/client"]` when node_modules is absent
+    if (Array.isArray(merged.types) && !fsSync.existsSync(path.join(projectDir, 'node_modules'))) {
+      delete merged.types;
+    }
+    return merged;
   } catch {
     return defaults;
   }
@@ -351,6 +593,8 @@ function runInProcessTypeCheck(
   projectDir: string,
   codeFilesAbs: string[],
   declaredDeps: Set<string>,
+  allRelFilesSet: Set<string>,
+  tsPaths: TsPathConfig,
 ): ProjectIssue[] {
   const tsFilesAbs = codeFilesAbs.filter((f) => /\.(?:ts|tsx)$/i.test(f));
   if (tsFilesAbs.length === 0) return [];
@@ -361,6 +605,21 @@ function runInProcessTypeCheck(
   const cwdNodeModules = path.resolve(process.cwd(), 'node_modules');
   const workspaceNodeModules = fsSync.existsSync(REPO_NODE_MODULES) ? REPO_NODE_MODULES : cwdNodeModules;
   const workspaceTsLibDir = path.join(workspaceNodeModules, 'typescript', 'lib');
+
+  const virtualEnvAbs = path.join(projectDir, '__nexus_vite_env__.d.ts');
+  const origFileExists = host.fileExists.bind(host);
+  const origGetSourceFile = host.getSourceFile.bind(host);
+
+  host.fileExists = (fileName) => {
+    if (path.resolve(fileName) === path.resolve(virtualEnvAbs)) return true;
+    return origFileExists(fileName);
+  };
+  host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
+    if (path.resolve(fileName) === path.resolve(virtualEnvAbs)) {
+      return ts.createSourceFile(fileName, VIRTUAL_VITE_AMBIENT_DTS, languageVersionOrOptions);
+    }
+    return origGetSourceFile(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+  };
 
   const origGetDefaultLibFileName = host.getDefaultLibFileName.bind(host);
   host.getDefaultLibFileName = (opts) => {
@@ -406,6 +665,33 @@ function runInProcessTypeCheck(
       if (existing?.resolvedModule) return existing;
 
       const modName = literal.text;
+      // Resolve local `@/` / tsconfig path aliases if tsconfig didn't already map them
+      if (!modName.startsWith('.') && !modName.startsWith('/')) {
+        const aliasHit = resolveLocalAliasTarget(modName, tsPaths, allRelFilesSet);
+        if (aliasHit.isAlias && aliasHit.resolved) {
+          const absTarget = path.join(projectDir, aliasHit.resolved);
+          const ext = path.posix.extname(aliasHit.resolved).toLowerCase();
+          const extension = ext === '.tsx'
+            ? ts.Extension.Tsx
+            : ext === '.ts'
+              ? ts.Extension.Ts
+              : ext === '.jsx'
+                ? ts.Extension.Jsx
+                : ext === '.json'
+                  ? ts.Extension.Json
+                  : ts.Extension.Js;
+          if (CODE_EXTENSIONS.includes(ext as (typeof CODE_EXTENSIONS)[number]) || ext === '.json') {
+            return {
+              resolvedModule: {
+                resolvedFileName: absTarget,
+                extension,
+                isExternalLibraryImport: false,
+              },
+            };
+          }
+        }
+      }
+
       const direct = ts.resolveModuleName(modName, containingFile, compilerOpts, host);
       if (direct.resolvedModule) return direct;
 
@@ -424,7 +710,8 @@ function runInProcessTypeCheck(
     host.getDirectories = (dir) => origGetDirectories(dir);
   }
 
-  const program = ts.createProgram(tsFilesAbs, options, host);
+  const rootNames = [...tsFilesAbs, virtualEnvAbs];
+  const program = ts.createProgram(rootNames, options, host);
   const rawDiagnostics = [
     ...program.getSyntacticDiagnostics(),
     ...program.getSemanticDiagnostics(),
@@ -436,21 +723,35 @@ function runInProcessTypeCheck(
   for (const diag of rawDiagnostics) {
     if (!diag.file) continue;
     const fileAbs = path.resolve(diag.file.fileName);
+    if (fileAbs === path.resolve(virtualEnvAbs)) continue;
     const rel = toPosix(path.relative(projectDir, fileAbs));
     if (rel.startsWith('..') || rel.includes('node_modules/')) continue;
 
     const msg = ts.flattenDiagnosticMessageText(diag.messageText, '\n');
 
     // Ignore missing external module errors ONLY when the package IS declared
-    // in package.json (Sandpack installs declared npm dependencies in browser).
+    // in package.json (Sandpack installs declared npm dependencies in browser),
+    // or when importing an existing static asset / CSS file via Vite ambient rules.
     if (diag.code === 2307 || diag.code === 2688) {
       const m = msg.match(/Cannot find (?:module|type definition file for) '([^']+)'/);
       if (m) {
         const spec = m[1];
+        if (spec === 'vite/client' || spec === 'vite') continue;
+        if (isStaticAssetOrStyleSpecifier(spec)) {
+          if (spec.startsWith('./') || spec.startsWith('../')) {
+            if (resolveRelativeTarget(rel, spec, allRelFilesSet)) continue;
+          } else {
+            const aliasHit = resolveLocalAliasTarget(spec, tsPaths, allRelFilesSet);
+            if (aliasHit.resolved) continue;
+          }
+        }
         if (!spec.startsWith('.') && !spec.startsWith('/')) {
-          const pkgRoot = extractPackageRoot(spec);
-          if (declaredDeps.has(pkgRoot) || SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot)) {
-            continue;
+          const aliasHit = resolveLocalAliasTarget(spec, tsPaths, allRelFilesSet);
+          if (!aliasHit.isAlias) {
+            const pkgRoot = extractPackageRoot(spec);
+            if (declaredDeps.has(pkgRoot) || SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot)) {
+              continue;
+            }
           }
         }
       }
@@ -531,7 +832,7 @@ function installedPackageVersion(entryDir: string): string {
 function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): string {
   const parts: string[] = [];
   const seen = new Set<string>();
-  for (const rel of [...relFiles, 'package.json', 'tsconfig.json']) {
+  for (const rel of [...relFiles, 'package.json', 'tsconfig.json', 'tsconfig.app.json']) {
     if (seen.has(rel)) continue;
     seen.add(rel);
     try {
@@ -712,7 +1013,34 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
     issues.push(issue);
   };
 
+  const tsPaths = readTsPathConfig(resolvedDir);
   const projectHasNodeModules = fsSync.existsSync(path.join(resolvedDir, 'node_modules'));
+
+  const validateResolvedTargetExports = (rel: string, imp: ImportEntry, target: string): void => {
+    const targetExports = exportMap.get(target);
+    if (targetExports && !targetExports.hasStarExport && !imp.isTypeOnly) {
+      if (imp.hasDefaultImport && !targetExports.hasDefault) {
+        pushIssue({
+          file: rel,
+          line: imp.line,
+          code: 'MISSING_DEFAULT_EXPORT',
+          message: `Module '${target}' has no default export (imported as default by ${rel})`,
+          category: 'export-mismatch',
+        });
+      }
+      for (const named of imp.namedImports) {
+        if (!targetExports.named.has(named)) {
+          pushIssue({
+            file: rel,
+            line: imp.line,
+            code: 'MISSING_NAMED_EXPORT',
+            message: `Module '${target}' has no exported member '${named}' (imported by ${rel})`,
+            category: 'export-mismatch',
+          });
+        }
+      }
+    }
+  };
 
   for (const rel of codeRelFiles) {
     const entries = importMap.get(rel) ?? [];
@@ -734,30 +1062,23 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
           });
           continue;
         }
-        const targetExports = exportMap.get(target);
-        if (targetExports && !targetExports.hasStarExport && !imp.isTypeOnly) {
-          if (imp.hasDefaultImport && !targetExports.hasDefault) {
+        validateResolvedTargetExports(rel, imp, target);
+      } else if (!spec.startsWith('/')) {
+        const aliasHit = resolveLocalAliasTarget(spec, tsPaths, allRelSet);
+        if (aliasHit.isAlias) {
+          if (!aliasHit.resolved) {
             pushIssue({
               file: rel,
               line: imp.line,
-              code: 'MISSING_DEFAULT_EXPORT',
-              message: `Module '${target}' has no default export (imported as default by ${rel})`,
-              category: 'export-mismatch',
+              code: 'MISSING_IMPORT',
+              message: `Cannot find local module '${spec}' imported by ${rel}`,
+              category: 'missing-import',
             });
+            continue;
           }
-          for (const named of imp.namedImports) {
-            if (!targetExports.named.has(named)) {
-              pushIssue({
-                file: rel,
-                line: imp.line,
-                code: 'MISSING_NAMED_EXPORT',
-                message: `Module '${target}' has no exported member '${named}' (imported by ${rel})`,
-                category: 'export-mismatch',
-              });
-            }
-          }
+          validateResolvedTargetExports(rel, imp, aliasHit.resolved);
+          continue;
         }
-      } else if (!spec.startsWith('/')) {
         // Bare npm package specifier
         const pkgRoot = extractPackageRoot(spec);
         if (pkgRoot.startsWith('node:') || NODE_BUILTINS.has(pkgRoot)) continue;
@@ -783,7 +1104,7 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   let typeCheckError: string | undefined;
   try {
     const codeAbs = codeRelFiles.map((rel) => path.join(resolvedDir, rel));
-    const tsIssues = runInProcessTypeCheck(resolvedDir, codeAbs, declaredDeps);
+    const tsIssues = runInProcessTypeCheck(resolvedDir, codeAbs, declaredDeps, allRelSet, tsPaths);
     typeCheckRan = codeRelFiles.some((f) => /\.(?:ts|tsx)$/i.test(f));
     for (const issue of tsIssues) pushIssue(issue);
   } catch (err: unknown) {

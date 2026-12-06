@@ -36,6 +36,8 @@ import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFire
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
+import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
+import { claimSession } from './server/agent/sessionOwnership.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -3086,6 +3088,83 @@ export async function startServer() {
     }
   }));
 
+  // Disk Rehydration — POST /api/projects/:id/restore-files
+  // Safely restores project code files (and/or generatedHtml) into projects/<id>/
+  // on ephemeral container restart, reload, or cloud sync.
+  app.post('/api/projects/:id/restore-files', toAsyncHandler(async (req, res) => {
+    try {
+      const rawId = req.params.id || '';
+      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      const callerOwner = ownerKeyForPairing(resolvePairingId(req));
+      const existingOwner = getSessionOwner(rawId);
+      if (existingOwner && !ownerMatches(existingOwner, callerOwner)) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const projectsDir = path.resolve(process.cwd(), 'projects');
+      const projectDir = path.resolve(projectsDir, rawId);
+      if (!isPathInside(projectsDir, projectDir)) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+
+      const body = bodyRecord(req);
+      const filesObj = isRecord(body.files) ? (body.files as Record<string, unknown>) : {};
+      const generatedHtml = typeof body.generatedHtml === 'string' ? body.generatedHtml : null;
+
+      await fs.mkdir(projectDir, { recursive: true });
+      if (!existingOwner) {
+        claimSession(rawId, callerOwner);
+      }
+
+      let restoredCount = 0;
+      let totalBytes = 0;
+      const MAX_RESTORE_FILES = 120;
+      const MAX_FILE_BYTES = 350 * 1024;
+      const MAX_TOTAL_RESTORE_BYTES = 4 * 1024 * 1024;
+
+      for (const [rawRelPath, contentVal] of Object.entries(filesObj)) {
+        if (typeof contentVal !== 'string') continue;
+        if (restoredCount >= MAX_RESTORE_FILES || totalBytes >= MAX_TOTAL_RESTORE_BYTES) break;
+
+        const cleanRel = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+        if (!cleanRel || cleanRel.includes('..')) continue;
+        if (isForbiddenProjectFile(cleanRel) || isForbiddenToolFile(cleanRel)) continue;
+
+        const targetAbs = path.resolve(projectDir, cleanRel);
+        if (!isPathInside(projectDir, targetAbs)) continue;
+
+        const byteLen = Buffer.byteLength(contentVal, 'utf-8');
+        if (byteLen > MAX_FILE_BYTES || totalBytes + byteLen > MAX_TOTAL_RESTORE_BYTES) continue;
+
+        await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+        await fs.writeFile(targetAbs, contentVal, 'utf-8');
+        totalBytes += byteLen;
+        restoredCount++;
+      }
+
+      // If generatedHtml is present and index.html was not written or needs sync
+      if (generatedHtml) {
+        const indexAbs = path.resolve(projectDir, 'index.html');
+        if (isPathInside(projectDir, indexAbs)) {
+          const indexByteLen = Buffer.byteLength(generatedHtml, 'utf-8');
+          if (indexByteLen <= MAX_FILE_BYTES) {
+            await fs.writeFile(indexAbs, generatedHtml, 'utf-8');
+            try {
+              await deployHtmlFile(generatedHtml, rawId, 'index.html');
+            } catch {
+              /* ignore deploy note */
+            }
+          }
+        }
+      }
+
+      res.json({ success: true, restoredCount });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errMsg(error) });
+    }
+  }));
+
   // File Read
   // ERR-L1: cap single-file reads — the tool used to read an unbounded
   // file into memory (a multi-GB log or data file could OOM the server).
@@ -4237,6 +4316,112 @@ service cloud.firestore {
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect Google.' });
       res.json({ success: true });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+  }));
+
+  // ---- Cloud Sessions & Project Files (Firebase Firestore) ----------------
+  // Keyed by verified Firebase Auth uid under nexus_users/{uid}/chatSessions/{sessionId}
+  async function resolveVerifiedUidForCloud(req: Request): Promise<string | null> {
+    const auth = req.headers.authorization;
+    const bearerToken = typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice('Bearer '.length).trim() : '';
+    if (bearerToken) {
+      try {
+        const profile = await verifyFirebaseIdToken(bearerToken);
+        if (profile?.uid) return profile.uid;
+      } catch {
+        // Bearer token expired/invalid — fall through to pairing identity
+      }
+    }
+    try {
+      const uid = await googleSubForRequest(req);
+      if (uid) return uid;
+    } catch {
+      //
+    }
+    return null;
+  }
+
+  // List all saved cloud sessions for the signed-in user
+  app.get('/api/cloud/sessions', toAsyncHandler(async (req, res) => {
+    try {
+      const uid = await resolveVerifiedUidForCloud(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Sign in with Google to access cloud sessions.' });
+      }
+      const sessions = await listCloudSessions(uid);
+      res.json({ sessions });
+    } catch (err: unknown) {
+      res.status(500).json({ error: errMsg(err) });
+    }
+  }));
+
+  // Get full cloud session and re-assembled project files
+  app.get('/api/cloud/sessions/:id', toAsyncHandler(async (req, res) => {
+    try {
+      const uid = await resolveVerifiedUidForCloud(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Sign in with Google to access cloud sessions.' });
+      }
+      const rawId = req.params.id || '';
+      if (!rawId) return res.status(400).json({ error: 'Session ID is required.' });
+
+      const session = await getCloudSession(uid, rawId);
+      if (!session) {
+        return res.status(404).json({ error: 'Session not found in cloud storage.' });
+      }
+      res.json({ session });
+    } catch (err: unknown) {
+      res.status(500).json({ error: errMsg(err) });
+    }
+  }));
+
+  // Save / Sync session and project files to Firestore
+  app.put('/api/cloud/sessions/:id', toAsyncHandler(async (req, res) => {
+    try {
+      const uid = await resolveVerifiedUidForCloud(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Sign in with Google to sync sessions.' });
+      }
+      const rawId = req.params.id || '';
+      if (!rawId) return res.status(400).json({ error: 'Session ID is required.' });
+
+      const body = bodyRecord(req);
+      const sessionDoc = {
+        id: rawId,
+        ownerUid: uid,
+        title: typeof body.title === 'string' ? body.title : 'Untitled Project',
+        createdAt: typeof body.createdAt === 'number' ? body.createdAt : Date.now(),
+        updatedAt: typeof body.updatedAt === 'number' ? body.updatedAt : Date.now(),
+        messages: Array.isArray(body.messages) ? body.messages : [],
+        mode: typeof body.mode === 'string' ? body.mode : 'general',
+        generatedHtml: typeof body.generatedHtml === 'string' ? body.generatedHtml : undefined,
+        previewUrl: typeof body.previewUrl === 'string' ? body.previewUrl : undefined,
+        modifiedFiles: Array.isArray(body.modifiedFiles) ? body.modifiedFiles : [],
+        actionSteps: Array.isArray(body.actionSteps) ? body.actionSteps : [],
+        projectFiles: isRecord(body.projectFiles) ? (body.projectFiles as any) : undefined,
+      };
+
+      const result = await saveCloudSession(uid, sessionDoc);
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(500).json({ error: errMsg(err) });
+    }
+  }));
+
+  // Delete cloud session
+  app.delete('/api/cloud/sessions/:id', toAsyncHandler(async (req, res) => {
+    try {
+      const uid = await resolveVerifiedUidForCloud(req);
+      if (!uid) {
+        return res.status(401).json({ error: 'Sign in with Google to delete cloud sessions.' });
+      }
+      const rawId = req.params.id || '';
+      if (!rawId) return res.status(400).json({ error: 'Session ID is required.' });
+
+      const ok = await deleteCloudSession(uid, rawId);
+      res.json({ success: ok });
+    } catch (err: unknown) {
+      res.status(500).json({ error: errMsg(err) });
+    }
   }));
 
   // ---- One-click deploy ---------------------------------------------------

@@ -82,6 +82,8 @@ interface ArtifactsExplorerProps {
   /** CLI-L3: refresh the parent's "Active build" file list too — it
       comes from loadProjectFiles, not from the directory trees below. */
   onRefreshProjectFiles?: () => void;
+  projectFilesContent?: Record<string, string>;
+  onProjectFileUpdated?: (filePath: string, content: string) => void;
 }
 
 const HIDDEN_WORKSPACE_NAMES = new Set([
@@ -206,6 +208,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   onRestoreHistoryEntry,
   onDeleteHistoryEntry,
   onRefreshProjectFiles,
+  projectFilesContent,
+  onProjectFileUpdated,
 }) => {
   const [subView, setSubView] = useState<'code' | 'history'>('code');
   const [explorerOpen, setExplorerOpen] = useState(true);
@@ -236,10 +240,17 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   }, [modifiedFiles]);
 
   const sessionFiles = useMemo(() => {
+    const fromContent = projectFilesContent
+      ? Object.keys(projectFilesContent).map((k) => {
+          const cleanK = k.replace(/^\/+/, '');
+          return sessionDirPrefix ? `${sessionDirPrefix}/${cleanK}` : cleanK;
+        })
+      : [];
     const merged = Array.from(
       new Set([
         ...projectFilePaths.map(normalizeRelPath),
         ...modifiedFiles.map(normalizeRelPath),
+        ...fromContent.map(normalizeRelPath),
       ])
     );
     return merged
@@ -250,7 +261,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         return fp.startsWith(`${sessionDirPrefix}/`) || fp === sessionDirPrefix || !fp.startsWith('projects/');
       })
       .sort((a, b) => a.localeCompare(b));
-  }, [projectFilePaths, modifiedFiles, sessionDirPrefix]);
+  }, [projectFilePaths, modifiedFiles, sessionDirPrefix, projectFilesContent]);
 
   // Reset explorer state whenever switching sessions so another session's
   // open tabs, directory cache, or workspace view never bleed across chats.
@@ -298,7 +309,29 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         body: JSON.stringify({ dirPath: key, explorer: true }),
       });
       const data: unknown = await res.json();
-      if (!res.ok || !isRecord(data) || !Array.isArray(data.items)) {
+      if (!res.ok || !isRecord(data) || !Array.isArray(data.items) || (data.items.length === 0 && sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`)))) {
+        if (sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`))) {
+          const synthesizedMap = new Map<string, DirItem>();
+          const prefix = key === '' ? '' : `${key}/`;
+          for (const fp of sessionFiles) {
+            if (!fp.startsWith(prefix)) continue;
+            const rest = fp.slice(prefix.length);
+            const segs = rest.split('/');
+            if (segs.length > 1) {
+              const dirName = segs[0];
+              const dirPath = `${prefix}${dirName}`;
+              if (!synthesizedMap.has(dirPath)) {
+                synthesizedMap.set(dirPath, { name: dirName, type: 'directory', path: dirPath });
+              }
+            } else if (segs.length === 1 && segs[0]) {
+              synthesizedMap.set(fp, { name: segs[0], type: 'file', path: fp });
+            }
+          }
+          if (synthesizedMap.size > 0) {
+            setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
+            return;
+          }
+        }
         if (key === EXPLORER_PROJECTS_ROOT) setTreeError('Failed to load project files');
         return;
       }
@@ -319,11 +352,33 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       }
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(parsed) }));
     } catch {
+      if (sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`))) {
+        const synthesizedMap = new Map<string, DirItem>();
+        const prefix = key === '' ? '' : `${key}/`;
+        for (const fp of sessionFiles) {
+          if (!fp.startsWith(prefix)) continue;
+          const rest = fp.slice(prefix.length);
+          const segs = rest.split('/');
+          if (segs.length > 1) {
+            const dirName = segs[0];
+            const dirPath = `${prefix}${dirName}`;
+            if (!synthesizedMap.has(dirPath)) {
+              synthesizedMap.set(dirPath, { name: dirName, type: 'directory', path: dirPath });
+            }
+          } else if (segs.length === 1 && segs[0]) {
+            synthesizedMap.set(fp, { name: segs[0], type: 'file', path: fp });
+          }
+        }
+        if (synthesizedMap.size > 0) {
+          setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
+          return;
+        }
+      }
       if (key === EXPLORER_PROJECTS_ROOT) setTreeError('Failed to load project files');
     } finally {
       setLoadingDirs((prev) => ({ ...prev, [key]: false }));
     }
-  }, [dirCache, sessionDirPrefix]);
+  }, [dirCache, sessionDirPrefix, sessionFiles]);
 
   // Load either only the active session folder (default) or the projects/
   // root when toggled — never the server working directory, so the site's

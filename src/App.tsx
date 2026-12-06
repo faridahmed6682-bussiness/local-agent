@@ -89,8 +89,16 @@ import {
   CheckpointRestoreResult,
   checkpointSubPages,
   checkpointFileName,
-  checkpointExtraFiles
+  checkpointExtraFiles,
+  type ChatSession,
+  type PersistedProjectFiles,
 } from './lib/db';
+import {
+  syncSessionToCloud,
+  fetchCloudSessions,
+  fetchCloudSession,
+  restoreSessionFilesToDisk,
+} from './lib/cloudSessionSync';
 
 const STARTER_PROMPTS = [
   {
@@ -342,6 +350,33 @@ export default function App() {
   // resolves after a newer switch (or a New Chat) must not apply its
   // stale session's messages/HTML to the now-current session.
   const sessionSelectSeqRef = useRef(0);
+  // Persisted project files snapshot for the active session (code files,
+  // packages, entry point). Cached per session so switching chats
+  // retains complete project source and disk rehydration is immediate.
+  const [sessionProjectFiles, setSessionProjectFiles] = useState<PersistedProjectFiles | null>(null);
+  const projectFilesBySessionRef = useRef<Map<string, PersistedProjectFiles>>(new Map());
+
+  const handleProjectFilesChange = useCallback((files: PersistedProjectFiles) => {
+    const sid = currentSessionIdRef.current;
+    if (!sid) return;
+    setSessionProjectFiles(files);
+    projectFilesBySessionRef.current.set(sid, files);
+    void getSession(sid).then(sess => {
+      if (sess) {
+        const updated = {
+          ...sess,
+          projectFiles: files,
+          modifiedFiles: (files.filePaths && files.filePaths.length > 0) ? files.filePaths : sess.modifiedFiles,
+          updatedAt: Date.now(),
+        };
+        void saveSession(updated).then(() => {
+          if (googleAuth.user) {
+            void syncSessionToCloud(updated);
+          }
+        });
+      }
+    }).catch(() => {});
+  }, [googleAuth.user]);
   // Vision (build from image), team status, usage display, unified dashboard.
   const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; base64: string; mime: string } | null>(null);
   const [teamStatuses, setTeamStatuses] = useState<AgentStatus[]>([]);
@@ -574,11 +609,28 @@ export default function App() {
         setMessages(latestMessages);
         setActiveMode(isAppMode(latest.mode) ? latest.mode : 'general');
 
+        if (latest.modifiedFiles && latest.modifiedFiles.length > 0) {
+          setModifiedFiles(latest.modifiedFiles);
+          modifiedFilesRef.current = latest.modifiedFiles;
+        }
+        if (latest.actionSteps && latest.actionSteps.length > 0) {
+          setActionSteps(latest.actionSteps);
+          actionStepsRef.current = latest.actionSteps;
+        }
+        if (latest.projectFiles) {
+          setSessionProjectFiles(latest.projectFiles);
+          projectFilesBySessionRef.current.set(latest.id, latest.projectFiles);
+        }
+
         // Extract or load this session's specific generated website
         const html = latest.generatedHtml || extractHtmlFromChatMessages(latestMessages);
         if (html) {
           setCurrentSessionHtml(html);
         }
+        void restoreSessionFilesToDisk(latest.id, {
+          files: latest.projectFiles?.files,
+          generatedHtml: html || undefined,
+        });
         setPreviewUrl(`${window.location.origin}/projects/${latest.id}/index.html`);
         void syncAndAttachSessionTurn(latest.id);
       } else {
@@ -588,6 +640,58 @@ export default function App() {
       }
     }).catch((err: unknown) => { console.warn("Failed to load initial session from IndexedDB:", err); });
   }, []);
+
+  // Cloud session sync when user signs in with Google:
+  // Merges remote cloud sessions into IndexedDB, and if the current session
+  // is missing files locally, pulls the cloud version and rehydrates disk.
+  useEffect(() => {
+    if (!googleAuth.user) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const cloudSessions = await fetchCloudSessions();
+        if (cancelled || !cloudSessions.length) return;
+        const localSessions = await getAllSessions();
+        const localMap = new Map(localSessions.map(s => [s.id, s]));
+
+        for (const meta of cloudSessions) {
+          if (cancelled) break;
+          const local = localMap.get(meta.id);
+          const needsPull = !local || 
+            (meta.updatedAt > (local.updatedAt || 0)) || 
+            (!local.projectFiles && meta.hasProjectFiles);
+
+          if (needsPull) {
+            const full = await fetchCloudSession(meta.id);
+            if (full && !cancelled) {
+              await saveSession(full);
+              if (currentSessionIdRef.current === full.id) {
+                if (full.projectFiles) {
+                  setSessionProjectFiles(full.projectFiles);
+                  projectFilesBySessionRef.current.set(full.id, full.projectFiles);
+                  void restoreSessionFilesToDisk(full.id, {
+                    files: full.projectFiles.files,
+                    generatedHtml: full.generatedHtml,
+                  });
+                }
+                if (full.modifiedFiles?.length) {
+                  setModifiedFiles(full.modifiedFiles);
+                  modifiedFilesRef.current = full.modifiedFiles;
+                }
+                if (full.actionSteps?.length) {
+                  setActionSteps(full.actionSteps);
+                  actionStepsRef.current = full.actionSteps;
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Failed to sync cloud sessions on Google login:', err);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [googleAuth.user]);
 
   // Self-heal after a server redeploy wiped .secrets.json: if this browser
   // still holds API keys locally but the server's synced pool is empty,
@@ -1850,6 +1954,7 @@ export default function App() {
     setLastUsage(null);
     setTeamStatuses([]);
     setAttachedImage(null);
+    setSessionProjectFiles(null);
     setPreviewKey(k => k + 1);
   };
 
@@ -1871,7 +1976,11 @@ export default function App() {
       if (liveCallActive) liveCallControlRef.current?.end();
     }
     try {
-      const session = await getSession(id);
+      let session = await getSession(id);
+      if (!session && googleAuth.user) {
+        session = await fetchCloudSession(id);
+        if (session) await saveSession(session);
+      }
       // CLI-M1: a newer switch (or New Chat) started while this load
       // was in flight — drop the stale result, never apply it.
       if (selectSeq !== sessionSelectSeqRef.current) return;
@@ -1885,8 +1994,29 @@ export default function App() {
         setError(null);
         setCachedBuild(null);
         setActivityLogs([]);
-        setActionSteps([]);
-        setModifiedFiles([]);
+
+        if (session.modifiedFiles && session.modifiedFiles.length > 0) {
+          setModifiedFiles(session.modifiedFiles);
+          modifiedFilesRef.current = session.modifiedFiles;
+        } else {
+          setModifiedFiles([]);
+          modifiedFilesRef.current = [];
+        }
+
+        if (session.actionSteps && session.actionSteps.length > 0) {
+          setActionSteps(session.actionSteps);
+          actionStepsRef.current = session.actionSteps;
+        } else {
+          setActionSteps([]);
+          actionStepsRef.current = [];
+        }
+
+        if (session.projectFiles) {
+          setSessionProjectFiles(session.projectFiles);
+          projectFilesBySessionRef.current.set(session.id, session.projectFiles);
+        } else {
+          setSessionProjectFiles(null);
+        }
 
         // Extract or load this session's specific generated website
         let html = session.generatedHtml;
@@ -1897,6 +2027,10 @@ export default function App() {
           }
         }
         setCurrentSessionHtml(html || null);
+        void restoreSessionFilesToDisk(session.id, {
+          files: session.projectFiles?.files,
+          generatedHtml: html || undefined,
+        });
         const sessionUrl = session.previewUrl || `/projects/${session.id}/index.html`;
         setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${String(Date.now())}`);
         setPreviewKey(k => k + 1);
@@ -2155,6 +2289,8 @@ export default function App() {
             if (filePath === entryPath) setCurrentSessionHtml(content);
           }}
           onRestoreCheckpoint={handleRestoreCheckpoint}
+          initialProjectFiles={sessionProjectFiles}
+          onProjectFilesChange={handleProjectFilesChange}
         />
 
         <SidebarDrawer

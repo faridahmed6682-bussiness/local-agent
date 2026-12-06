@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, ChatSession, StoredChatMessage } from '../lib/db';
 import { newSessionId } from '../lib/sessionId';
+import { deleteCloudSession } from '../lib/cloudSessionSync';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 
@@ -204,6 +205,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     const title = sessions.find((s) => s.id === id)?.title || 'Untitled Project';
     if (!window.confirm(`Delete "${title}"? Its chat history will be lost. This cannot be undone.`)) return;
     await deleteSession(id);
+    void deleteCloudSession(id);
     loadSessions();
     if (currentSessionId === id) {
       onNewChat();

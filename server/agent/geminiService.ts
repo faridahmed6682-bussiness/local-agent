@@ -937,13 +937,13 @@ const lintAppletTool: FunctionDeclaration = {
 
 const runTestsTool: FunctionDeclaration = {
   name: "run_tests",
-  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Reports honestly when the project has no test script or no tests.",
+  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Reports honestly when the project has no test script or no tests. Skip for Sandpack React/Vite session projects without local node_modules (use compile_applet and lint_applet instead).",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
 const runBuildTool: FunctionDeclaration = {
   name: "run_build",
-  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. Reports honestly when the project has no build script.",
+  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. Reports honestly when the project has no build script. Skip for Sandpack React/Vite session projects without local node_modules (use compile_applet and lint_applet instead).",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
@@ -3007,8 +3007,16 @@ export async function runOmoCoordinate(
   // is skipped outright when the project has no TypeScript, is
   // unavailable when it has TypeScript but no tsconfig.json, and a
   // timeout is reported honestly — never as "ISSUES FOUND".
-  const baseline = await runReviewerBaselineTsc(await resolveBaselineProjectDir(execCtx?.sessionId));
-  const reviewerOutput = `${baseline.output} Post-edit verification will re-run compile_applet + lint_applet + run_build + run_tests before final report.`;
+  const baselineDir = await resolveBaselineProjectDir(execCtx?.sessionId);
+  const baseline = await runReviewerBaselineTsc(baselineDir);
+  const hasLocalNodeModules = baselineDir ? await fs
+    .stat(path.join(baselineDir, 'node_modules'))
+    .then((s) => s.isDirectory())
+    .catch(() => false) : false;
+  const verifyToolsList = hasLocalNodeModules
+    ? 'compile_applet + lint_applet + run_build + run_tests'
+    : 'compile_applet + lint_applet (this Sandpack/browser project has no local node_modules, so do NOT call run_build, run_tests, or run_command npm run build)';
+  const reviewerOutput = `${baseline.output} Post-edit verification will re-run ${verifyToolsList} before final report.`;
   execCtx?.onAgentStep?.({
     id: revStepId,
     kind: 'qc',
@@ -3037,7 +3045,7 @@ export async function runOmoCoordinate(
     coordinationPhases: phases,
     handoffDirective: plannerFailed
       ? 'Planner call failed — no plan, no design, no file operations were produced. Do not proceed with edits from a fabricated plan; retry the planner call or ask the user for more detail.'
-      : `Architect & Executor aligned on real file edits. Proceed immediately with write_to_file / replace_file_content (never paste code in chat), then verify with compile_applet + lint_applet + run_build + run_tests.`,
+      : `Architect & Executor aligned on real file edits. Proceed immediately with write_to_file / replace_file_content (never paste code in chat), then verify with ${verifyToolsList}.`,
   };
 }
 

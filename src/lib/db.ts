@@ -12,6 +12,18 @@ export interface StoredChatMessage {
   parts?: StoredMessagePart[];
 }
 
+export interface PersistedProjectFiles {
+  exists: boolean;
+  isReactProject: boolean;
+  template?: string;
+  entry?: string;
+  dependencies: Record<string, string>;
+  files: Record<string, string>;
+  filePaths: string[];
+  truncated?: boolean;
+  updatedAt?: number;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -21,6 +33,10 @@ export interface ChatSession {
   mode?: string;
   generatedHtml?: string;
   previewUrl?: string;
+  modifiedFiles?: string[];
+  actionSteps?: ActionStep[];
+  projectFiles?: PersistedProjectFiles;
+  ownerUid?: string;
 }
 
 export interface Checkpoint {

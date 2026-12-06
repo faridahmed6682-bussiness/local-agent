@@ -1,0 +1,376 @@
+// Per-user cloud chat sessions and project file persistence (Firebase Firestore)
+// Keyed by verified Firebase Auth `uid` under `nexus_users/{uid}/chatSessions/{sessionId}`.
+// Enforces strict per-user ownership and chunked storage for large multi-file projects.
+
+import type { Firestore } from 'firebase-admin/firestore';
+import { getFirestoreDb } from './durableMemory.ts';
+
+export interface CloudProjectFiles {
+  exists: boolean;
+  isReactProject: boolean;
+  template?: string;
+  entry?: string;
+  dependencies: Record<string, string>;
+  files: Record<string, string>;
+  filePaths: string[];
+  truncated?: boolean;
+  updatedAt?: number;
+  isChunked?: boolean;
+}
+
+export interface CloudChatMessagePart {
+  text?: string;
+}
+
+export interface CloudChatMessage {
+  role?: string;
+  parts?: CloudChatMessagePart[];
+  imageUrl?: string;
+  isFinished?: boolean;
+  isError?: boolean;
+}
+
+export interface CloudSessionDoc {
+  id: string;
+  ownerUid?: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: CloudChatMessage[];
+  mode?: string;
+  generatedHtml?: string;
+  previewUrl?: string;
+  modifiedFiles?: string[];
+  actionSteps?: unknown[];
+  projectFiles?: CloudProjectFiles;
+}
+
+export interface CloudSessionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  mode?: string;
+  previewUrl?: string;
+  hasHtml: boolean;
+  hasProjectFiles: boolean;
+  isReactProject: boolean;
+}
+
+interface CloudSessionsHandle {
+  db: Firestore;
+  uid?: string;
+}
+
+let cloudOverride: CloudSessionsHandle | null = null;
+export function setCloudSessionsHandleForTests(handle: CloudSessionsHandle | null): void {
+  cloudOverride = handle;
+}
+
+function getDb(): Firestore | null {
+  if (cloudOverride) return cloudOverride.db;
+  return getFirestoreDb();
+}
+
+const FIRESTORE_TIMEOUT_MS = 4_000;
+const MAX_DOC_INLINE_BYTES = 450_000;
+const CHUNK_TARGET_BYTES = 300_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function withTimeout<T>(p: Promise<T>, timeoutMs = FIRESTORE_TIMEOUT_MS): Promise<T> {
+  return Promise.race([
+    p,
+    sleep(timeoutMs).then(() => {
+      throw new Error('Firestore timeout');
+    }),
+  ]);
+}
+
+function sessionDocRef(db: Firestore, uid: string, sessionId: string) {
+  return db
+    .collection('nexus_users')
+    .doc(uid)
+    .collection('chatSessions')
+    .doc(sessionId);
+}
+
+function fileChunksCollRef(db: Firestore, uid: string, sessionId: string) {
+  return sessionDocRef(db, uid, sessionId).collection('fileChunks');
+}
+
+function cleanSessionId(id: string): string {
+  return (id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+}
+
+/**
+ * List all saved cloud sessions for this user, sorted newest first.
+ */
+export async function listCloudSessions(uid: string): Promise<CloudSessionSummary[]> {
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid) return [];
+  const db = getDb();
+  if (!db) return [];
+
+  try {
+    const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
+    const snapshot = await withTimeout(coll.orderBy('updatedAt', 'desc').limit(100).get());
+    const summaries: CloudSessionSummary[] = [];
+
+    for (const doc of snapshot.docs) {
+      const d = doc.data();
+      if (!d || d.ownerUid !== cleanUid) continue;
+      summaries.push({
+        id: doc.id,
+        title: typeof d.title === 'string' && d.title ? d.title : 'Untitled Project',
+        createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+        updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
+        mode: typeof d.mode === 'string' ? d.mode : undefined,
+        previewUrl: typeof d.previewUrl === 'string' ? d.previewUrl : undefined,
+        hasHtml: Boolean(d.generatedHtml),
+        hasProjectFiles: Boolean(d.projectFiles && d.projectFiles.exists),
+        isReactProject: Boolean(d.projectFiles && d.projectFiles.isReactProject),
+      });
+    }
+
+    return summaries;
+  } catch (err) {
+    console.warn('[cloudSessions] listCloudSessions failed:', err);
+    return [];
+  }
+}
+
+/**
+ * Get full session by id, including re-assembling chunked project files if applicable.
+ */
+export async function getCloudSession(uid: string, sessionId: string): Promise<CloudSessionDoc | null> {
+  const cleanUid = (uid || '').trim();
+  const safeSessionId = cleanSessionId(sessionId);
+  if (!cleanUid || !safeSessionId) return null;
+  const db = getDb();
+  if (!db) return null;
+
+  try {
+    const docRef = sessionDocRef(db, cleanUid, safeSessionId);
+    const snap = await withTimeout(docRef.get());
+    if (!snap.exists) return null;
+
+    const data = snap.data();
+    if (!data || data.ownerUid !== cleanUid) return null;
+
+    const projectFiles: CloudProjectFiles | undefined = data.projectFiles
+      ? {
+          exists: Boolean(data.projectFiles.exists),
+          isReactProject: Boolean(data.projectFiles.isReactProject),
+          template: typeof data.projectFiles.template === 'string' ? data.projectFiles.template : undefined,
+          entry: typeof data.projectFiles.entry === 'string' ? data.projectFiles.entry : undefined,
+          dependencies:
+            typeof data.projectFiles.dependencies === 'object' && data.projectFiles.dependencies
+              ? data.projectFiles.dependencies
+              : {},
+          files:
+            typeof data.projectFiles.files === 'object' && data.projectFiles.files
+              ? data.projectFiles.files
+              : {},
+          filePaths: Array.isArray(data.projectFiles.filePaths) ? data.projectFiles.filePaths : [],
+          truncated: Boolean(data.projectFiles.truncated),
+          updatedAt: typeof data.projectFiles.updatedAt === 'number' ? data.projectFiles.updatedAt : undefined,
+          isChunked: Boolean(data.projectFiles.isChunked),
+        }
+      : undefined;
+
+    // If chunked across fileChunks subcollection, read and assemble files
+    if (projectFiles?.isChunked) {
+      try {
+        const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
+        const chunkDocs = await withTimeout(chunksColl.orderBy('chunkIndex', 'asc').get());
+        const assembledFiles: Record<string, string> = {};
+        for (const cDoc of chunkDocs.docs) {
+          const cData = cDoc.data();
+          if (cData && typeof cData.files === 'object' && cData.files) {
+            for (const [k, v] of Object.entries(cData.files)) {
+              if (typeof v === 'string') assembledFiles[k] = v;
+            }
+          }
+        }
+        projectFiles.files = assembledFiles;
+      } catch (chunkErr) {
+        console.warn('[cloudSessions] reading fileChunks failed:', chunkErr);
+      }
+    }
+
+    const doc: CloudSessionDoc = {
+      id: snap.id,
+      ownerUid: cleanUid,
+      title: typeof data.title === 'string' ? data.title : 'Untitled Project',
+      createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
+      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
+      messages: Array.isArray(data.messages) ? data.messages : [],
+      mode: typeof data.mode === 'string' ? data.mode : undefined,
+      generatedHtml: typeof data.generatedHtml === 'string' ? data.generatedHtml : undefined,
+      previewUrl: typeof data.previewUrl === 'string' ? data.previewUrl : undefined,
+      modifiedFiles: Array.isArray(data.modifiedFiles) ? data.modifiedFiles : [],
+      actionSteps: Array.isArray(data.actionSteps) ? data.actionSteps : [],
+      projectFiles,
+    };
+
+    return doc;
+  } catch (err) {
+    console.warn('[cloudSessions] getCloudSession failed:', err);
+    return null;
+  }
+}
+
+/**
+ * Save / Upsert cloud session. Safely chunks project files if serialized bytes exceed 450 KB.
+ */
+export async function saveCloudSession(
+  uid: string,
+  session: CloudSessionDoc,
+): Promise<{ success: boolean; id: string; updatedAt: number }> {
+  const cleanUid = (uid || '').trim();
+  const safeSessionId = cleanSessionId(session.id);
+  if (!cleanUid || !safeSessionId) throw new Error('Invalid uid or sessionId');
+
+  const db = getDb();
+  if (!db) throw new Error('Firestore database is not available');
+
+  const now = Date.now();
+  const docRef = sessionDocRef(db, cleanUid, safeSessionId);
+
+  // Check project files size
+  const pf = session.projectFiles;
+  let isChunked = false;
+  let inlineFiles: Record<string, string> = {};
+  const chunksToWrite: Array<{ chunkIndex: number; files: Record<string, string> }> = [];
+
+  if (pf && pf.files && typeof pf.files === 'object') {
+    const rawFilesStr = JSON.stringify(pf.files);
+    if (rawFilesStr.length > MAX_DOC_INLINE_BYTES) {
+      isChunked = true;
+      let currentChunk: Record<string, string> = {};
+      let currentBytes = 0;
+      let chunkIdx = 0;
+
+      for (const [k, v] of Object.entries(pf.files)) {
+        if (typeof v !== 'string') continue;
+        const entryBytes = k.length + v.length;
+        if (currentBytes + entryBytes > CHUNK_TARGET_BYTES && Object.keys(currentChunk).length > 0) {
+          chunksToWrite.push({ chunkIndex: chunkIdx++, files: currentChunk });
+          currentChunk = {};
+          currentBytes = 0;
+        }
+        currentChunk[k] = v;
+        currentBytes += entryBytes;
+      }
+      if (Object.keys(currentChunk).length > 0) {
+        chunksToWrite.push({ chunkIndex: chunkIdx++, files: currentChunk });
+      }
+    } else {
+      inlineFiles = pf.files;
+    }
+  }
+
+  const payload: Record<string, unknown> = {
+    id: safeSessionId,
+    ownerUid: cleanUid,
+    title: session.title || 'Untitled Project',
+    createdAt: session.createdAt || now,
+    updatedAt: session.updatedAt ? Math.max(session.updatedAt, now) : now,
+    messages: (session.messages || []).slice(-100), // bounded chat history window
+    mode: session.mode || 'general',
+    generatedHtml: session.generatedHtml || null,
+    previewUrl: session.previewUrl || null,
+    modifiedFiles: session.modifiedFiles || [],
+    actionSteps: (session.actionSteps || []).slice(-50),
+    projectFiles: pf
+      ? {
+          exists: Boolean(pf.exists),
+          isReactProject: Boolean(pf.isReactProject),
+          template: pf.template || null,
+          entry: pf.entry || null,
+          dependencies: pf.dependencies || {},
+          files: isChunked ? {} : inlineFiles,
+          filePaths: pf.filePaths || [],
+          truncated: Boolean(pf.truncated),
+          updatedAt: pf.updatedAt || now,
+          isChunked,
+        }
+      : null,
+  };
+
+  // Remove undefined fields
+  const cleanPayload = Object.fromEntries(
+    Object.entries(payload).filter(([, v]) => v !== undefined),
+  );
+
+  await withTimeout(docRef.set(cleanPayload, { merge: true }));
+
+  // Write chunks if needed
+  if (isChunked && chunksToWrite.length > 0) {
+    const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
+    for (const chunk of chunksToWrite) {
+      const cRef = chunksColl.doc(`chunk_${String(chunk.chunkIndex)}`);
+      await withTimeout(cRef.set(chunk));
+    }
+    // Delete any subsequent chunk docs that are no longer needed
+    try {
+      const oldChunks = await withTimeout(chunksColl.where('chunkIndex', '>=', chunksToWrite.length).get());
+      for (const od of oldChunks.docs) {
+        await od.ref.delete();
+      }
+    } catch {
+      /* ignore cleanup error */
+    }
+  } else if (!isChunked) {
+    // Clean up any stale chunks if project became small or unchunked
+    try {
+      const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
+      const existing = await withTimeout(chunksColl.get());
+      for (const d of existing.docs) {
+        await d.ref.delete();
+      }
+    } catch {
+      /* ignore cleanup error */
+    }
+  }
+
+  return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number };
+}
+
+/**
+ * Delete a session and its associated chunks from Firestore.
+ */
+export async function deleteCloudSession(uid: string, sessionId: string): Promise<boolean> {
+  const cleanUid = (uid || '').trim();
+  const safeSessionId = cleanSessionId(sessionId);
+  if (!cleanUid || !safeSessionId) return false;
+  const db = getDb();
+  if (!db) return false;
+
+  try {
+    const docRef = sessionDocRef(db, cleanUid, safeSessionId);
+    const snap = await withTimeout(docRef.get());
+    if (snap.exists) {
+      const d = snap.data();
+      if (d && d.ownerUid === cleanUid) {
+        // Delete chunk subcollection docs
+        try {
+          const chunks = await fileChunksCollRef(db, cleanUid, safeSessionId).get();
+          for (const c of chunks.docs) {
+            await c.ref.delete();
+          }
+        } catch {
+          /* ignore */
+        }
+        await docRef.delete();
+      }
+    }
+    return true;
+  } catch (err) {
+    console.warn('[cloudSessions] deleteCloudSession failed:', err);
+    return false;
+  }
+}
