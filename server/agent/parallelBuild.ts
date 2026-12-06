@@ -587,10 +587,15 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   for (const provider of fallbackProviders) {
     if (assigned.length >= partCount) break;
     const list = await listOrEmpty(provider);
-    if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
     while (assigned.length < partCount) {
       const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups);
       if (chosen) {
+        // PAR-L1: the fallback provider is recorded ONLY when a key is
+        // actually leased. A non-empty list whose keys are all unleasable
+        // (leased elsewhere / same unit) is not a fallback — recording it
+        // here would name a provider that leased nothing, e.g. groq when
+        // the key that actually leased came from openrouter.
+        if (!fallbackProviderUsed) fallbackProviderUsed = provider;
         seen.add(chosen.id);
         usedGroups.add(routerKeyGroup(chosen));
         assigned.push(chosen);
@@ -1421,7 +1426,7 @@ export async function runParallelCoders(opts: {
     // the first concrete merge error (write denial / read failure) so the
     // caller can report the real cause instead of the parser diagnosis.
     // `filesOverride` (H13 truncated retry) merges only the listed files.
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string> }> => {
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
@@ -1448,12 +1453,18 @@ export async function runParallelCoders(opts: {
       let writeError: string | undefined;
       let retryableError: string | undefined;
       const perFileErrors: Record<string, string> = {};
+      // PAR-M2: files whose write was DENIED deterministically (a
+      // non-retryable recordError) — the retry excludes exactly these
+      // files, never the whole part. A file with no content in the
+      // output (parse miss) is NOT in this list: it is retryable.
+      const deterministicErrorFiles: string[] = [];
       const recordError = (f: string, msg: string, retryable = false): void => {
         perFileErrors[f] = msg;
         if (retryable) {
           if (!retryableError) retryableError = msg;
-        } else if (!writeError) {
-          writeError = msg;
+        } else {
+          if (!writeError) writeError = msg;
+          if (!deterministicErrorFiles.includes(f)) deterministicErrorFiles.push(f);
         }
       };
       for (const f of files) {
@@ -1555,14 +1566,14 @@ export async function runParallelCoders(opts: {
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
-      return { wroteAny, perFileErrors, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
+      return { wroteAny, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
     // Pass 1 — merge every coder's first attempt (coding chain).
     const wroteAnyByPart: boolean[] = [];
-    const writeErrorByPart: Array<string | undefined> = [];
     const retryableErrorByPart: Array<string | undefined> = [];
     const perFileErrorsByPart: Array<Record<string, string>> = [];
+    const deterministicErrorFilesByPart: Array<string[]> = [];
     const lastTextByPart: Array<string | null> = [];
     for (let i = 0; i < n; i++) {
       const part = parts[i];
@@ -1591,9 +1602,9 @@ export async function runParallelCoders(opts: {
         for (const f of part.files) failedSet.add(f);
         lastTextByPart.push(null);
         wroteAnyByPart.push(false);
-        writeErrorByPart.push(undefined);
         retryableErrorByPart.push(undefined);
         perFileErrorsByPart.push({});
+        deterministicErrorFilesByPart.push([]);
         partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
         onAgentStep?.({
           id: stepIds[i],
@@ -1610,9 +1621,9 @@ export async function runParallelCoders(opts: {
       const merged = await mergePart(i, s.value.text, 1, durationMs);
       const wroteAny = merged.wroteAny;
       wroteAnyByPart.push(wroteAny);
-      writeErrorByPart.push(merged.writeError);
       retryableErrorByPart.push(merged.retryableError);
       perFileErrorsByPart.push(merged.perFileErrors);
+      deterministicErrorFilesByPart.push(merged.deterministicErrorFiles);
       if (!wroteAny) {
         // Server-side log: key id + model + diagnosis only — never key
         // values or the coder's full output.
@@ -1641,12 +1652,21 @@ export async function runParallelCoders(opts: {
     // a prompt that names the failure. A part that wrote even one file
     // is not retried — the main agent finishes its missing files.
     // M26: a part whose merge returned a DETERMINISTIC writeError
-    // (S18 ownership, protected path) is NOT retried: the same writes
-    // would be denied again on the cheap chain. R1 M3: a part whose
-    // only failure is a RETRYABLE content error (Aider SEARCH miss,
-    // read failure — retryableError, no writeError) IS retried, and
-    // the retry hint names that failure so the retry can fix it.
-    const failedIdx = wroteAnyByPart.map((w, i) => (w || writeErrorByPart[i] ? -1 : i)).filter((i) => i >= 0);
+    // (S18 ownership, protected path) is NOT retried for THOSE files:
+    // the same writes would be denied again on the cheap chain. PAR-M2:
+    // the exclusion is PER FILE, not per part — a part with one denied
+    // file and one retryable file IS retried, for the retryable file
+    // only. A part is skipped only when every file is deterministically
+    // denied or already written. R1 M3: a part whose only failure is a
+    // RETRYABLE content error (Aider SEARCH miss, read failure —
+    // retryableError, no writeError) IS retried, and the retry hint
+    // names that failure so the retry can fix it.
+    const failedIdx = wroteAnyByPart.map((w, i) => {
+      if (w) return -1;
+      const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
+      const hasRetryableFile = parts[i].files.some((f) => !denied.has(f) && !writtenSet.has(f));
+      return hasRetryableFile ? i : -1;
+    }).filter((i) => i >= 0);
     if (failedIdx.length && !opts.isCancelled?.()) {
       // Element type carries `| undefined`: the spare list may be
       // shorter than failedIdx (pool short, or a test passing fewer
@@ -1687,14 +1707,19 @@ export async function runParallelCoders(opts: {
           const spare = spareKeys[p];
           const firstText = lastTextByPart[i];
           const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
-          const missing = parts[i].files.filter((f) => !writtenSet.has(f));
+          // PAR-M2: retry only files that are neither written nor
+          // deterministically denied — a denied file is never re-asked
+          // (it would be denied again), and a written file is never
+          // re-written.
+          const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
+          const missing = parts[i].files.filter((f) => !writtenSet.has(f) && !denied.has(f));
           // Truncation is deterministic at the same cap for the whole
           // part, so the retry asks for ONE missing file only — 8000
           // tokens is ample for a single file, and the rest fall to the
           // main agent exactly like a partial success.
           const retryFiles = diagnosis?.kind === 'truncated' && missing.length > 0
             ? missing.slice(0, 1)
-            : parts[i].files;
+            : missing;
           retryFilesByPart.set(i, retryFiles);
           const retryPart: BuildPart = {
             title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
