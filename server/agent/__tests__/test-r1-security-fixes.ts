@@ -250,17 +250,26 @@ await check('M2: transcribe scopes its Groq list by owner', async () => {
 // threaded): the Antigravity coder and the intent-gate Decision call
 // drew the unfiltered pool. Functional coverage lives in
 // test-r2-security-fixes.ts; these source checks pin the threading.
+// 2026-12-06 (4f59430): both paths now thread googleSub (the caller's
+// Firebase uid) alongside ownerKey, so the pool is the caller's own
+// Firestore pool keys (+ shared env keys). Isolation still holds —
+// listRouterKeys reads pool keys only when googleSub is set and every
+// non-env key must pass isRouterKeyVisibleTo(k, ownerKey, googleSub)
+// (server/router/keys.ts); the Decision call draws env + ownerKey-
+// filtered JSON-store keys only (readGeminiKeysFromStores, no googleSub
+// → no pool keys at all). The assertions below pin the current
+// ownerKey + googleSub threading, not the pre-4f59430 spelling.
 await check('M2: Antigravity coder scopes its Gemini list by owner', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'antigravityCoder.ts'), 'utf-8');
-  assert.ok(src.includes('listRouterKeys("gemini", { leaseHolder: holder, ownerKey })'), 'the Antigravity key list must pass ownerKey to listRouterKeys');
+  assert.ok(src.includes('listRouterKeys("gemini", { leaseHolder: holder, ownerKey, googleSub: deps.googleSub ?? undefined })'), 'the Antigravity key list must pass ownerKey and googleSub to listRouterKeys');
   const pb = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'parallelBuild.ts'), 'utf-8');
-  assert.ok(pb.includes('antigravityCoderFn({ ownerKey: runOwnerKey })'), 'runParallelCoders must pass its owner key to the Antigravity coder');
+  assert.ok(pb.includes('antigravityCoderFn({ ownerKey: runOwnerKey, googleSub: runGoogleSub })'), 'runParallelCoders must pass its owner key and Google uid to the Antigravity coder');
 });
 await check('M2: intent-gate Decision call scopes its pool by owner', async () => {
   const gate = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'intentGate.ts'), 'utf-8');
-  assert.ok(gate.includes('return classifyWithFastModel(prompt, ownerKey)'), 'decideIntent must forward ownerKey to the fast-model classifier');
+  assert.ok(gate.includes('return classifyWithFastModel(prompt, ownerKey, googleSub)'), 'decideIntent must forward ownerKey and googleSub to the fast-model classifier');
   const orch = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
-  assert.ok(orch.includes('decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey)'), 'the chat-turn path must pass the caller’s owner key to decideIntent');
+  assert.ok(orch.includes('decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey, turnGoogleSub)'), 'the chat-turn path must pass the caller’s owner key and Google uid to decideIntent');
 });
 
 // ---------------------------------------------------------------------------
