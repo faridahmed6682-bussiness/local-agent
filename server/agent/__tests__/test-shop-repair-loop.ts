@@ -24,6 +24,11 @@
 //   F. Budget charging — executeToolWithLiveEvents counts a repeated
 //      compile failure on execCtx, and repairBudgetCheck blocks when
 //      repairRounds + repeats hits the cap.
+//   G. Verify-path arming — a run_build/run_tests type-error failure
+//      arms the same verdict + repeat tracking as compile_applet (so
+//      the next repair round is guarded); a failure already armed via
+//      compile_applet is a re-arm on its first verify sighting, never
+//      a second charge; generic script failures arm nothing.
 import assert from 'node:assert';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -56,6 +61,7 @@ const {
   normaliseCompileOutput,
   hashCompileOutput,
   noteCompileFailure,
+  RUN_SCRIPT_TYPE_ERROR_RE,
   clearCompileFailureTracking,
   recordCompileVerdict,
   getLastCompileVerdict,
@@ -377,6 +383,122 @@ await check('repairBudgetCheck blocks when repairRounds + repeats hits the cap',
     { nowMs: 2000, deterministicFailure: true },
   );
   assert.equal(open.allowed, true, '1 round + 1 repeat must still allow a repair');
+});
+
+// ---------------------------------------------------------------- G. verify-path arming
+console.log('G — run_build/run_tests arm the F1 guard + repeat tracking:');
+await check('RUN_SCRIPT_TYPE_ERROR_RE matches tsc + checker shapes only', () => {
+  assert.ok(RUN_SCRIPT_TYPE_ERROR_RE.test("src/a.ts(1,1): error TS2339: Property 'x' does not exist."), 'tsc shape must arm');
+  assert.ok(RUN_SCRIPT_TYPE_ERROR_RE.test("src/a.ts:1 [TS2322] Type 'string' is not assignable."), 'checker shape must arm');
+  assert.ok(!RUN_SCRIPT_TYPE_ERROR_RE.test('AssertionError: expected 1 to equal 2'), 'a test assertion failure must not arm');
+  assert.ok(!RUN_SCRIPT_TYPE_ERROR_RE.test("src/App.tsx:4:10: ERROR: Cannot find module './missing'"), 'a vite/esbuild bundling error must not arm');
+  assert.ok(!RUN_SCRIPT_TYPE_ERROR_RE.test('Build failed — something else went wrong'), 'a generic failure must not arm');
+});
+await check('noteCompileFailure fromVerify: 1st verify sighting re-arms, 2nd charges', () => {
+  clearCompileFailureTracking();
+  const dir = path.join(tmp, 'projects', 'session_verify_unit');
+  const err = 'src/a.ts(1,1): error TS2339: x';
+  assert.equal(noteCompileFailure(dir, err), false, 'compile arming stores');
+  assert.equal(noteCompileFailure(dir, err, { fromVerify: true }), false, '1st verify sighting of a compile-armed failure re-arms, must not flag');
+  assert.equal(noteCompileFailure(dir, err, { fromVerify: true }), true, '2nd verify sighting (after a repair round) must flag');
+  assert.equal(noteCompileFailure(dir, err), true, 'a later compile sighting still flags as before');
+  const dir2 = path.join(tmp, 'projects', 'session_verify_unit2');
+  assert.equal(noteCompileFailure(dir2, err, { fromVerify: true }), false, 'a fresh verify failure stores');
+  assert.equal(noteCompileFailure(dir2, err, { fromVerify: true }), true, '2nd identical verify failure flags');
+  clearCompileFailureTracking();
+});
+const VERIFY_TS_ERRORS = [
+  "src/components/ShopContext.tsx(12,3): error TS2339: Property 'promoCode' does not exist on type '{}'.",
+  "src/App.tsx(4,10): error TS2307: Cannot find module './missing'.",
+].join('\n');
+const verifyArmSession = 'session_f1_verify_arm';
+await makeSessionWithPkg(verifyArmSession, { scripts: { build: 'node ./build.mjs', test: 'node ./run-tests.mjs' } }, {
+  'build.mjs': [
+    `console.error(${JSON.stringify(VERIFY_TS_ERRORS)});`,
+    'process.exit(1);',
+  ].join('\n'),
+  'run-tests.mjs': "console.error('AssertionError: expected 1 to equal 2');\nprocess.exit(1);\n",
+});
+await fsp.mkdir(path.join(tmp, 'projects', verifyArmSession, 'node_modules'), { recursive: true });
+clearCompileFailureTracking();
+clearCompileVerdicts();
+const verifyArmCtx: Record<string, unknown> = { sessionId: verifyArmSession };
+await check('a verify-path type-error failure arms the verdict + the config guard', async () => {
+  const first = await executeToolWithLiveEvents('run_build', {}, () => {}, verifyArmCtx);
+  assert.equal(first.success, false, JSON.stringify(first));
+  assert.equal(first.repeatedFailure, undefined, `1st verify failure must not flag: ${JSON.stringify(first)}`);
+  assert.equal(verifyArmCtx.repeatedCompileFailures, undefined, '1st verify failure must not count');
+  const verdict = getLastCompileVerdict(verifyArmSession);
+  assert.ok(verdict && !verdict.ok && verdict.typeErrors, `verify failure must arm a type-error verdict: ${JSON.stringify(verdict)}`);
+  const r = await tool('write_to_file', { TargetFile: 'projects/session_f1_verify_arm/tsconfig.json', CodeContent: '{"compilerOptions":{"strict":false}}' }, verifyArmCtx);
+  assert.ok(typeof r.error === 'string' && r.error.includes('Refused'), `tsconfig write must be refused after a verify-armed verdict: ${JSON.stringify(r)}`);
+});
+await check('2nd identical verify failure injects the note + flag and counts once', async () => {
+  const second = await executeToolWithLiveEvents('run_build', {}, () => {}, verifyArmCtx);
+  assert.equal(second.success, false, JSON.stringify(second));
+  assert.equal(second.repeatedFailure, true, `2nd identical verify failure must flag: ${JSON.stringify(second)}`);
+  assert.ok(String(second.message).includes(REPEATED_COMPILE_FAILURE_NOTE), `2nd verify failure must inject the repeat note: ${String(second.message)}`);
+  assert.equal(verifyArmCtx.repeatedCompileFailures, 1, '2nd identical verify failure must count once on execCtx');
+});
+await check('a generic failure after arming neither clears the verdict nor the guard', async () => {
+  const t = await executeToolWithLiveEvents('run_tests', {}, () => {}, verifyArmCtx);
+  assert.equal(t.success, false, JSON.stringify(t));
+  assert.equal(t.repeatedFailure, undefined, `assertion failure must not flag: ${JSON.stringify(t)}`);
+  assert.equal(verifyArmCtx.repeatedCompileFailures, 1, 'a generic failure must not change the repeat count');
+  const verdict = getLastCompileVerdict(verifyArmSession);
+  assert.ok(verdict && !verdict.ok && verdict.typeErrors, `generic failure must leave the armed verdict intact: ${JSON.stringify(verdict)}`);
+  const r = await tool('write_to_file', { TargetFile: 'projects/session_f1_verify_arm/tsconfig.json', CodeContent: '{"compilerOptions":{"strict":false}}' }, verifyArmCtx);
+  assert.ok(typeof r.error === 'string' && r.error.includes('Refused'), `guard must still refuse after a generic failure: ${JSON.stringify(r)}`);
+});
+const doubleSession = 'session_f1_verify_double';
+await makeSessionWithPkg(doubleSession, { name: 'double', scripts: { build: 'node ./build.mjs' } }, { 'src/broken.ts': BROKEN_V1 });
+clearCompileFailureTracking();
+clearCompileVerdicts();
+const doubleCtx: Record<string, unknown> = { sessionId: doubleSession };
+await check('a compile-armed failure is not charged twice by the verify path', async () => {
+  const c = await tool('compile_applet', {}, doubleCtx);
+  assert.equal(c.success, false, JSON.stringify(c));
+  assert.equal(c.repeatedFailure, undefined, `1st compile failure must not flag: ${JSON.stringify(c)}`);
+  // The verify run reports the same underlying errors (its npm runner
+  // wraps them, so the bytes differ) — it must still not charge: the
+  // failure was already armed by compile_applet, so one failure never
+  // consumes budget twice.
+  await fsp.writeFile(
+    path.join(tmp, 'projects', doubleSession, 'build.mjs'),
+    `console.error(${JSON.stringify(String(c.output))});\nprocess.exit(1);\n`,
+    'utf-8',
+  );
+  await fsp.mkdir(path.join(tmp, 'projects', doubleSession, 'node_modules'), { recursive: true });
+  const first = await executeToolWithLiveEvents('run_build', {}, () => {}, doubleCtx);
+  assert.equal(first.success, false, JSON.stringify(first));
+  assert.equal(first.repeatedFailure, undefined, `1st verify sighting of a compile-armed failure must not flag: ${JSON.stringify(first)}`);
+  assert.equal(doubleCtx.repeatedCompileFailures, undefined, 'one failure must not consume budget twice');
+  const second = await executeToolWithLiveEvents('run_build', {}, () => {}, doubleCtx);
+  assert.equal(second.success, false, JSON.stringify(second));
+  assert.equal(second.repeatedFailure, true, `2nd identical verify failure must flag: ${JSON.stringify(second)}`);
+  assert.equal(doubleCtx.repeatedCompileFailures, 1, 'the repeated verify failure must count exactly once');
+});
+const genericSession = 'session_f1_verify_generic';
+await makeSessionWithPkg(genericSession, { scripts: { build: 'node ./build.mjs', test: 'node ./run-tests.mjs' } }, {
+  'build.mjs': "console.error(\"src/App.tsx:4:10: ERROR: Cannot find module './missing'\");\nprocess.exit(1);\n",
+  'run-tests.mjs': "console.error('AssertionError: expected 1 to equal 2');\nprocess.exit(1);\n",
+});
+await fsp.mkdir(path.join(tmp, 'projects', genericSession, 'node_modules'), { recursive: true });
+clearCompileFailureTracking();
+clearCompileVerdicts();
+const genericCtx: Record<string, unknown> = { sessionId: genericSession };
+await check('generic run failures do not arm the verdict or the guard', async () => {
+  const b = await executeToolWithLiveEvents('run_build', {}, () => {}, genericCtx);
+  assert.equal(b.success, false, JSON.stringify(b));
+  assert.equal(b.repeatedFailure, undefined, `bundling failure must not flag: ${JSON.stringify(b)}`);
+  assert.equal(getLastCompileVerdict(genericSession), null, 'a vite-style bundling failure must not record a verdict');
+  const t = await executeToolWithLiveEvents('run_tests', {}, () => {}, genericCtx);
+  assert.equal(t.success, false, JSON.stringify(t));
+  assert.equal(t.repeatedFailure, undefined, `assertion failure must not flag: ${JSON.stringify(t)}`);
+  assert.equal(getLastCompileVerdict(genericSession), null, 'a test assertion failure must not record a verdict');
+  const r = await tool('write_to_file', { TargetFile: 'projects/session_f1_verify_generic/tsconfig.json', CodeContent: '{"compilerOptions":{}}' }, genericCtx);
+  assert.equal(r.error, undefined, `config write must stay allowed after generic failures: ${JSON.stringify(r)}`);
+  assert.equal(r.success, true, JSON.stringify(r));
 });
 
 summary();

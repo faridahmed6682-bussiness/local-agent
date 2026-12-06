@@ -5552,7 +5552,18 @@ export interface ProjectScriptResult {
   passed?: number;
   failed?: number;
   noScript?: boolean;
+  /** F1: true on the 2nd identical type-error failure onwards (see
+   * RUN_SCRIPT_TYPE_ERROR_RE) — the loops charge it against the
+   * repair budget, same as compile_applet's repeatedFailure. */
+  repeatedFailure?: boolean;
 }
+
+/** F1 (verify-path arming): a runProjectScript failure arms the
+ * guard only when its output names TypeScript type errors — tsc
+ * `error TS…` lines or the in-process checker `[TS…]` shape. A test
+ * assertion failure, a vite/esbuild bundling error, or any other
+ * generic script failure does not arm it. Exported for tests. */
+export const RUN_SCRIPT_TYPE_ERROR_RE = /(?:error TS\d+|\[TS\d+\])/;
 
 /** Last N lines / chars of combined script output — the tail is where
  * failures live. Exported for tests. */
@@ -5984,6 +5995,10 @@ export function hashCompileOutput(output: string): string {
 interface CompileFailureEntry {
   hash: string;
   repeats: number;
+  /** True once the verify path (runProjectScript) has observed this
+   * hash — the first verify sighting of a failure already armed via
+   * compile_applet is a re-arm, not a repeat (see noteCompileFailure). */
+  verifySeen?: boolean;
 }
 /** Audit #5: bounded like the tsc cache — a 32-entry capped FIFO. */
 const COMPILE_FAILURE_MAX_ENTRIES = 32;
@@ -6002,12 +6017,23 @@ export function clearCompileFailureTracking(): void {
  * failures name no files, so the "edit the named files" note would
  * be a lie for them; noteCompileOutcome clears the stored hash for
  * those instead. Exported for tests.
+ *
+ * `fromVerify` (verify-path arming, 2026-12-06): the first verify
+ * sighting of a hash already armed via compile_applet is a RE-ARM,
+ * not a repeat — the model has had no repair round since the compile
+ * verdict, so charging it would bill one failure twice. It only
+ * marks the entry (verifySeen); a LATER verify sighting of the same
+ * hash — after a repair round — is a repeat and returns true.
  */
-export function noteCompileFailure(projectDir: string, output: string): boolean {
+export function noteCompileFailure(projectDir: string, output: string, opts?: { fromVerify?: boolean }): boolean {
   const key = path.resolve(projectDir);
   const hash = hashCompileOutput(output);
   const prev = compileFailureByProject.get(key);
   if (prev && prev.hash === hash) {
+    if (opts?.fromVerify && !prev.verifySeen) {
+      prev.verifySeen = true;
+      return false;
+    }
     prev.repeats += 1;
     return true;
   }
@@ -6015,7 +6041,7 @@ export function noteCompileFailure(projectDir: string, output: string): boolean 
     const oldest = compileFailureByProject.keys().next().value;
     if (oldest !== undefined) compileFailureByProject.delete(oldest);
   }
-  compileFailureByProject.set(key, { hash, repeats: 0 });
+  compileFailureByProject.set(key, { hash, repeats: 0, verifySeen: opts?.fromVerify ?? false });
   return false;
 }
 
@@ -6026,7 +6052,11 @@ export function noteCompileFailure(projectDir: string, output: string): boolean 
  * tracked failure onwards. `trackRepeat` is true only for failures
  * that name source files; every other outcome (success, gate,
  * timeout, crashed check) clears the stored hash — a failure after
- * one of those is not a repeat of the previous check.
+ * one of those is not a repeat of the previous check. `fromVerify`
+ * marks a verdict armed from the runProjectScript verify path
+ * (run_build/run_tests): the first verify sighting of an already
+ * compile-armed failure re-arms instead of charging (see
+ * noteCompileFailure).
  */
 function noteCompileOutcome(
   projectDir: string,
@@ -6035,6 +6065,7 @@ function noteCompileOutcome(
   typeErrors: boolean,
   output: string | undefined,
   trackRepeat: boolean,
+  fromVerify = false,
 ): boolean {
   const key = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
   if (key) recordCompileVerdict(key, { ok, typeErrors, atMs: Date.now() });
@@ -6042,7 +6073,7 @@ function noteCompileOutcome(
     compileFailureByProject.delete(path.resolve(projectDir));
     return false;
   }
-  return noteCompileFailure(projectDir, output);
+  return noteCompileFailure(projectDir, output, { fromVerify });
 }
 
 /** The last compile_applet verdict for one session — the hard
@@ -6562,14 +6593,32 @@ export async function runProjectScript(
   // auto-installed first — the orchestrator (and the user) must be
   // able to tell an install happened before the run.
   const autoInstalledNote = autoInstalled ? ' (dependencies auto-installed before the run)' : '';
+  const scriptOutput = tailProjectScriptOutput(combined.trim());
+  // F1 (verify-path arming, 2026-12-06): the repair loop verifies via
+  // run_build/run_tests, not compile_applet — a type-error failure
+  // here must arm the same verdict + repeat tracking, or the
+  // following repair round runs with no armed guard and the model can
+  // thrash tsconfig.json again. Only type-error failures arm it (a
+  // test assertion failure or a bundling error is not a type error);
+  // a timeout never arms it (the check did not complete). A failure
+  // already armed via compile_applet is a re-arm, not a repeat —
+  // noteCompileOutcome's fromVerify path marks the first verify
+  // sighting instead of charging it, so one failure never consumes
+  // budget twice. A 2nd identical verify failure injects the repeat
+  // note + flag, same as compile_applet.
+  let repeatedVerifyFailure = false;
+  if (!success && !timedOut && RUN_SCRIPT_TYPE_ERROR_RE.test(scriptOutput)) {
+    repeatedVerifyFailure = noteCompileOutcome(projectDir, execCtx?.sessionId, false, true, scriptOutput, true, true);
+  }
   return {
     success,
-    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}${autoInstalledNote}`,
-    output: tailProjectScriptOutput(combined.trim()),
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}${autoInstalledNote}${repeatedVerifyFailure ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
+    output: scriptOutput,
     exitCode,
     durationMs,
     command: commandLabel,
     ...counts,
+    ...(repeatedVerifyFailure ? { repeatedFailure: true } : {}),
   };
 }
 

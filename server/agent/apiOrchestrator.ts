@@ -2556,8 +2556,13 @@ export async function executeToolWithLiveEvents(
   // costs repair budget — the loops' checkRepairBudget closures add
   // this count to repairRounds, so an in-loop compile failure that
   // changes nothing can no longer burn rounds for free. The note
-  // itself is injected by the executor into the result message.
-  if (callName === 'compile_applet' && toolResult.repeatedFailure === true) {
+  // itself is injected by the executor into the result message. The
+  // same charge applies to a 2nd identical type-error failure from
+  // the verify path (run_build/run_tests arm the same tracking in
+  // runProjectScript) — the verify run is where repair rounds are
+  // actually spent, and a failure already armed via compile_applet is
+  // a re-arm there, never a second charge (see noteCompileFailure).
+  if ((callName === 'compile_applet' || callName === 'run_build' || callName === 'run_tests') && toolResult.repeatedFailure === true) {
     execCtx.repeatedCompileFailures = (execCtx.repeatedCompileFailures ?? 0) + 1;
   }
 
@@ -4184,10 +4189,10 @@ export async function runVisualQA(
  */
 // ERR-L5: a noScript result (no build/test script in package.json)
 // is UNVERIFIED, never a pass. The tool contract returns
-// success:true + noScript:true for it (the harness just shipped that
-// shape — do not change it); this verifier records it in `skipped`
-// and the caller must surface it, so a project with no scripts is
-// never reported as "build passed / tests passed".
+// success:true + noScript:true for it (plus the usual run fields:
+// output '', exitCode 0, durationMs, message); this verifier records
+// it in `skipped` and the caller must surface it, so a project with
+// no scripts is never reported as "build passed / tests passed".
 export async function verifyProjectBuildAndTests(
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext,
