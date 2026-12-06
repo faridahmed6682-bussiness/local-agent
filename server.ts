@@ -669,6 +669,12 @@ const legacyAdoptionAttemptedPairings = new Set<string>();
 
 async function startServer() {
   const app = express();
+  // SEC-L7 follow-up (L2): the pair/search/exec throttles key on
+  // req.ip, and behind Render req.ip is the shared proxy address
+  // unless Express trusts the proxy — the 10-attempt bucket would be
+  // effectively global. Render terminates TLS at a single proxy hop,
+  // so trust exactly one.
+  app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
   // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
   // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
@@ -778,7 +784,40 @@ async function startServer() {
   // never initialises a token — so POST /api/auth/pair stays callable
   // but cannot mint a pairing anymore. The endpoints stay in place;
   // nothing invokes them for locking.)
+  // SEC-L7 (full-code audit, Phase 2): pairing attempts were
+  // unthrottled — each success mints a pairing id and writes to
+  // data/pairings.json, so an unbounded caller could grow the registry
+  // without limit (the 256-bit token itself is not brute-forceable).
+  // Small per-IP brake: 10 attempts per 10-minute window; legitimate
+  // pairing is one attempt. Same lazy-prune + bounded-map shape as the
+  // search throttle below. The key is req.ip, which is the real client
+  // IP only because the app trusts one proxy hop (app.set('trust
+  // proxy', 1) in startServer — Render is a single hop); without it
+  // the bucket would be keyed on Render's shared proxy address, i.e.
+  // global.
+  const pairThrottle = new Map<string, { windowStart: number; count: number }>();
+  const PAIR_THROTTLE_MAX = 10;
+  const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
+  function pairAttemptAllowed(req: Request): boolean {
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    if (pairThrottle.size > 1000) {
+      for (const [k, v] of pairThrottle) {
+        if (now - v.windowStart > PAIR_THROTTLE_WINDOW_MS) pairThrottle.delete(k);
+      }
+    }
+    const entry = pairThrottle.get(key);
+    if (!entry || now - entry.windowStart > PAIR_THROTTLE_WINDOW_MS) {
+      pairThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= PAIR_THROTTLE_MAX;
+  }
   app.post('/api/auth/pair', (req, res) => {
+    if (!pairAttemptAllowed(req)) {
+      return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.' });
+    }
     const token = strVal(bodyRecord(req).token).trim();
     if (!token || !checkServerAuthToken(token)) {
       return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
@@ -4094,11 +4133,14 @@ service cloud.firestore {
   });
   app.post('/api/google/signin', toAsyncHandler(async (req, res) => {
     try {
-      const body = bodyRecord(req);
-      // The Firebase ID token. `credential` is accepted as an alias —
-      // the GIS client posted its ID token under that name, and the
-      // value is verified identically either way.
-      const idToken = strVal(body.idToken) || strVal(body.credential);
+      // The Firebase ID token rides ONLY as an Authorization Bearer
+      // header — never in a JSON body. useGoogleAuth.ts sends no body
+      // at all; the old `body.idToken` / `body.credential` reads died
+      // with the GIS client (its credential POST is gone), and a token
+      // in a request body lands in logs and error reports. A missing
+      // header is a 400, same as the old missing-body case.
+      const auth = strVal(req.headers.authorization);
+      const idToken = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length).trim() : '';
       if (!idToken) {
         return res.status(400).json({ success: false, error: 'A Firebase ID token is required — sign in with Google and try again.' });
       }

@@ -213,14 +213,15 @@ export function useGoogleAuth(): GoogleAuthState {
         throw new Error('Google sign-in is not set up yet — the Firebase web config (VITE_FIREBASE_* env vars) is missing on this server.');
       }
       // Firebase popup (user gesture — this call runs inside the click
-      // handler). The ID token is POSTed once for the server exchange
-      // and never stored anywhere on the client.
+      // handler). The ID token rides ONLY as an Authorization Bearer
+      // header for the server exchange — never in a JSON body (a body
+      // token lands in request logs / error reports) and never stored
+      // anywhere on the client.
       const result = await signInWithPopup(auth, new GoogleAuthProvider());
       const idToken = await result.user.getIdToken();
       const res = await fetch('/api/google/signin', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
-        body: JSON.stringify({ idToken }),
+        headers: { Authorization: `Bearer ${idToken}` },
       });
       const data = await parseJsonSafe(res);
       if (!res.ok) {

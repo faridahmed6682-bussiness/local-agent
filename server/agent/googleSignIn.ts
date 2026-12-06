@@ -11,10 +11,12 @@
 // in this file: no JWKS verification, no nonce mint/consume, no
 // `google-auth-library`, no GOOGLE_SIGNIN_CLIENT_ID. The browser signs
 // in with Firebase Auth (Google provider, Firebase client SDK), gets a
-// Firebase ID token, POSTs it to POST /api/google/signin, and the server
-// verifies it with the Admin SDK — `admin.auth().verifyIdToken()` —
-// which checks signature, issuer, audience (the Firebase project) and
-// expiry. No client secret, no code exchange, no callback redirect.
+// Firebase ID token, and sends it to POST /api/google/signin as an
+// `Authorization: Bearer` header — never in a JSON body, never stored —
+// and the server verifies it with the Admin SDK —
+// `admin.auth().verifyIdToken()` — which checks signature, issuer,
+// audience (the Firebase project) and expiry. No client secret, no
+// code exchange, no callback redirect.
 //
 // The Admin SDK is NOT initialised here: durableMemory.ts already
 // initialises the one Admin app per process (env-gated on
@@ -102,9 +104,34 @@ function getAdminAuth(): Auth | null {
 
 /** True when the Firebase Admin SDK is available — i.e. sign-in can be
  * verified on this server. (The GIS Client ID is gone: there is no
- * client id to report anymore; GET /api/google/config reports this.) */
+ * client id to report anymore; GET /api/google/config reports this.)
+ *
+ * Deliberately an env-presence check, re-read on every call — NOT a
+ * "the Admin app initialised" check. The old implementation returned
+ * `getAdminAuth() !== null`, which was wrong in two ways:
+ *   1. It routed through durableMemory's Firestore init, which
+ *      additionally requires AGENT_FIRESTORE_UID — a Firestore concern.
+ *      Token verification needs only the service-account credential;
+ *      the identity store already falls back to a local file without
+ *      a cloud store. A deployment with a valid service account but
+ *      no UID reported sign-in unconfigured even though verification
+ *      would have worked.
+ *   2. initializeApp() is once-per-process, so a live-init check can
+ *      never flip back to false after flipping true in the same
+ *      process — the configured flag could never track the env var.
+ * The value must at least parse as a JSON object (a garbage string is
+ * not a service-account credential). Actual verification still fails
+ * closed: defaultVerifyIdToken throws when the Admin SDK is
+ * unavailable, whatever this reports. */
 export function isGoogleSignInConfigured(): boolean {
-  return getAdminAuth() !== null;
+  const json = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!json) return false;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
