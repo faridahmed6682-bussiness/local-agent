@@ -2411,6 +2411,36 @@ const BROWSER_JOB_TOOLS = new Set(['browse_job', 'browse_task', 'browse_resume']
 const LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
+/**
+ * BVF §1 step 5 — the post-parallel-build note the main agent sees in the
+ * omo_coordinate result. Verbatim the previous note, plus one sentence
+ * when the plan named scaffold files no parsed part owned: the main agent
+ * is told exactly which file was planned-but-unassigned and where to
+ * write it itself, so a normaliser/scaffold regression can no longer
+ * lose a file silently. Plus, when the scaffold guarantee generated files
+ * server-side (optional third arg), one sentence naming them — they also
+ * join writtenFiles, so the do-NOT-rewrite coverage holds either way.
+ * Exported for tests.
+ */
+export function parallelBuildSummaryNote(
+  pb: { writtenFiles: string[]; failedFiles: string[]; unassignedPlanFiles?: string[] },
+  sessionId?: string,
+  scaffoldCreated: string[] = [],
+): string {
+  const scaffoldSentence = scaffoldCreated.length
+    ? `Scaffold files generated server-side from the template (the coders were never asked to write them): ${scaffoldCreated.join(', ')} — do NOT rewrite them. `
+    : '';
+  const base = pb.writtenFiles.length
+    ? `Parallel background coders already wrote these files — do NOT rewrite them: ${pb.writtenFiles.join(', ')}. ${scaffoldSentence}${pb.failedFiles.length ? `Still to do — write them yourself: ${pb.failedFiles.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`
+    : `Parallel background coders could not write any files. Build them yourself with write_to_file as planned (${pb.failedFiles.join(', ') || 'no output'}).`;
+  if (!pb.unassignedPlanFiles?.length) return base;
+  const lines = pb.unassignedPlanFiles.map((f) => {
+    const name = f.split('/').pop() || f;
+    return `${name} was planned but never assigned to a coder — write it yourself at ${f}`;
+  });
+  return `${base} Planned but never assigned to a coder: ${lines.join('; ')}.`;
+}
+
 export async function executeToolWithLiveEvents(
   callName: string,
   callArgs: unknown,
@@ -2561,9 +2591,7 @@ export async function executeToolWithLiveEvents(
         })),
         writtenFiles: pb.writtenFiles,
         failedFiles: pb.failedFiles,
-        note: pb.writtenFiles.length
-          ? `Parallel background coders already wrote these files — do NOT rewrite them: ${pb.writtenFiles.join(', ')}. ${scaffoldCreated.length ? `Scaffold files generated server-side from the template (the coders were never asked to write them): ${scaffoldCreated.join(', ')} — do NOT rewrite them. ` : ''}${pb.failedFiles.length ? `Still to do — write them yourself: ${pb.failedFiles.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`
-          : `Parallel background coders could not write any files. Build them yourself with write_to_file as planned (${pb.failedFiles.join(', ') || 'no output'}).`,
+        note: parallelBuildSummaryNote(pb, execCtx.sessionId, scaffoldCreated),
       };
       toolResult = {
         parallelBuild: summary,

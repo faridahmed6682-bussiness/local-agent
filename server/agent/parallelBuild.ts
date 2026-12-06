@@ -172,6 +172,10 @@ export interface ParallelBuildResult {
   writtenFiles: string[];
   failedFiles: string[];
   skippedFiles: string[];
+  /** BVF §1 step 5: scaffold files the raw plan named but no parsed part
+   * owned (planned-but-unassigned) — surfaced in the post-build note so
+   * the main agent writes them itself instead of never hearing of them. */
+  unassignedPlanFiles?: string[];
   previewUrl?: string;
   deployedHtml?: string;
   startedAt: number;
@@ -359,6 +363,46 @@ function minePlanFiles(planText: string, sessionId?: string): string[] {
     const prev = m.index > 0 ? planText[m.index - 1] : '';
     if (prev === '/' || prev === '.' || /[A-Za-z0-9_-]/.test(prev)) continue;
     collect(m[1]);
+  }
+  return found;
+}
+
+/** Scaffold files the planner prompt requires for a fresh React build
+ * (plan §1: package.json, vite.config.ts, tsconfig.json, index.html,
+ * src/main.tsx, src/index.css). */
+export const PLAN_SCAFFOLD_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'src/main.tsx', 'src/index.css'] as const;
+
+/**
+ * BVF §1 step 5: scaffold files the raw plan text names but no parsed
+ * part owns — the silent path where the normaliser drops a bare scaffold
+ * name (package.json) before any coder ever sees it. Compares the RAW
+ * plan text against the parsed parts on the session target, and mines the
+ * raw text WITHOUT normalizePlanFile: that function's protected-file
+ * rejection is exactly what drops the names, so routing the comparison
+ * through it would reproduce the silence this exists to catch. Returns
+ * session-target paths (projects/<session>/package.json, …) so the
+ * caller can tell the main agent exactly where to write them.
+ */
+export function findUnassignedScaffoldFiles(planText: string, parts: BuildPart[], sessionId?: string): string[] {
+  const assigned = new Set<string>();
+  for (const p of parts) {
+    for (const f of p.files) assigned.add(sessionTargetKey(f, sessionId));
+  }
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const name of PLAN_SCAFFOLD_FILES) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Optional projects/<session>/ prefix; the name must not be the tail
+    // of a longer path (src/vite.config.ts is not the root scaffold) or
+    // of a longer word (my-package.json is not package.json).
+    const re = new RegExp(`(?:^|[^A-Za-z0-9_./-])((?:projects\\/[A-Za-z0-9_-]+\\/)?${escaped})(?![A-Za-z0-9_.-])`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(planText))) {
+      const target = sessionTargetKey(m[1], sessionId);
+      if (assigned.has(target) || seen.has(target)) continue;
+      seen.add(target);
+      found.push(target);
+    }
   }
   return found;
 }
@@ -1926,6 +1970,10 @@ export async function tryRunParallelBuild(opts: {
   if (result.ran && !result.cancelled) {
     markParallelBuildDone(opts.sessionId);
     opts.execCtx.parallelBuildRan = true;
+    // BVF §1 step 5: surface scaffold files the plan named but no part
+    // owned, even when the parse dropped them — the main agent is told
+    // to write them itself (apiOrchestrator note below).
+    result.unassignedPlanFiles = findUnassignedScaffoldFiles(opts.planText, result.parts, opts.sessionId);
   }
   return result;
 }

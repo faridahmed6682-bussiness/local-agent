@@ -5895,6 +5895,73 @@ async function tscRunFingerprint(projectDir: string, files: string[]): Promise<s
   return parts.join('|');
 }
 
+/** Scaffold files a fresh React/Vite + TypeScript session project needs
+ * before install/compile/verify can do anything real. */
+export const REACT_SCAFFOLD_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json'] as const;
+
+/** BVF §1 step 4 — hard gate before verify/install. A session project
+ * that is React but has no package.json is a project
+ * whose scaffold was never written: the old honest no-op
+ * (success:true/noScript) hid that behind a 0.1s "nothing to build".
+ * Returns the missing scaffold files when the gate fires, or null when
+ * it does not (not a React session → keep the honest no-op;
+ * package.json present → normal path). Shared by runProjectScript and
+ * the install_applet_package / compile_applet entry paths so all three
+ * fail the same way; exported for tests.
+ *
+ * React signal, NOT bare .ts: a .tsx file is JSX and therefore React,
+ * and a .ts file that imports react is too. A lone .ts file with no
+ * react import is not a React project — it keeps the honest no-op. */
+export async function missingReactScaffold(projectDir: string): Promise<string[] | null> {
+  try {
+    await fs.stat(path.join(projectDir, 'package.json'));
+    return null;
+  } catch {
+    // No package.json — only a React session (TS files present) gates.
+  }
+  let tsFiles: string[] = [];
+  try {
+    tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']);
+  } catch {
+    /* fall through — no listable TS files means no gate */
+  }
+  if (tsFiles.some((f) => f.endsWith('.tsx'))) return missingScaffoldFiles(projectDir);
+  for (const f of tsFiles) {
+    try {
+      const head = (await fs.readFile(f, 'utf-8')).slice(0, 8192);
+      if (/\bfrom\s+['"]react['"]/.test(head) || /require\(\s*['"]react['"]\)/.test(head) || /react\/jsx-runtime/.test(head)) {
+        return missingScaffoldFiles(projectDir);
+      }
+    } catch {
+      /* unreadable file — ignore it */
+    }
+  }
+  return null;
+}
+
+async function missingScaffoldFiles(projectDir: string): Promise<string[]> {
+  const missing: string[] = ['package.json'];
+  for (const f of REACT_SCAFFOLD_FILES.slice(1)) {
+    try {
+      await fs.stat(path.join(projectDir, f));
+    } catch {
+      missing.push(f);
+    }
+  }
+  return missing;
+}
+
+/** Canonical gate message (BVF audit 06:45): ONE consistent message
+ * shared by the §1 step-4 gates (runProjectScript, install entry,
+ * compile entry) and the §3 step-2 compile/lint fail-fast, with only
+ * the leading verb adapted to the entry point. The coordinator dedupes
+ * this into a shared constant at integration; the literal wording here
+ * is exact so that merge is trivial. */
+export function reactScaffoldGateMessage(action: 'build' | 'test' | 'install' | 'compile' | 'lint'): string {
+  const again = action === 'compile' ? 'compile again.' : action === 'lint' ? 'lint again.' : 'try again.';
+  return `Cannot ${action} — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and ${again}`;
+}
+
 /** Run the session project's test/build script. Exported for tests and
  * for verifyBuiltSite (apiOrchestrator.ts). Returns `{ error }` for
  * owner / session refusals (same shape as run_command), otherwise a
@@ -5916,6 +5983,14 @@ export async function runProjectScript(
     pkg = JSON.parse(await fs.readFile(path.join(projectDir, 'package.json'), 'utf-8')) as Record<string, unknown>;
   } catch (err: unknown) {
     if (err instanceof Error && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
+      // BVF §1 step 4: a React session (TS files, no package.json) must
+      // fail loudly here instead of the honest no-op — the scaffold was
+      // never written and there is nothing real to verify. Non-React
+      // sessions (no TS files) keep the honest no-op below.
+      const missing = await missingReactScaffold(projectDir);
+      if (missing) {
+        return { success: false, message: reactScaffoldGateMessage(kind), output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+      }
       return { success: true, message: `No package.json in this session project — nothing to ${kind === 'test' ? 'test' : 'build'}.`, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
     }
     return { success: false, message: `Cannot run ${kind} — package.json could not be read: ${err instanceof Error ? err.message : String(err)}`, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
@@ -6935,6 +7010,12 @@ export async function executeServerTool(
         // derive what the project is missing (below).
         const owned = await ownedSessionProjectDir(execCtx);
         if ('error' in owned) return { error: owned.error };
+        // BVF §1 step 4: hard gate — a React session with no package.json
+        // has no scaffold to install into (npm would escape to the repo
+        // root); fail loudly instead of reporting a success that landed
+        // nowhere. Non-React sessions pass through unchanged.
+        const missingScaffold = await missingReactScaffold(owned.dir);
+        if (missingScaffold) return { error: reactScaffoldGateMessage('install') };
         let derivedInstall = false;
         if (packages.length === 0) {
           // 2026-12-06: the cheap model emits install calls with no
@@ -7248,6 +7329,17 @@ export async function executeServerTool(
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        // BVF §1 step 4: hard gate at the entry, before either checker
+        // branch — a React session with no package.json cannot compile
+        // meaningfully. Same canonical message as the §3 step-2 fail-fast
+        // inside the in-process branch (one shared helper), so the two
+        // layers are indistinguishable and either one firing reports the
+        // same diagnosable failure. (This entry gate fires first; the
+        // in-process check is the second layer if the entry gate is ever
+        // bypassed.)
+        if (await missingReactScaffold(projectDir)) {
+          return { success: false, message: reactScaffoldGateMessage('compile'), output: '' };
+        }
         const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {
           // BVF compile (plan §3 step 2): without package.json the
