@@ -14,10 +14,12 @@
 // GITHUB_MCP_ALLOWED_REPOS env var (the env half of the effective
 // list); the pure functions need nothing else.
 //
-// NOTE: runs against the TEMPORARY R3 stubs at server/agent/repoWork.ts
-// and server/agent/repoWorkPublish.ts (pure functions implemented for
-// real per spec; publish gate env-only). Final green run must happen
-// against the real R1/R2 modules after integration.
+// NOTE: runs against the REAL R1/R2 modules after integration
+// (server/agent/repoWork.ts + repoWorkPublish.ts). The allow-list is
+// driven through the GITHUB_MCP_ALLOWED_REPOS env var (the env half
+// of the effective list); the pure functions need nothing else. The
+// gate's verified-identity step is stubbed via UID_DEPS — the
+// allow-list itself still comes from the default (env) read path.
 import assert from 'node:assert';
 import {
   parseRepoWorkRequest,
@@ -26,7 +28,7 @@ import {
   buildRepoWorkPrBody,
   type RepoWorkState,
 } from '../repoWork.ts';
-import { assertRepoWorkPublishAllowed } from '../repoWorkPublish.ts';
+import { assertRepoWorkPublishAllowed, type RepoWorkPublishDeps } from '../repoWorkPublish.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -69,6 +71,10 @@ function setAllowList(value: string | undefined): void {
 }
 
 const LISTED_REPO = 'owner/allowed-repo';
+// R2's real gate also requires a verified identity (resolveUid) —
+// the R3 stub was env-only. Stub only the identity; the allow-list
+// itself still comes from the default (env) read path.
+const UID_DEPS: RepoWorkPublishDeps = { resolveUid: async () => 'test-uid' };
 const GOOD_BRANCH = 'repo-work/issue-123-fix-the-login-bug';
 
 function baseState(overrides: Partial<RepoWorkState> = {}): RepoWorkState {
@@ -93,64 +99,64 @@ try {
   // -----------------------------------------------------------------------
   await expectRefused('allow-list: empty list (env unset) refuses every repo', async () => {
     setAllowList(undefined);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
-  }, 'allowed repos list');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH, UID_DEPS);
+  }, 'allow-list is empty');
 
   await expectRefused('allow-list: empty list (env blank) refuses every repo', async () => {
     setAllowList('');
-    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
-  }, 'allowed repos list');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH, UID_DEPS);
+  }, 'allow-list is empty');
 
   await expectRefused('allow-list: non-listed repo refused', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed('owner/other-repo', GOOD_BRANCH);
-  }, 'not in the allowed repos list');
+    await assertRepoWorkPublishAllowed('owner/other-repo', GOOD_BRANCH, UID_DEPS);
+  }, 'not in the GitHub allow-list');
 
   await check('allow-list: listed repo allowed', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH, UID_DEPS);
   });
 
   await check('allow-list: match is case-insensitive (GitHub names are)', async () => {
     setAllowList('Owner/Allowed-Repo');
-    await assertRepoWorkPublishAllowed('owner/allowed-repo', GOOD_BRANCH);
-    await assertRepoWorkPublishAllowed('OWNER/ALLOWED-REPO', GOOD_BRANCH);
+    await assertRepoWorkPublishAllowed('owner/allowed-repo', GOOD_BRANCH, UID_DEPS);
+    await assertRepoWorkPublishAllowed('OWNER/ALLOWED-REPO', GOOD_BRANCH, UID_DEPS);
   });
 
   await check('allow-list: env entries are trimmed, bad entries dropped', async () => {
     setAllowList(`  ${LISTED_REPO} , not-a-repo , other/other `);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH);
-    await assertRepoWorkPublishAllowed('other/other', GOOD_BRANCH);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH, UID_DEPS);
+    await assertRepoWorkPublishAllowed('other/other', GOOD_BRANCH, UID_DEPS);
   });
 
   await expectRefused('allow-list: malformed repo arg refused (no slash)', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed('not-a-repo', GOOD_BRANCH);
-  }, 'malformed repo');
+    await assertRepoWorkPublishAllowed('not-a-repo', GOOD_BRANCH, UID_DEPS);
+  }, 'must be "owner/name"');
 
   await expectRefused('allow-list: malformed repo arg refused (empty)', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed('', GOOD_BRANCH);
-  }, 'malformed repo');
+    await assertRepoWorkPublishAllowed('', GOOD_BRANCH, UID_DEPS);
+  }, 'must be "owner/name"');
 
   await expectRefused('allow-list: protected branch refused even when repo is listed', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, 'main');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'main', UID_DEPS);
   }, 'protected branch');
 
   await expectRefused('allow-list: protected branch refused (master, case variant)', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, 'MASTER');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'MASTER', UID_DEPS);
   }, 'protected branch');
 
   await expectRefused('allow-list: non-repo-work branch refused (new-branch-only)', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, 'feature/fix-login');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'feature/fix-login', UID_DEPS);
   }, 'repo-work/*');
 
   await expectRefused('allow-list: traversal branch to a protected branch refused', async () => {
     setAllowList(LISTED_REPO);
-    await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/../main');
+    await assertRepoWorkPublishAllowed(LISTED_REPO, 'repo-work/../main', UID_DEPS);
   }, 'protected branch');
 
   // -----------------------------------------------------------------------

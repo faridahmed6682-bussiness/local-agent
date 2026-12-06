@@ -41,12 +41,12 @@
 //   (dist/common/types.js:195-220): `number`, `html_url`, `head.ref`,
 //   `base.ref`, `state`.
 //
-// Protected branches: isProtectedBranch is implemented LOCALLY here
-// (main/master, case-insensitive, trimmed). Slice R1 is building the
-// same helper in repoWork.ts in parallel — this local copy is
-// DELIBERATE so R2 stays independent (repoWork.ts does not exist in
-// this worktree). FLAG FOR THE INTEGRATOR: unify the two copies and
-// delete this one once repoWork.ts lands; do not let both drift.
+// Protected branches: isProtectedBranch lives in repoWork.ts (R1) —
+// the single implementation, with '.' / '..' normalization, trim and
+// case-folding. It is re-exported here so existing import sites
+// (R2's publish suite) keep working; there is exactly ONE copy.
+import { isProtectedBranch } from './repoWork.ts';
+export { isProtectedBranch } from './repoWork.ts';
 import { googleUidForPairing } from './googleSignIn.ts';
 import { executeMcpTool, type McpTurnContext } from '../mcp/tools.ts';
 import { isGitHubWriteAllowed, resolveGitHubAllowedRepos } from '../mcp/servers/github.ts';
@@ -69,18 +69,6 @@ export function parseRepoWorkRepo(repo: string): RepoWorkRepoParts {
     );
   }
   return { owner: parts[0], repo: parts[1] };
-}
-
-/**
- * Local protected-branch check (see file header — DUPLICATED with R1's
- * repoWork.ts copy on purpose; the integrator must unify them).
- * main/master, case-insensitive, trimmed. A branch equal to the base
- * branch is also protected — checked by the caller, which knows the
- * base branch.
- */
-export function isProtectedBranch(branch: string): boolean {
-  const clean = (branch || '').trim().toLowerCase();
-  return clean === 'main' || clean === 'master';
 }
 
 /** Test seams. Production call sites pass no deps (defaults below). */
@@ -132,9 +120,11 @@ function resolveDeps(deps?: RepoWorkPublishDeps): {
  * Guard: throws a loud, specific error unless ALL of these hold:
  * - repo parses as "owner/name";
  * - branch is non-empty and not a protected branch (main/master,
- *   case-insensitive, trimmed);
+ *   case-insensitive, trimmed, after '.' / '..' resolution);
  * - branch is not the base branch (when deps.baseBranch is known —
  *   publishRepoWorkChange always supplies it);
+ * - branch starts with "repo-work/" (repo-work mode publishes only
+ *   to its own derived branches — never to an arbitrary branch);
  * - the pairing resolves to a verified uid (no identity => no publish);
  * - the repo is in the allow-list, re-checked at CALL time through the
  *   same read path the MCP gate uses (resolveGitHubAllowedRepos:
@@ -167,6 +157,13 @@ export async function assertRepoWorkPublishAllowed(
     throw new Error(
       `Repo-work publish refused: branch "${cleanBranch}" is the base branch (${baseBranch}). `
       + 'Publish to a new branch, never to the base branch.',
+    );
+  }
+  if (!cleanBranch.toLowerCase().startsWith('repo-work/')) {
+    throw new Error(
+      `Repo-work publish refused: branch "${cleanBranch}" is not a repo-work branch — `
+      + 'repo-work publishes only to branches derived by deriveRepoWorkBranch (repo-work/*), '
+      + 'never to an arbitrary branch.',
     );
   }
   const d = resolveDeps(deps);

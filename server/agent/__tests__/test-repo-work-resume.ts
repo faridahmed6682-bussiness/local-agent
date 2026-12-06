@@ -15,10 +15,10 @@
 // tmpfs) and the process chdirs there BEFORE importing the stub, the
 // same pattern as test-agent-github-pairing.ts.
 //
-// NOTE: runs against the TEMPORARY R3 stubs at server/agent/repoWork.ts
-// (checkpoint = cwd-relative JSON files; resumeRepoWork is a stub
-// invention — it is NOT in the spec'd interface, see R3 report).
-// Final green run must happen against the real R1/R2 modules.
+// NOTE: runs against the REAL R1 module (server/agent/repoWork.ts)
+// after integration — the checkpoint store is the existing
+// turn-checkpoint store, and resumeRepoWork follows the adopted R3
+// semantics (unknown session → null, 'failed' → as-is).
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';

@@ -422,45 +422,39 @@ export interface ResumeRepoWorkDeps {
 /**
  * Resume an interrupted repo-work run from its checkpoint — the narrow
  * entry point the R3 resume suite pins (spec addition from R3,
- * 2026-12-07). Semantics, exactly:
- *   - no checkpoint → THROW a loud error (never silently start a new
- *     task);
- *   - 'pushed' / 'pr-opened' / 'done' → the state AS-IS — deps.publish
- *     is NEVER called (a pushed branch is never re-pushed, an opened
- *     PR is never re-opened), existing prUrl/prNumber are kept;
+ * 2026-12-07). Semantics, exactly (coordinator decision at
+ * integration, 2026-12-07 — R3's committed expectations ADOPTED):
+ *   - no checkpoint → return NULL (the caller decides what "no run
+ *     to resume" means; never silently start a new task, never throw
+ *     for a plain absence);
+ *   - 'pushed' / 'pr-opened' / 'done' / 'failed' → the state AS-IS —
+ *     deps.publish is NEVER called (a pushed branch is never
+ *     re-pushed, an opened PR is never re-opened, a failed run is
+ *     never re-run by resume), existing prUrl/prNumber/error kept;
  *   - 'changed' → run deps.runTests (when given; when not given the
  *     testSummary is left unchanged and the run STILL advances), set
  *     phase to 'tested', persist via saveRepoWorkCheckpoint, return
  *     the updated state;
- *   - any other phase ('imported', 'issue-read', 'tested', 'failed')
- *     → THROW a loud "unsupported resume phase" error (do not silently
- *     re-run earlier phases — those need the full flow in
- *     runRepoWorkFlow / the orchestrator).
+ *   - any other phase ('imported', 'issue-read', 'tested') → THROW a
+ *     loud "unsupported resume phase" error (do not silently re-run
+ *     earlier phases — those need the full flow in runRepoWorkFlow /
+ *     the orchestrator).
  * A throwing test step propagates loudly and leaves the checkpoint
  * untouched, so the resume can be retried.
- *
- * CONFLICT NOTE (2026-12-07): R3's committed resume suite
- * (test-repo-work-resume.ts @ cafcc17) expects the OPPOSITE on three
- * points — unknown session → null (not throw), phase 'failed' →
- * as-is (not throw), and runTests returning a plain string. This
- * function follows the coordinator-relayed R3 spec above; the string
- * return shape from runTests is still accepted (union type) so the
- * committed suite's 'changed' check passes, but its unknown-session
- * and 'failed' checks will fail until R3 updates the suite to the new
- * spec (or the spec is reverted). See REPO-WORK-R1-REPORT.md.
  */
 export async function resumeRepoWork(
   sessionId: string,
   deps?: ResumeRepoWorkDeps,
-): Promise<RepoWorkState> {
+): Promise<RepoWorkState | null> {
   const state = await loadRepoWorkCheckpoint(sessionId);
   if (!state) {
-    throw new Error(
-      `Repo-work resume refused: no checkpoint found for session "${sessionId}" — there is no interrupted repo-work run to resume, so refusing rather than silently starting a new task.`,
-    );
+    // No checkpoint: nothing to resume. Null (not a throw) — the
+    // caller distinguishes "no interrupted run" from a real failure.
+    return null;
   }
-  if (state.phase === 'pushed' || state.phase === 'pr-opened' || state.phase === 'done') {
-    // Terminal (or pushed with no PR yet): never call deps.publish.
+  if (state.phase === 'pushed' || state.phase === 'pr-opened' || state.phase === 'done'
+    || state.phase === 'failed') {
+    // Terminal / failed: return as-is, never call deps.publish.
     return state;
   }
   if (state.phase === 'changed') {
@@ -474,7 +468,7 @@ export async function resumeRepoWork(
     return next;
   }
   throw new Error(
-    `Repo-work resume refused: unsupported resume phase '${state.phase}' for session "${sessionId}" — only 'changed' (run the tests, advance to 'tested') and 'pushed' / 'pr-opened' / 'done' (return as-is) can be resumed this way; earlier phases need the full flow.`,
+    `Repo-work resume refused: unsupported resume phase '${state.phase}' for session "${sessionId}" — only 'changed' (run the tests, advance to 'tested') and 'pushed' / 'pr-opened' / 'done' / 'failed' (return as-is) can be resumed this way; earlier phases need the full flow.`,
   );
 }
 
@@ -761,8 +755,8 @@ export const REPO_WORK_PUBLISH_MODULE_MISSING_MESSAGE =
 
 /**
  * Load the R2 publish module (server/agent/repoWorkPublish.ts) via
- * dynamic import — it is built in parallel and does NOT exist in this
- * worktree yet, so it must never be a static import. Throws LOUDLY
+ * dynamic import — it stays a dynamic import (not a static one) so
+ * the publish step loads lazily at the point of use. Throws LOUDLY
  * (never returns a stub, never silently skips the push/PR step) when
  * the module cannot be loaded or does not export
  * publishRepoWorkChange.
@@ -770,11 +764,10 @@ export const REPO_WORK_PUBLISH_MODULE_MISSING_MESSAGE =
 export async function loadRepoWorkPublish(): Promise<RepoWorkPublishModule> {
   let mod: unknown;
   try {
-    // Non-literal specifier ON PURPOSE: the module does not exist in
-    // this worktree yet (R2 builds it in parallel), and a literal
-    // './repoWorkPublish.ts' would fail tsc (TS2307) until it lands.
-    // A computed specifier is typed Promise<any> and resolves at
-    // runtime; the export check below is the real guard.
+    // Non-literal specifier ON PURPOSE: a computed specifier is typed
+    // Promise<any> and resolves at runtime; the export check below is
+    // the real guard. (The module now exists in this worktree; the
+    // dynamic import is kept so the publish step loads lazily.)
     const specifier = './repoWorkPublish.ts';
     mod = await import(specifier);
   } catch (err) {

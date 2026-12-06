@@ -13,11 +13,12 @@
 // 5. runRepoWorkFlow resume — completed phases are skipped; the publish
 //    step is NEVER called when the resumed phase is 'pushed' or
 //    'pr-opened' (the existing PR URL is reported instead).
-// Plus the resumeRepoWork contract (R3 spec addition, 2026-12-07):
-// unknown session throws, pushed/pr-opened/done return as-is (publish
-// never called), changed advances to tested via runTests (or with the
-// summary unchanged when no runner is given), any other phase throws
-// "unsupported resume phase".
+// Plus the resumeRepoWork contract (R3 spec addition, 2026-12-07;
+// coordinator decision at integration: R3's expectations ADOPTED):
+// unknown session returns null, pushed/pr-opened/done/failed return
+// as-is (publish never called), changed advances to tested via
+// runTests (or with the summary unchanged when no runner is given),
+// any other phase throws "unsupported resume phase".
 //
 // No live GitHub, no MCP server, no model calls: every flow step is a
 // mock. Checkpoints live in a temp dir under $HOME (never /tmp —
@@ -397,15 +398,30 @@ try {
     assert.strictEqual(reloaded?.phase, 'tested');
   });
 
-  await check('resumeRepoWork: unknown session throws loudly (never starts a new task)', async () => {
-    await assert.rejects(
-      resumeRepoWork('sess_no_such_session', { publish: async () => ({}) }),
-      /no checkpoint found/i,
-    );
+  await check('resumeRepoWork: unknown session returns null (never starts a new task)', async () => {
+    const resumed = await resumeRepoWork('sess_no_such_session', { publish: async () => ({}) });
+    assert.strictEqual(resumed, null);
+  });
+
+  await check('resumeRepoWork: failed returns as-is, publish never called', async () => {
+    const state = fullState({ sessionId: 'sess_flow_rr_failed', phase: 'failed', error: 'npm test: 2 failures' });
+    delete state.prNumber;
+    delete state.prUrl;
+    await saveRepoWorkCheckpoint(state);
+    let publishCalls = 0;
+    const resumed = await resumeRepoWork(state.sessionId, {
+      publish: async () => {
+        publishCalls += 1;
+        return {};
+      },
+    });
+    assert.strictEqual(publishCalls, 0);
+    assert.strictEqual(resumed?.phase, 'failed');
+    assert.strictEqual(resumed?.error, 'npm test: 2 failures');
   });
 
   await check('resumeRepoWork: unsupported phases throw loudly', async () => {
-    for (const phase of ['imported', 'issue-read', 'tested', 'failed'] as const) {
+    for (const phase of ['imported', 'issue-read', 'tested'] as const) {
       const state = fullState({ sessionId: `sess_flow_rr_${phase}`, phase });
       await saveRepoWorkCheckpoint(state);
       await assert.rejects(
