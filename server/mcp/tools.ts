@@ -45,6 +45,15 @@ import { isMcpServerEnabledForUser } from './config.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
+import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
+import {
+  isRailwayDestructiveTool,
+  isRailwayWriteTool,
+  isRailwayWriteEnabledForTurn,
+  railwayDestructiveGate,
+  isRailwayDestructiveExplicitlyRequested,
+  isRailwayDeployPathAllowed,
+} from './servers/railway.ts';
 import {
   MCP_CALL_RATE_LIMIT,
   MCP_CALL_RATE_WINDOW_MS,
@@ -55,10 +64,17 @@ import {
 
 /** The turn context MCP needs: the verified uid + the pairing slot.
 // Mirrors the fields ToolExecutionContext already carries — pass the
-// orchestrator's execCtx straight through. */
+// orchestrator's execCtx straight through. `userMessage` is the
+// turn's raw user prompt (threaded by the agent loops): the Railway
+// destructive gate reads it to decide whether the USER explicitly
+// asked for a destructive action this turn — never model output.
+// `sessionId` bounds Railway `deploy`: its `path` arg must resolve
+// inside this turn's own project directory. */
 export interface McpTurnContext {
   googleSub?: string | null;
   pairingId?: string | null;
+  userMessage?: string | null;
+  sessionId?: string | null;
 }
 
 /** Test seams. Production call sites pass no deps (defaults below). */
@@ -73,6 +89,18 @@ export interface McpToolsDeps {
   /** H3 test seam: whether this turn may run Supabase write tools.
    * Default: isSupabaseWriteEnabledForTurn(uid). */
   supabaseWriteEnabled?: (uid: string) => Promise<boolean>;
+  /** H3 test seam: whether this turn may run Stripe write tools.
+   * Default: isStripeWriteEnabledForTurn(uid). */
+  stripeWriteEnabled?: (uid: string) => Promise<boolean>;
+  /** H3 test seam: whether the turn's user message explicitly asked
+   * for a Railway destructive tool. Default:
+   * isRailwayDestructiveExplicitlyRequested(userMessage, toolName).
+   * The flag must come from the user's own words — never from model
+   * output or tool args. */
+  railwayDestructiveExplicit?: (userMessage: string | null | undefined, toolName: string) => boolean;
+  /** H3 test seam: whether this turn may run Railway non-destructive
+   * write tools. Default: isRailwayWriteEnabledForTurn(uid). */
+  railwayWriteEnabled?: (uid: string) => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +361,21 @@ export function mcpToOpenAITools(declarations: FunctionDeclaration[]): Array<Rec
  *   read-only mode and the call is refused here as well as by the
  *   server itself (which hides write tools and throws in
  *   read-only mode).
+ * - Stripe write tools run only when writes are explicitly enabled
+ *   for the turn (per-user doc writeEnabled or
+ *   STRIPE_MCP_ALLOW_WRITES=1). The proxy has no --read-only flag,
+ *   so this gate is the only backstop.
+ * - Railway destructive tools (delete/remove/redeploy/scale/...)
+ *   run only when the turn's user message explicitly asked for that
+ *   action (see isRailwayDestructiveExplicitlyRequested); `deploy`
+ *   additionally requires its `path` arg inside the turn's own
+ *   project directory.
+ * - Railway NON-destructive write tools (create_project,
+ *   create_service, create_volume, generate_domain, ...) run only
+ *   when writes are explicitly enabled for the turn (per-user doc
+ *   writeEnabled or RAILWAY_MCP_ALLOW_WRITES=1); otherwise Railway
+ *   is read-only. Destructive tools are not covered by this flag —
+ *   they need the explicit ask above regardless.
  *
  * Low (e): args larger than MCP_MAX_ARGS_JSON_CHARS are refused
  * before any call, and each (pairing, server) has a call budget —
@@ -439,6 +482,77 @@ export async function executeMcpTool(
     if (!writeEnabled) {
       logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=supabase-read-only');
       return { error: 'Supabase is in read-only mode — enable writes in Keys → MCP Servers (Supabase) or SUPABASE_MCP_ALLOW_WRITES=1 first.' };
+    }
+  }
+  // H3: Stripe write gate — read-only by default. The proxy has no
+  // --read-only flag, so this call-time gate is the only backstop
+  // (a read-only-permissioned restricted key is the recommended
+  // second backstop). stripe_api_write IS the whole generic write
+  // surface: one tool for every POST/PATCH/PUT/DELETE.
+  if (parsed.serverId === 'stripe' && isStripeWriteTool(realToolName)) {
+    let writeEnabled = false;
+    try {
+      writeEnabled = deps?.stripeWriteEnabled
+        ? await deps.stripeWriteEnabled(uid)
+        : await isStripeWriteEnabledForTurn(uid);
+    } catch {
+      writeEnabled = false;
+    }
+    if (!writeEnabled) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=stripe-read-only');
+      return { error: 'Stripe is in read-only mode — enable writes in Keys → MCP Servers (Stripe) or STRIPE_MCP_ALLOW_WRITES=1 first.' };
+    }
+  }
+  // H3: Railway destructive gate — a destructive tool runs only when
+  // the USER's own message in this turn explicitly asked for that
+  // action (matched by isRailwayDestructiveExplicitlyRequested
+  // against ctx.userMessage, threaded from the agent loops — never
+  // model output, never tool args). Fail-closed: no message, no
+  // match, or a negated ask all refuse. `deploy` additionally
+  // requires its `path` arg to resolve inside this turn's own
+  // project directory (the path is a directory ON THE SERVER
+  // machine — without the bound the model could tar up /etc, the
+  // repo root, or another session).
+  if (parsed.serverId === 'railway' && isRailwayDestructiveTool(realToolName)) {
+    let explicit = false;
+    try {
+      explicit = deps?.railwayDestructiveExplicit
+        ? deps.railwayDestructiveExplicit(ctx.userMessage, realToolName)
+        : isRailwayDestructiveExplicitlyRequested(ctx.userMessage, realToolName);
+    } catch {
+      explicit = false;
+    }
+    const gate = railwayDestructiveGate({ toolName: realToolName, userExplicitlyRequested: explicit });
+    if (!gate.allowed) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=railway-destructive');
+      return { error: gate.reason };
+    }
+    if (realToolName === 'deploy' && !isRailwayDeployPathAllowed(toolArgs.path, ctx.sessionId)) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=railway-deploy-path');
+      return { error: 'Railway deploy refused: the deploy path must be inside this turn\'s own project directory.' };
+    }
+  }
+  // H3: Railway non-destructive write gate — read-only by default.
+  // The 15 create/update tools (create_project, create_service,
+  // create_volume, generate_domain, …) can create billable
+  // resources on the model's own initiative, so they need the same
+  // explicit opt-in as Stripe/Supabase writes (per-user doc
+  // writeEnabled or RAILWAY_MCP_ALLOW_WRITES=1). Destructive tools
+  // are NOT covered here — they need the explicit ask above
+  // regardless of this flag. The upstream server has no read-only
+  // mode, so this call-time gate is the only backstop.
+  if (parsed.serverId === 'railway' && isRailwayWriteTool(realToolName) && !isRailwayDestructiveTool(realToolName)) {
+    let writeEnabled = false;
+    try {
+      writeEnabled = deps?.railwayWriteEnabled
+        ? await deps.railwayWriteEnabled(uid)
+        : await isRailwayWriteEnabledForTurn(uid);
+    } catch {
+      writeEnabled = false;
+    }
+    if (!writeEnabled) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=railway-read-only');
+      return { error: 'Railway is in read-only mode — enable writes in Keys → MCP Servers (Railway) or RAILWAY_MCP_ALLOW_WRITES=1 first.' };
     }
   }
   const result = await manager.callTool(def, realToolName, toolArgs, uid, pairingId);

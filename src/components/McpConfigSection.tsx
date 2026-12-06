@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle, AlertCircle, Loader2, ToggleLeft, ToggleRight, Github, Database, BookOpen, Brain } from 'lucide-react';
+import { CheckCircle, AlertCircle, Loader2, ToggleLeft, ToggleRight, Github, Database, BookOpen, Brain, CreditCard, Bug, Search, Rocket } from 'lucide-react';
 
 // MCP servers section for the Keys tab (SecretsModal). One row per
 // server from GET /api/mcp/config: name, one-line description,
@@ -25,8 +25,12 @@ interface McpServerStatus {
   needsCredentials: boolean;
   /** GitHub only: repos write tools may touch (empty = none allowed). */
   allowedRepos?: string[];
-  /** Supabase only: true = writes allowed (spawned WITHOUT --read-only). */
+  /** Supabase + Stripe only: true = writes allowed. */
   writeEnabled?: boolean;
+  /** Credential fields this server accepts (field names + labels only
+   * — never values). The form below renders from this, so a new
+   * server needs no UI change. */
+  credentialFields: Array<{ field: string; label: string; input: 'password' | 'text' }>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,6 +55,25 @@ function asStringArray(value: unknown): string[] | undefined {
   return out;
 }
 
+function asCredentialField(value: unknown): { field: string; label: string; input: 'password' | 'text' } | null {
+  if (!isRecord(value)) return null;
+  const field = asString(value.field);
+  const label = asString(value.label);
+  const input = asString(value.input);
+  if (!field || !label || (input !== 'password' && input !== 'text')) return null;
+  return { field, label, input };
+}
+
+function asCredentialFields(value: unknown): Array<{ field: string; label: string; input: 'password' | 'text' }> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<{ field: string; label: string; input: 'password' | 'text' }> = [];
+  for (const entry of value) {
+    const parsed = asCredentialField(entry);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
 function asMcpServer(value: unknown): McpServerStatus | null {
   if (!isRecord(value)) return null;
   const id = asString(value.id);
@@ -71,7 +94,8 @@ function asMcpServer(value: unknown): McpServerStatus | null {
     credentialsSet,
     needsCredentials,
     ...(id === 'github' ? { allowedRepos: asStringArray(value.allowedRepos) ?? [] } : {}),
-    ...(id === 'supabase' ? { writeEnabled: asBoolean(value.writeEnabled) ?? false } : {}),
+    ...(id === 'supabase' || id === 'stripe' || id === 'railway' ? { writeEnabled: asBoolean(value.writeEnabled) ?? false } : {}),
+    credentialFields: asCredentialFields(value.credentialFields),
   };
 }
 
@@ -93,6 +117,10 @@ function serverIcon(id: string): React.ReactNode {
   if (id === 'github') return <Github className="w-4 h-4 text-slate-300" />;
   if (id === 'supabase') return <Database className="w-4 h-4 text-emerald-400" />;
   if (id === 'context7') return <BookOpen className="w-4 h-4 text-sky-400" />;
+  if (id === 'stripe') return <CreditCard className="w-4 h-4 text-violet-400" />;
+  if (id === 'sentry') return <Bug className="w-4 h-4 text-rose-400" />;
+  if (id === 'search-console') return <Search className="w-4 h-4 text-amber-400" />;
+  if (id === 'railway') return <Rocket className="w-4 h-4 text-teal-400" />;
   return <Brain className="w-4 h-4 text-violet-400" />;
 }
 
@@ -105,12 +133,14 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
   const [githubLogin, setGithubLogin] = useState<string | null>(null);
   const [githubConnected, setGithubConnected] = useState<boolean | null>(null);
   const [oauthConfigured, setOauthConfigured] = useState(false);
-  // Supabase credential drafts — entry-only, never filled from the server.
-  const [supabaseToken, setSupabaseToken] = useState('');
-  const [supabaseProjectRef, setSupabaseProjectRef] = useState('');
+  // Credential drafts — entry-only, never filled from the server.
+  // Keyed by server id, then by credential field name.
+  const [credentialDrafts, setCredentialDrafts] = useState<Record<string, Record<string, string>>>({});
   // H3 write controls — drafts, saved through the same POST route.
   const [githubReposDraft, setGithubReposDraft] = useState<string | null>(null);
   const [supabaseWriteDraft, setSupabaseWriteDraft] = useState<boolean | null>(null);
+  const [stripeWriteDraft, setStripeWriteDraft] = useState<boolean | null>(null);
+  const [railwayWriteDraft, setRailwayWriteDraft] = useState<boolean | null>(null);
 
   const loadConfig = async () => {
     if (!signedIn) return;
@@ -208,20 +238,22 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
     if (saved) setNotice(`${saved.name} ${saved.enabled ? 'enabled' : 'disabled'}.`);
   };
 
-  const handleSaveSupabase = async () => {
+  const handleSaveCredentials = async (server: McpServerStatus) => {
+    const drafts = credentialDrafts[server.id] ?? {};
     const credentials: Record<string, string> = {};
-    if (supabaseToken.trim()) credentials.accessToken = supabaseToken.trim();
-    if (supabaseProjectRef.trim()) credentials.projectRef = supabaseProjectRef.trim();
+    for (const { field } of server.credentialFields) {
+      const value = (drafts[field] ?? '').trim();
+      if (value) credentials[field] = value;
+    }
     if (Object.keys(credentials).length === 0) {
-      setError('Enter an access token and/or project ref first.');
+      setError('Enter at least one credential first.');
       return;
     }
-    const saved = await postConfig('supabase', { credentials });
+    const saved = await postConfig(server.id, { credentials });
     if (saved) {
       // Entry-only: the token is never shown back — clear it on save.
-      setSupabaseToken('');
-      setSupabaseProjectRef('');
-      setNotice('Supabase credentials saved (stored encrypted).');
+      setCredentialDrafts((prev) => ({ ...prev, [server.id]: {} }));
+      setNotice(`${server.name} credentials saved (stored encrypted).`);
     }
   };
 
@@ -245,6 +277,28 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
       setNotice(next
         ? 'Supabase writes enabled — the server will restart without --read-only.'
         : 'Supabase is read-only again.');
+    }
+  };
+
+  const handleToggleStripeWrites = async (server: McpServerStatus) => {
+    const next = !(stripeWriteDraft ?? server.writeEnabled ?? false);
+    const saved = await postConfig('stripe', { writeEnabled: next });
+    if (saved) {
+      setStripeWriteDraft(null);
+      setNotice(next
+        ? 'Stripe writes enabled — charges, refunds and subscriptions can now run.'
+        : 'Stripe is read-only again.');
+    }
+  };
+
+  const handleToggleRailwayWrites = async (server: McpServerStatus) => {
+    const next = !(railwayWriteDraft ?? server.writeEnabled ?? false);
+    const saved = await postConfig('railway', { writeEnabled: next });
+    if (saved) {
+      setRailwayWriteDraft(null);
+      setNotice(next
+        ? 'Railway writes enabled — projects, services, volumes and domains can now be created.'
+        : 'Railway is read-only again.');
     }
   };
 
@@ -361,58 +415,94 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                   </div>
                 )}
 
-                {/* Supabase: credential fields (entry-only). */}
-                {server.id === 'supabase' && (
+                {/* Credential fields (entry-only) — rendered from the
+                    server's credentialFields, so a new server needs no
+                    UI change. GitHub has none (OAuth). */}
+                {server.id !== 'github' && server.credentialFields.length > 0 && (
                   <div className="space-y-2 pl-7">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div>
-                        <label className="text-[10px] text-slate-400 mb-1 block">
-                          Access token {server.credentialsSet && <span className="text-emerald-400">(set — enter a new one to replace it)</span>}
-                        </label>
-                        <input
-                          type="password"
-                          value={supabaseToken}
-                          onChange={(e) => { setSupabaseToken(e.target.value); }}
-                          placeholder="sbp_…"
-                          autoComplete="off"
-                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-400 mb-1 block">Project ref</label>
-                        <input
-                          type="text"
-                          value={supabaseProjectRef}
-                          onChange={(e) => { setSupabaseProjectRef(e.target.value); }}
-                          placeholder="e.g. abcdefghijklmno"
-                          autoComplete="off"
-                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                        />
-                      </div>
+                      {server.credentialFields.map(({ field, label, input }) => (
+                        <div key={field}>
+                          <label className="text-[10px] text-slate-400 mb-1 block">
+                            {label} {server.credentialsSet && input === 'password' && (
+                              <span className="text-emerald-400">(set — enter a new one to replace it)</span>
+                            )}
+                          </label>
+                          <input
+                            type={input}
+                            value={(credentialDrafts[server.id] ?? {})[field] ?? ''}
+                            onChange={(e) => {
+                              const value = e.target.value;
+                              setCredentialDrafts((prev) => ({
+                                ...prev,
+                                [server.id]: { ...(prev[server.id] ?? {}), [field]: value },
+                              }));
+                            }}
+                            placeholder={label}
+                            autoComplete="off"
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      ))}
                     </div>
                     <div className="flex items-center justify-end">
                       <button
                         type="button"
-                        onClick={() => void handleSaveSupabase()}
-                        disabled={savingId === 'supabase' || (!supabaseToken.trim() && !supabaseProjectRef.trim())}
+                        onClick={() => void handleSaveCredentials(server)}
+                        disabled={savingId === server.id || !server.credentialFields.some(({ field }) => ((credentialDrafts[server.id] ?? {})[field] ?? '').trim())}
                         className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
                       >
-                        {savingId === 'supabase' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Save Supabase credentials'}
+                        {savingId === server.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : `Save ${server.name} credentials`}
                       </button>
                     </div>
-                    <label className="flex items-start gap-2 text-[11px] text-slate-400 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={supabaseWriteDraft ?? server.writeEnabled ?? false}
-                        onChange={() => void handleToggleSupabaseWrites(server)}
-                        disabled={savingId === 'supabase'}
-                        className="mt-0.5 accent-indigo-500"
-                      />
-                      <span>
-                        Allow writes (SQL, migrations, branches). Off = read-only:
-                        the server hides its write tools and refuses write calls.
-                      </span>
-                    </label>
+                    {server.id === 'supabase' && (
+                      <label className="flex items-start gap-2 text-[11px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={supabaseWriteDraft ?? server.writeEnabled ?? false}
+                          onChange={() => void handleToggleSupabaseWrites(server)}
+                          disabled={savingId === 'supabase'}
+                          className="mt-0.5 accent-indigo-500"
+                        />
+                        <span>
+                          Allow writes (SQL, migrations, branches). Off = read-only:
+                          the server hides its write tools and refuses write calls.
+                        </span>
+                      </label>
+                    )}
+                    {server.id === 'stripe' && (
+                      <label className="flex items-start gap-2 text-[11px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={stripeWriteDraft ?? server.writeEnabled ?? false}
+                          onChange={() => void handleToggleStripeWrites(server)}
+                          disabled={savingId === 'stripe'}
+                          className="mt-0.5 accent-indigo-500"
+                        />
+                        <span>
+                          Allow writes (charges, refunds, subscriptions, customers).
+                          Off = read-only: write calls are refused at call time.
+                          Use a restricted key with only the permissions the agent needs.
+                        </span>
+                      </label>
+                    )}
+                    {server.id === 'railway' && (
+                      <label className="flex items-start gap-2 text-[11px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={railwayWriteDraft ?? server.writeEnabled ?? false}
+                          onChange={() => void handleToggleRailwayWrites(server)}
+                          disabled={savingId === 'railway'}
+                          className="mt-0.5 accent-indigo-500"
+                        />
+                        <span>
+                          Allow writes (create projects, services, volumes, domains).
+                          Off = read-only: write calls are refused at call time.
+                          Deleting or redeploying still needs your explicit ask
+                          in the message, even with writes on.
+                        </span>
+                      </label>
+                    )}
                   </div>
                 )}
               </div>

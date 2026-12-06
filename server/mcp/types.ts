@@ -10,12 +10,15 @@
 /** The only MCP servers the agent may ever start. A server id outside
  * this list is refused everywhere — there is no path from a client
  * request to a spawned command. */
-export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking';
+export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway';
 
 /** Which account a server's tools act as. 'github-oauth' = the user's
  * connected GitHub account (githubAuth.ts); 'supabase' = the user's
- * Supabase access token; 'none' = no account needed. */
-export type McpRequiresAuth = 'github-oauth' | 'supabase' | 'none';
+ * Supabase access token; 'stripe' = the user's Stripe restricted key;
+ * 'sentry' = the user's Sentry auth token; 'google-oauth' = the user's
+ * Google OAuth token for Search Console; 'railway' = the user's
+ * Railway API token; 'none' = no account needed. */
+export type McpRequiresAuth = 'github-oauth' | 'supabase' | 'stripe' | 'sentry' | 'google-oauth' | 'railway' | 'none';
 
 /** One environment variable the server process needs, mapped to a
  * credential field in the per-user MCP config. `name` is the literal
@@ -68,7 +71,7 @@ export interface McpServerDef {
   id: McpServerId;
   name: string;
   description: string;
-  /** All four planned servers are stdio. There is no HTTP transport:
+  /** All eight servers are stdio. There is no HTTP transport:
    * the only hosted-MCP option (GitHub's remote server) needs OAuth
    * the site cannot do, and the Docker image cannot run on Render —
    * see docs/MCP.md (H4). No http def may be added without an audit. */

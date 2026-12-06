@@ -5023,6 +5023,10 @@ export async function streamOpenAICompatible(
   usageLedger?: TurnUsage,
   checkpoint?: TurnCheckpoint
 ): Promise<string> {
+  // Thread the turn's raw user prompt for the Railway destructive
+  // gate (tools.ts reads execCtx.userMessage): a destructive Railway
+  // tool runs only when the user's own words asked for it.
+  if (!execCtx.userMessage && rawUserPrompt) execCtx.userMessage = rawUserPrompt;
   // STEP 15 (a): resume from the checkpoint when a previous key already
   // ran rounds this turn — reuse the SAME messages array (shared by
   // reference, so pushes below persist into the checkpoint) instead of
@@ -6653,6 +6657,10 @@ export async function runGeminiAgentLoop(
   // high-thinking mode (thinkingLevel HIGH) for hard plans.
   reasoningEffort?: PlanningEffort
 ): Promise<string> {
+  // Thread the turn's raw user prompt for the Railway destructive
+  // gate (tools.ts reads execCtx.userMessage): a destructive Railway
+  // tool runs only when the user's own words asked for it.
+  if (!execCtx.userMessage && rawUserPrompt) execCtx.userMessage = rawUserPrompt;
   // Hoisted so the last-round tool-free request (below) carries the exact
   // same system instruction the chat was created with — a per-request
   // config replaces the chat config wholesale, it does not inherit it.

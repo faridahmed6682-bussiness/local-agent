@@ -97,6 +97,16 @@ const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> =
   context7: [{ name: 'resolve_library_id', description: 'Resolve a library id.' }],
   // Real name of the bundled server's tool (verified by listing it).
   'sequential-thinking': [{ name: 'sequentialthinking', description: 'Think step by step.' }],
+  stripe: [
+    { name: 'stripe_api_read', description: 'Read from Stripe.' },
+    { name: 'stripe_api_write', description: 'Write to Stripe.' },
+  ],
+  railway: [
+    { name: 'list_services', description: 'List Railway services.' },
+    { name: 'create_service', description: 'Create a Railway service.' },
+    { name: 'remove_service', description: 'Remove a Railway service.' },
+    { name: 'deploy', description: 'Deploy to Railway.' },
+  ],
 };
 
 /** The stub servers, kept so a test can kill one mid-turn (M2). */
@@ -142,7 +152,7 @@ function stubManager(): McpClientManager {
 
 await check('boot: no MCP work at import/construct — all servers down', () => {
   const snap = getMcpManager().statusSnapshot('owner-uid-1');
-  assert.strictEqual(snap.length, 4);
+  assert.strictEqual(snap.length, 8);
   for (const s of snap) {
     assert.strictEqual(s.status, 'down', `${s.serverId} must start down`);
     assert.strictEqual(s.toolCount, 0);
@@ -153,7 +163,7 @@ await check('boot: no MCP work at import/construct — all servers down', () => 
 // 1. Namespacing + schema validation (pure functions).
 // ---------------------------------------------------------------------------
 
-await check('entry points: all four def entries resolve from node_modules', () => {
+await check('entry points: all eight def entries resolve from node_modules', () => {
   for (const def of listServerDefs()) {
     const entry = resolveServerEntry(def);
     assert.ok(entry, `${def.id} entry must resolve`);
@@ -200,7 +210,7 @@ await check('owner scoping (pure): signed-out none, non-owner read-only, owner a
     visibleServerDefsForTurn(defs, { signedIn: true, isOwner: false }).map((d) => d.id).sort(),
     ['context7', 'sequential-thinking'],
   );
-  assert.strictEqual(visibleServerDefsForTurn(defs, { signedIn: true, isOwner: true }).length, 4);
+  assert.strictEqual(visibleServerDefsForTurn(defs, { signedIn: true, isOwner: true }).length, 8);
 });
 
 // ---------------------------------------------------------------------------
@@ -248,7 +258,13 @@ try {
     assert.deepStrictEqual(names, [
       'mcp_context7_resolve_library_id',
       'mcp_github_create_issue',
+      'mcp_railway_create_service',
+      'mcp_railway_deploy',
+      'mcp_railway_list_services',
+      'mcp_railway_remove_service',
       'mcp_sequential_thinking_sequentialthinking',
+      'mcp_stripe_stripe_api_read',
+      'mcp_stripe_stripe_api_write',
       'mcp_supabase_execute_sql',
     ]);
   });
@@ -307,6 +323,116 @@ try {
     });
     assert.ok(!allowed.error, `expected success, got ${JSON.stringify(allowed)}`);
     assert.ok(String(allowed.content).startsWith('stub-supabase:execute_sql:'), String(allowed.content));
+  });
+
+  // H3 (§8, MCP-5 audit): Stripe writes are read-only by default —
+  // the gate lives in executeMcpTool, not just in the pure helper,
+  // so deleting the wiring must fail this check. Reads pass in
+  // read-only mode; the write is refused until explicitly enabled.
+  await check('H3: stripe write refused in read-only mode, allowed when enabled', async () => {
+    const denied = await executeMcpTool('mcp_stripe_stripe_api_write', { method: 'POST', path: '/v1/charges' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      stripeWriteEnabled: async () => false,
+    });
+    assert.ok(String(denied.error ?? '').includes('read-only mode'), JSON.stringify(denied));
+    const readOk = await executeMcpTool('mcp_stripe_stripe_api_read', { method: 'GET', path: '/v1/customers' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      stripeWriteEnabled: async () => false,
+    });
+    assert.ok(!readOk.error, `reads must pass in read-only mode, got ${JSON.stringify(readOk)}`);
+    const allowed = await executeMcpTool('mcp_stripe_stripe_api_write', { method: 'POST', path: '/v1/charges' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      stripeWriteEnabled: async () => true,
+    });
+    assert.ok(!allowed.error, `expected success, got ${JSON.stringify(allowed)}`);
+    assert.ok(String(allowed.content).startsWith('stub-stripe:stripe_api_write:'), String(allowed.content));
+  });
+
+  // H3 (§8, MCP-5 audit): Railway destructive tools run only when
+  // the turn's USER message explicitly asked for that action — the
+  // gate reads ctx.userMessage (threaded from rawUserPrompt by the
+  // agent loops), never model output. No message, a negated ask, or
+  // a question all refuse; an explicit ask reaches the server.
+  await check('H3: railway destructive refused without an explicit user ask, allowed with one', async () => {
+    const noMessage = await executeMcpTool('mcp_railway_remove_service', {}, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+    });
+    assert.ok(String(noMessage.error ?? '').includes('destructive'), JSON.stringify(noMessage));
+    const negated = await executeMcpTool('mcp_railway_remove_service', {}, { ...OWNER_CTX, userMessage: 'do not delete the service' }, {
+      ...ownerDeps,
+      manager: stub,
+    });
+    assert.ok(String(negated.error ?? '').includes('destructive'), JSON.stringify(negated));
+    const question = await executeMcpTool('mcp_railway_remove_service', {}, { ...OWNER_CTX, userMessage: 'should I delete the service?' }, {
+      ...ownerDeps,
+      manager: stub,
+    });
+    assert.ok(String(question.error ?? '').includes('destructive'), JSON.stringify(question));
+    const allowed = await executeMcpTool('mcp_railway_remove_service', {}, { ...OWNER_CTX, userMessage: 'please delete the service' }, {
+      ...ownerDeps,
+      manager: stub,
+    });
+    assert.ok(!allowed.error, `expected success, got ${JSON.stringify(allowed)}`);
+    assert.ok(String(allowed.content).startsWith('stub-railway:remove_service:'), String(allowed.content));
+  });
+
+  // H3 (§8, MCP-5 audit): Railway non-destructive writes are
+  // read-only by default, like Stripe/Supabase — the model may not
+  // create billable resources on its own initiative. Reads pass.
+  await check('H3: railway non-destructive write refused in read-only mode, allowed when enabled', async () => {
+    const denied = await executeMcpTool('mcp_railway_create_service', {}, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      railwayWriteEnabled: async () => false,
+    });
+    assert.ok(String(denied.error ?? '').includes('read-only mode'), JSON.stringify(denied));
+    const readOk = await executeMcpTool('mcp_railway_list_services', {}, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      railwayWriteEnabled: async () => false,
+    });
+    assert.ok(!readOk.error, `reads must pass in read-only mode, got ${JSON.stringify(readOk)}`);
+    const allowed = await executeMcpTool('mcp_railway_create_service', {}, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      railwayWriteEnabled: async () => true,
+    });
+    assert.ok(!allowed.error, `expected success, got ${JSON.stringify(allowed)}`);
+    assert.ok(String(allowed.content).startsWith('stub-railway:create_service:'), String(allowed.content));
+  });
+
+  // H3 (§8, MCP-5 audit): Railway deploy additionally requires its
+  // path inside this turn's own project directory — the gate reads
+  // ctx.sessionId. The session dir must exist on disk (realpath),
+  // so it is created here and removed after.
+  await check('H3: railway deploy refused outside the session dir, allowed inside it', async () => {
+    const sessionId = 'test-session-client';
+    const sessionDir = path.join(process.cwd(), 'projects', sessionId);
+    await fs.mkdir(sessionDir, { recursive: true });
+    try {
+      const outside = await executeMcpTool('mcp_railway_deploy', { path: '/etc' }, { ...OWNER_CTX, userMessage: 'deploy my app to railway', sessionId }, {
+        ...ownerDeps,
+        manager: stub,
+      });
+      assert.ok(String(outside.error ?? '').includes('project directory'), JSON.stringify(outside));
+      const noSession = await executeMcpTool('mcp_railway_deploy', { path: sessionDir }, { ...OWNER_CTX, userMessage: 'deploy my app to railway' }, {
+        ...ownerDeps,
+        manager: stub,
+      });
+      assert.ok(String(noSession.error ?? '').includes('project directory'), JSON.stringify(noSession));
+      const allowed = await executeMcpTool('mcp_railway_deploy', { path: sessionDir }, { ...OWNER_CTX, userMessage: 'deploy my app to railway', sessionId }, {
+        ...ownerDeps,
+        manager: stub,
+      });
+      assert.ok(!allowed.error, `expected success, got ${JSON.stringify(allowed)}`);
+      assert.ok(String(allowed.content).startsWith('stub-railway:deploy:'), String(allowed.content));
+    } finally {
+      await fs.rm(sessionDir, { recursive: true, force: true });
+    }
   });
 
   // Low (e): an oversized args payload is refused before any call,

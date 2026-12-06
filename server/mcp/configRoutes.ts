@@ -65,7 +65,7 @@ import { encryptSecretString, decryptSecretString } from '../agent/userKeyPools.
 // must hold. (The one exception is the *route* layer, which reads
 // the env default only to *display* the toggle state for a verified
 // signed-in uid — never for a null uid.)
-export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking';
+export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway';
 
 /** UI-facing server catalog entry. Named McpServerUiDef (not
  * McpServerDef) on purpose: the spawn def is server/mcp/types.ts
@@ -113,10 +113,52 @@ export const MCP_SERVERS: readonly McpServerUiDef[] = [
     ownerOnly: false,
     credentialFields: [],
   },
+  {
+    id: 'stripe',
+    name: 'Stripe',
+    description: 'Customers, payments, invoices, subscriptions and refunds — real money, read-only until writes are allowed.',
+    ownerOnly: true,
+    credentialFields: [
+      { field: 'apiKey', label: 'Agent API key (restricted key, rk_…)', input: 'password' },
+    ],
+  },
+  {
+    id: 'sentry',
+    name: 'Sentry',
+    description: 'Read-only error tracking — inspect issues, events, traces and monitors for your projects.',
+    ownerOnly: true,
+    credentialFields: [
+      { field: 'accessToken', label: 'User Auth Token', input: 'password' },
+      { field: 'host', label: 'Sentry host (optional, self-hosted only)', input: 'text' },
+    ],
+  },
+  {
+    id: 'search-console',
+    name: 'Google Search Console',
+    description: 'Search performance (clicks, impressions, CTR, position) and URL inspection — read-only.',
+    ownerOnly: true,
+    credentialFields: [
+      { field: 'clientId', label: 'Google OAuth client ID', input: 'password' },
+      { field: 'clientSecret', label: 'Google OAuth client secret', input: 'password' },
+      { field: 'refreshToken', label: 'Refresh token (webmasters.readonly scope)', input: 'password' },
+      { field: 'siteUrl', label: 'Default property (optional)', input: 'text' },
+      { field: 'siteUrls', label: 'Allowed properties (optional, comma-separated)', input: 'text' },
+    ],
+  },
+  {
+    id: 'railway',
+    name: 'Railway',
+    description: 'Deploy and manage Railway projects, services and variables. Destructive actions need your explicit ask.',
+    ownerOnly: true,
+    credentialFields: [
+      { field: 'apiToken', label: 'API token', input: 'password' },
+    ],
+  },
 ];
 
 export function isMcpServerId(value: unknown): value is McpServerId {
-  return value === 'github' || value === 'supabase' || value === 'context7' || value === 'sequential-thinking';
+  return value === 'github' || value === 'supabase' || value === 'context7' || value === 'sequential-thinking'
+    || value === 'stripe' || value === 'sentry' || value === 'search-console' || value === 'railway';
 }
 
 function mcpServerDef(id: McpServerId): McpServerUiDef {
@@ -144,19 +186,60 @@ export function mcpEnvDefaultEnabled(id: McpServerId): boolean {
   if (flag !== null) return flag;
   if (id === 'context7' || id === 'sequential-thinking') return true;
   if (id === 'supabase') return Boolean((process.env.SUPABASE_ACCESS_TOKEN || '').trim());
+  if (id === 'stripe') return Boolean((process.env.STRIPE_SECRET_KEY || '').trim());
+  if (id === 'sentry') return Boolean((process.env.SENTRY_AUTH_TOKEN || '').trim());
+  if (id === 'search-console') {
+    return Boolean((process.env.GSC_CLIENT_ID || '').trim())
+      && Boolean((process.env.GSC_CLIENT_SECRET || '').trim())
+      && Boolean((process.env.GSC_REFRESH_TOKEN || '').trim());
+  }
+  if (id === 'railway') return Boolean((process.env.RAILWAY_API_TOKEN || '').trim());
   return false;
 }
 
-/** Credentials supplied by env vars (owner-only use). Supabase only:
- * GitHub authenticates through the connected GitHub account (OAuth),
- * never through an env token here. */
+/** Credentials supplied by env vars (owner-only use). Supabase only
+ * in the original code; Stripe, Sentry, Search Console and Railway
+ * follow the same shape: GitHub authenticates through the connected
+ * GitHub account (OAuth), never through an env token here. */
 export function mcpEnvCredentials(id: McpServerId): Record<string, string> {
-  if (id !== 'supabase') return {};
   const out: Record<string, string> = {};
-  const token = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
-  const ref = (process.env.SUPABASE_PROJECT_REF || '').trim();
-  if (token) out.accessToken = token;
-  if (ref) out.projectRef = ref;
+  if (id === 'supabase') {
+    const token = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
+    const ref = (process.env.SUPABASE_PROJECT_REF || '').trim();
+    if (token) out.accessToken = token;
+    if (ref) out.projectRef = ref;
+    return out;
+  }
+  if (id === 'stripe') {
+    const key = (process.env.STRIPE_SECRET_KEY || '').trim();
+    if (key) out.apiKey = key;
+    return out;
+  }
+  if (id === 'sentry') {
+    const token = (process.env.SENTRY_AUTH_TOKEN || '').trim();
+    const host = (process.env.SENTRY_HOST || '').trim();
+    if (token) out.accessToken = token;
+    if (host) out.host = host;
+    return out;
+  }
+  if (id === 'search-console') {
+    const clientId = (process.env.GSC_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.GSC_CLIENT_SECRET || '').trim();
+    const refreshToken = (process.env.GSC_REFRESH_TOKEN || '').trim();
+    const siteUrl = (process.env.GSC_SITE_URL || '').trim();
+    const siteUrls = (process.env.GSC_SITE_URLS || '').trim();
+    if (clientId) out.clientId = clientId;
+    if (clientSecret) out.clientSecret = clientSecret;
+    if (refreshToken) out.refreshToken = refreshToken;
+    if (siteUrl) out.siteUrl = siteUrl;
+    if (siteUrls) out.siteUrls = siteUrls;
+    return out;
+  }
+  if (id === 'railway') {
+    const token = (process.env.RAILWAY_API_TOKEN || '').trim();
+    if (token) out.apiToken = token;
+    return out;
+  }
   return out;
 }
 
@@ -174,8 +257,10 @@ export interface McpConfigDoc {
   /** GitHub only: repos (`owner/repo`) write tools may touch. Absent
    * = no repo is allowed (default-deny for writes). */
   allowedRepos?: string[];
-  /** Supabase only: true lifts the default read-only mode (the server
-   * then spawns WITHOUT --read-only). Absent/false = read-only. */
+  /** Supabase + Stripe + Railway only: true lifts the default
+   * read-only mode (Supabase then spawns WITHOUT --read-only;
+   * Stripe's and Railway's call-time write gates then allow write
+   * tools). Absent/false = read-only. */
   writeEnabled?: boolean;
   updatedAtMs: number;
 }
@@ -289,8 +374,8 @@ export async function writeMcpConfigDoc(
   if (patch.allowedRepos !== undefined && serverId !== 'github') {
     throw new Error('allowedRepos applies to the GitHub server only.');
   }
-  if (patch.writeEnabled !== undefined && serverId !== 'supabase') {
-    throw new Error('writeEnabled applies to the Supabase server only.');
+  if (patch.writeEnabled !== undefined && serverId !== 'supabase' && serverId !== 'stripe' && serverId !== 'railway') {
+    throw new Error('writeEnabled applies to the Supabase, Stripe and Railway servers only.');
   }
   const allowedRepos = patch.allowedRepos !== undefined
     ? normalizeGitHubAllowedRepos(patch.allowedRepos)
@@ -386,8 +471,13 @@ export interface McpServerStatus {
   needsCredentials: boolean;
   /** GitHub only: repos write tools may touch (empty = none allowed). */
   allowedRepos?: string[];
-  /** Supabase only: true = writes allowed (spawned WITHOUT --read-only). */
+  /** Supabase + Stripe + Railway only: true = writes allowed
+   * (Supabase spawns WITHOUT --read-only; Stripe's and Railway's
+   * call-time gates allow write tools). */
   writeEnabled?: boolean;
+  /** Credential fields this server accepts (field names + labels only
+   * — never values). The Keys UI renders its entry form from this. */
+  credentialFields: Array<{ field: string; label: string; input: 'password' | 'text' }>;
 }
 
 async function serverStatus(
@@ -404,6 +494,11 @@ async function serverStatus(
       || Object.keys(mcpEnvCredentials('supabase')).length > 0;
   } else if (serverId === 'github') {
     credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0) || githubConnected;
+  } else {
+    // Stripe, Sentry, Search Console, Railway: a stored credential
+    // (any field) or an env-supplied one counts as configured.
+    credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0)
+      || Object.keys(mcpEnvCredentials(serverId)).length > 0;
   }
   return {
     id: def.id,
@@ -414,7 +509,8 @@ async function serverStatus(
     credentialsSet,
     needsCredentials: def.ownerOnly && !credentialsSet,
     ...(serverId === 'github' ? { allowedRepos: doc?.allowedRepos ?? [] } : {}),
-    ...(serverId === 'supabase' ? { writeEnabled: doc?.writeEnabled ?? false } : {}),
+    ...(serverId === 'supabase' || serverId === 'stripe' || serverId === 'railway' ? { writeEnabled: doc?.writeEnabled ?? false } : {}),
+    credentialFields: def.credentialFields,
   };
 }
 
@@ -504,7 +600,7 @@ export function registerMcpConfigRoutes(app: Express): void {
         if (!isRecord(body)) return res.status(400).json({ error: 'Expected a JSON object.' });
         const serverId = body.serverId;
         if (!isMcpServerId(serverId)) {
-          return res.status(400).json({ error: 'serverId must be one of: github, supabase, context7, sequential-thinking.' });
+          return res.status(400).json({ error: 'serverId must be one of: github, supabase, context7, sequential-thinking, stripe, sentry, search-console, railway.' });
         }
         const def = mcpServerDef(serverId);
         if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
@@ -527,8 +623,8 @@ export function registerMcpConfigRoutes(app: Express): void {
         }
         let writeEnabled: boolean | undefined;
         if (body.writeEnabled !== undefined) {
-          if (serverId !== 'supabase') {
-            return res.status(400).json({ error: 'writeEnabled applies to the Supabase server only.' });
+          if (serverId !== 'supabase' && serverId !== 'stripe' && serverId !== 'railway') {
+            return res.status(400).json({ error: 'writeEnabled applies to the Supabase, Stripe and Railway servers only.' });
           }
           if (typeof body.writeEnabled !== 'boolean') {
             return res.status(400).json({ error: 'writeEnabled must be a boolean.' });
@@ -576,10 +672,69 @@ export function registerMcpConfigRoutes(app: Express): void {
             if (field === 'projectRef' && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(value.trim())) {
               return res.status(400).json({ error: 'Project ref must be lowercase letters, numbers and dashes.' });
             }
+            if (serverId === 'stripe' && field === 'apiKey') {
+              // Prefix check only (same F7 shape as Supabase above):
+              // the strict rk_/sk_ shape is enforced by
+              // writeStripeMcpConfig for its own callers, but a
+              // publishable (pk_…) or garbage key saved here would
+              // fail only at spawn time. Reject it at the route.
+              const key = value.trim();
+              if ((!key.startsWith('rk_') && !key.startsWith('sk_')) || key.length <= 4) {
+                return res.status(400).json({ error: 'The Stripe API key must start with "rk_" (restricted key) or "sk_". Publishable keys (pk_…) cannot call the Stripe API.' });
+              }
+            }
+            if (serverId === 'sentry' && field === 'accessToken') {
+              // Prefix/shape check only, mirroring
+              // isValidSentryAuthToken in servers/sentry.ts (kept
+              // inline to avoid an import cycle): current tokens
+              // start sntryu_…, older ones are 64 hex chars.
+              const token = value.trim();
+              if (!/^sntryu_[A-Za-z0-9_-]{16,}$/.test(token) && !/^[0-9a-f]{64}$/.test(token)) {
+                return res.status(400).json({ error: 'The Sentry token must start with "sntryu_" or be a 64-character hex token.' });
+              }
+            }
+            if (serverId === 'sentry' && field === 'host') {
+              // Bare hostname only (mirrors isValidSentryHost):
+              // no scheme, path, port or leading dash.
+              const host = value.trim();
+              if (host.startsWith('-') || host.includes('/') || host.includes(':') || /\s/.test(host)
+                || !/^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$/.test(host) || !host.includes('.')) {
+                return res.status(400).json({ error: 'Sentry host must be a bare hostname, e.g. sentry.example.com.' });
+              }
+            }
+            if (serverId === 'search-console' && field === 'clientId') {
+              if (!/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(value.trim())) {
+                return res.status(400).json({ error: 'The Google OAuth client ID must end with ".apps.googleusercontent.com".' });
+              }
+            }
             credentials[field] = value.trim();
           }
           if (Object.keys(credentials).length === 0) {
             return res.status(400).json({ error: 'No credentials were provided.' });
+          }
+          if (serverId === 'search-console') {
+            // §6 (MCP-5 audit): the strict all-or-nothing trio check
+            // used to live only in writeSearchConsoleMcpConfig
+            // (servers/search-console.ts), which this route never
+            // calls — a partial trio saved here would spawn a server
+            // with no credentials. Enforce it on the MERGED field
+            // set (this save + what is already stored): if any trio
+            // field is present, all three must be. Only presence is
+            // checked here — the stored values are ciphertext, never
+            // decrypted at the route. A save touching only siteUrl /
+            // siteUrls with no trio anywhere is allowed (the server
+            // simply stays not-configured until the trio lands).
+            const trio = ['clientId', 'clientSecret', 'refreshToken'];
+            const existingDoc = await readMcpConfigDoc(identity.uid, serverId).catch(() => null);
+            const present = new Set([
+              ...Object.keys(existingDoc?.credentials ?? {}),
+              ...Object.keys(credentials),
+            ]);
+            const hasAnyTrio = trio.some((f) => present.has(f));
+            const missing = trio.filter((f) => !present.has(f));
+            if (hasAnyTrio && missing.length > 0) {
+              return res.status(400).json({ error: `Search Console needs all three OAuth fields together — client ID, client secret and refresh token. Missing: ${missing.join(', ')}.` });
+            }
           }
         }
         if (body.enabled === undefined && credentials === undefined && allowedRepos === undefined && writeEnabled === undefined) {
@@ -595,19 +750,21 @@ export function registerMcpConfigRoutes(app: Express): void {
           ...(allowedRepos !== undefined ? { allowedRepos } : {}),
           ...(writeEnabled !== undefined ? { writeEnabled } : {}),
         });
-        // F2 (MCP re-audit): a Supabase config save must not leave a
-        // stale runtime alive until the 10-minute idle TTL — a server
-        // spawned writable would keep serving write tools after the
-        // owner saved read-only config (or new credentials). Close
-        // this user's supabase runtime on every Supabase save (any
-        // save may change the credentials, the enabled toggle, or
-        // the write flag); the next call re-spawns with the new
-        // config. Scoped to supabase only — other servers' runtimes
-        // are untouched. Best-effort: the save already succeeded, so
-        // a restart failure is logged, never turned into a failed
-        // save. Uses the client core's existing close() (client.ts);
-        // no new shutdown mechanism was needed.
-        if (serverId === 'supabase') {
+        // F2 (MCP re-audit): a config save must not leave a stale
+        // runtime alive until the 10-minute idle TTL — a server
+        // spawned with old credentials (or, for Supabase/Stripe, a
+        // stale write flag) would keep serving after the owner saved
+        // new config. Close this user's runtime for the saved server
+        // on every save of a server whose spawn config lives in the
+        // doc (supabase, stripe, sentry, search-console, railway);
+        // the next call re-spawns with the new config. Scoped to the
+        // saved server only — other servers' runtimes are untouched.
+        // Best-effort: the save already succeeded, so a restart
+        // failure is logged, never turned into a failed save. Uses
+        // the client core's existing close() (client.ts); no new
+        // shutdown mechanism was needed.
+        if (serverId === 'supabase' || serverId === 'stripe' || serverId === 'sentry'
+          || serverId === 'search-console' || serverId === 'railway') {
           try {
             // Lazy import, NOT a static one: servers/supabase.ts imports
             // this file, and client -> registry -> servers/supabase.ts
@@ -616,9 +773,9 @@ export function registerMcpConfigRoutes(app: Express): void {
             // with "Cannot access 'SUPABASE_MCP_DEF' before
             // initialization" whenever supabase.ts is imported first.
             const { getMcpManager } = await import('./client.ts');
-            await getMcpManager().close(identity.uid, 'supabase');
+            await getMcpManager().close(identity.uid, serverId);
           } catch (err) {
-            console.error(`[mcp-config] Failed to restart the Supabase runtime after a config save: ${errorMessage(err)}`);
+            console.error(`[mcp-config] Failed to restart the ${serverId} runtime after a config save: ${errorMessage(err)}`);
           }
         }
         let githubConnected = false;

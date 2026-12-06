@@ -64,6 +64,12 @@ export interface ToolExecutionContext {
    * caller's own Firestore pool keys (+ shared env keys). Null = signed
    * out — pool keys stay invisible (fail-closed), never another user's. */
   googleSub?: string | null;
+  /** The turn's raw user prompt, set by the agent loops from
+   * rawUserPrompt. Read ONLY by the Railway destructive gate in
+   * server/mcp/tools.ts (via McpTurnContext.userMessage): a
+   * destructive Railway tool runs only when the user's own words in
+   * this turn explicitly asked for it — never model output. */
+  userMessage?: string | null;
   /** Page origin the user is on (sent by the frontend with the chat
    * request) — S4 visual QA resolves the live-preview screenshot URL
    * against it, since the remote browser worker cannot load a relative

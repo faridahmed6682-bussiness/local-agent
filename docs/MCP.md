@@ -2,10 +2,12 @@
 
 MCP (Model Context Protocol) servers give the site agent extra tools:
 GitHub and Supabase for live project work, Context7 for up-to-date
-library docs, and Sequential Thinking for step-by-step reasoning.
-Manage them in the **Keys tab → MCP Servers** section. The client core
-that spawns the servers lives in `server/mcp/`; this page covers the
-config surface and the safety defaults that ship with it.
+library docs, Sequential Thinking for step-by-step reasoning, Stripe
+for payments, Sentry for error tracking, Google Search Console for
+SEO data, and Railway for deploys. Manage them in the **Keys tab →
+MCP Servers** section. The client core that spawns the servers lives
+in `server/mcp/`; this page covers the config surface and the safety
+defaults that ship with it.
 
 ## Servers
 
@@ -15,23 +17,48 @@ config surface and the safety defaults that ship with it.
 | `supabase` | Query/manage the Supabase project (tables, SQL, auth) | `accessToken`, `projectRef` |
 | `context7` | Up-to-date library documentation for the coder | None |
 | `sequential-thinking` | Step-by-step reasoning for planning/debugging | None |
+| `stripe` | Customers, payments, invoices, subscriptions, refunds | `apiKey` (restricted key `rk_…`) |
+| `sentry` | Read-only error tracking (issues, events, traces, monitors) | `accessToken`, `host` (self-hosted only) |
+| `search-console` | Search performance + URL inspection, read-only | `clientId`, `clientSecret`, `refreshToken`, `siteUrl`?, `siteUrls`? |
+| `railway` | Deploy/manage Railway projects, services, variables | `apiToken` |
+
+**Figma is NOT in the table — see "Figma: not added" below.** The
+official Figma Dev Mode MCP server is HTTP-only and the site client
+is stdio-only, so no Figma server ships.
 
 ## How to enable
 
 - **Dashboard (Keys tab → MCP Servers):** sign in with Google, flip a
   server's toggle on. Supabase needs its access token + project ref
   entered there (password field; the token is never shown back — only
-  "set / not set"). GitHub shows the GitHub connection status with a
-  **Connect GitHub** button that starts the existing OAuth flow; no
-  token field is offered for GitHub.
+  "set / not set"). Stripe needs its restricted API key (`rk_…`,
+  created in the Stripe dashboard under Developers → API keys → Create
+  restricted key, with the Agent tag and read permissions at minimum —
+  full secret keys are refused from 2027-01-11). Sentry needs a User
+  Auth Token (sentry.io → Settings → Account → API → Auth Tokens,
+  `sntryu_…`, or a 64-hex legacy token; free Developer plan, $0
+  forever). Search Console needs a Google OAuth client ID + secret +
+  refresh token with the `webmasters.readonly` scope — create them once
+  in Google Cloud Console (a new OAuth client, not the site's existing
+  Google OAuth, whose scopes are fixed at consent time). Railway needs
+  an API token (railway.com → Account Settings → Tokens). GitHub shows
+  the GitHub connection status with a **Connect GitHub** button that
+  starts the existing OAuth flow; no token field is offered for GitHub.
 - **Render env vars (server-side defaults, owner-only use):**
   `SUPABASE_ACCESS_TOKEN` + `SUPABASE_PROJECT_REF` count as configured
-  Supabase credentials when nothing is stored, and
-  `MCP_<SERVER>_ENABLED` (`MCP_GITHUB_ENABLED`, `MCP_SUPABASE_ENABLED`,
-  `MCP_CONTEXT7_ENABLED`, `MCP_SEQUENTIAL_THINKING_ENABLED`, `1`/`0`)
+  Supabase credentials when nothing is stored; `STRIPE_SECRET_KEY`,
+  `SENTRY_AUTH_TOKEN` (+ optional `SENTRY_HOST`), `GSC_CLIENT_ID` /
+  `GSC_CLIENT_SECRET` / `GSC_REFRESH_TOKEN` (+ optional
+  `GSC_SITE_URL` / `GSC_SITE_URLS`), and `RAILWAY_API_TOKEN` do the
+  same for their servers; and `MCP_<SERVER>_ENABLED`
+  (`MCP_GITHUB_ENABLED`, `MCP_SUPABASE_ENABLED`,
+  `MCP_CONTEXT7_ENABLED`, `MCP_SEQUENTIAL_THINKING_ENABLED`,
+  `MCP_STRIPE_ENABLED`, `MCP_SENTRY_ENABLED`,
+  `MCP_SEARCH_CONSOLE_ENABLED`, `MCP_RAILWAY_ENABLED`, `1`/`0`)
   overrides the default on/off state. Unset, Context7 and Sequential
-  Thinking default on; GitHub and Supabase default off (Supabase
-  defaults on when `SUPABASE_ACCESS_TOKEN` is set).
+  Thinking default on; GitHub, Supabase, Stripe, Sentry, Search
+  Console and Railway default off (each defaults on when its token
+  env var is set).
 
 Config is stored per user in Firestore at
 `nexus_users/{uid}/mcp/{serverId}` (`{ enabled, credentials?,
@@ -39,7 +66,7 @@ allowedRepos?, writeEnabled? }`).
 
 ## Write defaults — default-deny, explicit opt-in
 
-Both write-capable servers ship **write-disabled until the owner
+The write-capable servers ship **write-disabled until the owner
 explicitly allows writes**. Reads always work (when the server is
 enabled); writes do not, until configured:
 
@@ -63,12 +90,41 @@ enabled); writes do not, until configured:
   both), so the site's call-time gate is what actually blocks them:
   the site refuses Supabase write calls (`execute_sql`,
   `apply_migration`, …) at call time before they reach the server.
+- **Stripe — read-only by default, and real money.** The upstream
+  proxy (`@stripe/mcp`) has no read-only flag and always lists all
+  16 tools, so the site's call-time gate is the only backstop:
+  write tools (`stripe_api_write` — the whole generic write surface:
+  charges, refunds, subscriptions, customers — plus `send_money`,
+  `transfer_money`, …) run only when writes are explicitly enabled:
+  per-user `writeEnabled` on the `mcp/stripe` doc (Keys → MCP
+  Servers) or server env `STRIPE_MCP_ALLOW_WRITES=1`. Reads always
+  work when enabled. Use a restricted key (`rk_…`) with only the
+  permissions the agent needs — a read-only-permissioned key is the
+  recommended second backstop. (There is no separate per-tool
+  `send_money` flag: it is gated by the same `writeEnabled` opt-in
+  as every other Stripe write tool.)
+- **Railway — destructive calls need your explicit ask in that
+  turn, and other writes need an opt-in.** The upstream server
+  carries no `confirm` parameter on any destructive tool, so the
+  site's call-time gate is the only backstop: delete/remove/redeploy/
+  scale and other destructive tools run only when the turn's raw
+  user message explicitly asked for that exact action (a "do not
+  delete" or "should I delete?" never counts). `deploy`
+  additionally requires its `path` argument to resolve inside the
+  turn's own project directory — the model cannot deploy `/etc`,
+  the repo root, or another session's files. The 15
+  non-destructive write tools (create project/service/volume/
+  domain, …) run only when writes are explicitly enabled: per-user
+  `writeEnabled` on the `mcp/railway` doc (Keys → MCP Servers) or
+  server env `RAILWAY_MCP_ALLOW_WRITES=1`; otherwise Railway is
+  read-only. Destructive tools are not covered by that flag — they
+  need the explicit ask regardless.
 
 ## Owner scoping + failure isolation
 
 Only the owner (the two admin Google accounts) can see or change the
-owner-only servers (GitHub, Supabase) or write any MCP setting: the
-server resolves the acting user from the verified Google identity for
+owner-only servers (GitHub, Supabase, Stripe, Sentry, Search Console,
+Railway) or write any MCP setting: the server resolves the acting user from the verified Google identity for
 the request's pairing cookie — never from anything the client sends —
 and a signed-out caller gets 401, a signed-in non-owner gets 403 on
 writes and sees only the read-only servers' enabled state on reads.
@@ -146,6 +202,46 @@ today (`go build` in upstream `cmd/github-mcp-server`; release
 binaries exist), so the revisit trigger is satisfiable in principle.
 The remaining work is vendoring/shipping that binary, not a
 transport change — but it is still a separate change, not a bump.
+
+## Figma: not added
+
+Figma Dev Mode MCP was ordered with the other four servers, but it
+cannot run on this site and was **not added**:
+
+- The official server is HTTP-only — the remote
+  `https://mcp.figma.com/mcp` and the desktop server at
+  `http://127.0.0.1:3845/mcp` inside the Figma Desktop app. The site
+  client is stdio-only by design (`node <entry>`), so neither
+  endpoint is reachable from it.
+- Figma publishes no MCP npm package, and the desktop server needs
+  a paid Dev/Full seat.
+
+The known alternative is the community Framelink server
+(`figma-developer-mcp@0.13.2`, stdio via `--stdio`, auth
+`FIGMA_API_KEY`, free Starter plan works via the REST API, 2
+read-only tools) — it would have to be named "Figma (Framelink)",
+not "Figma Dev Mode", and it was not implemented in this round.
+Revisit if the user wants it.
+
+## Stripe server: deprecated upstream package
+
+`@stripe/mcp@0.3.4` is **deprecated — "No longer maintained; no
+further updates, including security fixes"** (the npm deprecation
+notice). It is the final version. The hosted replacement
+(`https://mcp.stripe.com`, Streamable HTTP) needs transport + auth
+plumbing the stdio-only client does not have, so the pinned package
+stays for now, contained by the same controls as the rest: owner-only
+behind the pairing gate, read-only by default, restricted key
+(`rk_…`) recommended, no `--api-key` argv (the key travels in env
+only), and full secret keys refused from 2027-01-11.
+
+## Sentry server: Node version note
+
+`@sentry/mcp-server@4.6.0` declares `engines: node >= 22.15`.
+`render.yaml` pins `NODE_VERSION` `"22"` — Render installs the
+latest 22.x, which should satisfy it, but confirm the deployed
+Node is ≥ 22.15 if the Sentry server ever fails to start on prod
+(the failure-isolation path keeps the turn working meanwhile).
 
 ## Known limitation: Sequential Thinking on Node 22
 

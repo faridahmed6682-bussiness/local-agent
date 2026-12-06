@@ -22,6 +22,27 @@ import {
   buildSupabaseSpawnEnv,
   buildSupabaseSpawnArgs,
 } from './servers/supabase.ts';
+import {
+  STRIPE_MCP_DEF,
+} from './servers/stripe.ts';
+import {
+  SENTRY_MCP_DEF,
+  resolveSentryConfigForTurn,
+  buildSentrySpawnEnv,
+  buildSentrySpawnArgs,
+} from './servers/sentry.ts';
+import {
+  SEARCH_CONSOLE_MCP_DEF,
+  resolveSearchConsoleConfigForTurn,
+  buildSearchConsoleSpawnEnv,
+  hasSearchConsoleTrio,
+} from './servers/search-console.ts';
+import {
+  RAILWAY_MCP_DEF,
+  resolveRailwayConfigForTurn,
+  buildRailwaySpawnEnv,
+  railwayEntryPointExists,
+} from './servers/railway.ts';
 import { context7Def } from './servers/context7.ts';
 import { sequentialThinkingDef } from './servers/sequential-thinking.ts';
 
@@ -32,6 +53,10 @@ export const KNOWN_SERVER_IDS: readonly McpServerId[] = [
   'supabase',
   'context7',
   'sequential-thinking',
+  'stripe',
+  'sentry',
+  'search-console',
+  'railway',
 ];
 
 /** GitHub: the canonical def from slice B, plus the per-user token
@@ -65,11 +90,76 @@ export const supabaseDef: McpServerDef = {
   },
 };
 
+/** Stripe: the canonical def as-is — credentials resolve through
+ * the generic env-spec path (STRIPE_SECRET_KEY from the per-user
+ * doc / env, field 'apiKey'), so no hook is needed. The def's
+ * read-only default is enforced at call time in tools.ts (the
+ * proxy has no --read-only flag), never by the spawn. */
+export const stripeDef: McpServerDef = {
+  ...STRIPE_MCP_DEF,
+};
+
+/** Sentry: the canonical def, plus the per-user config hook. The
+ * hook appends the '--skills inspect' spawn flag (the enforcement
+ * for read-only: the default 79-tool listing includes write-capable
+ * triage/project-management tools, the inspect listing is 54
+ * read-only tools) and puts the token in env only, never argv. */
+export const sentryDef: McpServerDef = {
+  ...SENTRY_MCP_DEF,
+  resolveCredentials: async ({ uid }) => {
+    const cfg = await resolveSentryConfigForTurn(uid).catch(() => null);
+    if (!cfg || !cfg.enabled || !cfg.accessToken) return null;
+    // buildSentrySpawnArgs returns [entry, ...flags] — the client
+    // supplies the entry itself, so only the flags are kept.
+    const fullArgs = buildSentrySpawnArgs(cfg);
+    return { env: buildSentrySpawnEnv(cfg), args: fullArgs.slice(1) };
+  },
+};
+
+/** Search Console: the canonical def, plus the per-user config
+ * hook. The OAuth trio (client id/secret/refresh token) comes from
+ * the user's own Search Console config (per-user doc, else env);
+ * the site's existing Google OAuth cannot supply it (its scopes
+ * are fixed at consent time and never included webmasters.readonly).
+ * Read-only by construction — the server exposes no write tools. */
+export const searchConsoleDef: McpServerDef = {
+  ...SEARCH_CONSOLE_MCP_DEF,
+  resolveCredentials: async ({ uid }) => {
+    const cfg = await resolveSearchConsoleConfigForTurn(uid).catch(() => null);
+    if (!cfg || !cfg.enabled) return null;
+    // §6 (MCP-5 audit): never spawn without the full trio — an
+    // enabled doc with a partial trio (or none) would spawn a server
+    // with an empty env that fails auth on every call. Sentry and
+    // Railway hooks return null without a token the same way.
+    if (!hasSearchConsoleTrio(cfg)) return null;
+    return { env: buildSearchConsoleSpawnEnv(cfg), args: [] };
+  },
+};
+
+/** Railway: the canonical def, plus the per-user config hook. The
+ * token comes from the user's own Railway config (per-user doc,
+ * else env). The def's args already carry ['mcp', 'local'], so the
+ * hook returns no extra args. A missing platform binary (postinstall
+ * skipped) reads as not-configured, never a boot failure. */
+export const railwayDef: McpServerDef = {
+  ...RAILWAY_MCP_DEF,
+  resolveCredentials: async ({ uid }) => {
+    const cfg = await resolveRailwayConfigForTurn(uid).catch(() => null);
+    if (!cfg || !cfg.enabled || !cfg.apiToken) return null;
+    if (!railwayEntryPointExists()) return null;
+    return { env: buildRailwaySpawnEnv(cfg), args: [] };
+  },
+};
+
 const DEFS: Record<McpServerId, McpServerDef> = {
   github: githubDef,
   supabase: supabaseDef,
   context7: context7Def,
   'sequential-thinking': sequentialThinkingDef,
+  stripe: stripeDef,
+  sentry: sentryDef,
+  'search-console': searchConsoleDef,
+  railway: railwayDef,
 };
 
 export function isKnownServerId(value: unknown): value is McpServerId {

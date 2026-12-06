@@ -186,20 +186,28 @@ await check('signed-out: GET 401s, POST 401s', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. Owner GET on a fresh store: all four servers, read-only on by
+// 2. Owner GET on a fresh store: all eight servers, read-only on by
 //    default, owner-only off, nothing configured.
 // ---------------------------------------------------------------------------
-await check('owner GET fresh: 4 servers, read-only on / owner-only off', async () => {
+await check('owner GET fresh: 8 servers, read-only on / owner-only off', async () => {
   const res = await api('GET', OWNER_PAIRING);
   assert.strictEqual(res.status, 200);
   const servers = serversOf(res.json);
-  assert.deepStrictEqual(servers.map((s) => s.id), ['github', 'supabase', 'context7', 'sequential-thinking']);
+  assert.deepStrictEqual(servers.map((s) => s.id), ['github', 'supabase', 'context7', 'sequential-thinking', 'stripe', 'sentry', 'search-console', 'railway']);
   assert.strictEqual(serverById(res.json, 'context7').enabled, true);
   assert.strictEqual(serverById(res.json, 'sequential-thinking').enabled, true);
   assert.strictEqual(serverById(res.json, 'github').enabled, false);
   assert.strictEqual(serverById(res.json, 'supabase').enabled, false);
+  assert.strictEqual(serverById(res.json, 'stripe').enabled, false);
+  assert.strictEqual(serverById(res.json, 'sentry').enabled, false);
+  assert.strictEqual(serverById(res.json, 'search-console').enabled, false);
+  assert.strictEqual(serverById(res.json, 'railway').enabled, false);
   assert.strictEqual(serverById(res.json, 'github').needsCredentials, true);
   assert.strictEqual(serverById(res.json, 'supabase').needsCredentials, true);
+  assert.strictEqual(serverById(res.json, 'stripe').needsCredentials, true);
+  assert.strictEqual(serverById(res.json, 'sentry').needsCredentials, true);
+  assert.strictEqual(serverById(res.json, 'search-console').needsCredentials, true);
+  assert.strictEqual(serverById(res.json, 'railway').needsCredentials, true);
   assert.strictEqual(serverById(res.json, 'context7').needsCredentials, false);
   for (const s of servers) assert.strictEqual(s.credentialsSet, false);
 });
