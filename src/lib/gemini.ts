@@ -91,6 +91,10 @@ export interface ChatAIOptions {
   imageMime?: string;
   /** STEP 13 (P1): "rebuild anyway" — bypass the build cache for this turn. */
   bypassCache?: boolean;
+  /** BVF plan §5 step 7: delay before the single retry after a proxy 502
+   * on POST /api/gemini/chat (default CHAT_502_RETRY_DELAY_MS). Tests pass
+   * a small value so the retry is fast. */
+  retry502DelayMs?: number;
   /** STEP 13 (P1): fired when the server served this turn from the build cache. */
   onCachedBuild?: (info: { model?: string; cacheHits?: number }) => void;
   /** Fired as soon as the server acknowledges and starts tracking the turn. */
@@ -397,6 +401,41 @@ export async function attachToRunningTurn(
   await consumeTurnSseResponse(response, callbacks, sessionId, options, initialText, initialImageUrl);
 }
 
+/** BVF plan §5 step 7 (2026-12-06): delay before the single retry after
+ * a proxy 502 on POST /api/gemini/chat. A Render proxy 502 means the
+ * upstream instance is unreachable (restarting / crashed) — the app
+ * itself never returns 502 on this route (its own catch returns 500
+ * JSON), so a short wait + exactly one retry is safe. Override via
+ * `options.retry502DelayMs` (tests pass a few ms). */
+export const CHAT_502_RETRY_DELAY_MS = 2000;
+
+/** A snapshot is plausibly the turn our just-502'd POST started only if
+ * it began moments ago and is still running — an older or settled
+ * snapshot belongs to a previous turn and must not swallow this prompt. */
+const CHAT_502_SURVIVOR_MAX_AGE_MS = 120_000;
+
+/** Sleep that rejects promptly on abort (Stop / Take over), so the 502
+ * retry delay never holds a cancelled turn open. */
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    if (signal?.aborted) {
+      clearTimeout(timer);
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function chatWithAI(
   messages: ChatMessage[],
   onUpdateText: (text: string, imageUrl?: string) => void,
@@ -424,7 +463,18 @@ export async function chatWithAI(
   // identity. The token is never logged and never put in the body.
   const idToken = await getFreshGoogleIdToken();
 
-  const response = await fetch('/api/gemini/chat', {
+  const streamCallbacks: TurnStreamCallbacks = {
+    onUpdateText,
+    onAction,
+    onRotateKey,
+    onPreviewReady,
+    onKeyInfo,
+    onActionStep,
+    onFileModified,
+    onAskQuestion,
+  };
+
+  const postChatTurn = (): Promise<Response> => fetch('/api/gemini/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -461,18 +511,40 @@ export async function chatWithAI(
     }),
   });
 
+  let response = await postChatTurn();
+  if (response.status === 502) {
+    // BVF plan §5 step 7: treat a proxy 502 as transient. The POST
+    // never reached healthy app code (or the response was lost while
+    // the instance restarted), so tell the user a retry is in flight,
+    // wait briefly, then check whether the first POST started a turn
+    // before the proxy cut it — if so, re-attach to that surviving
+    // turn (same refresh-resilient path as a stream break) instead of
+    // starting a duplicate; otherwise retry the POST exactly once.
+    // A second 502 falls through to consumeTurnSseResponse below,
+    // which surfaces the unchanged `Server error 502: …` message —
+    // no infinite retry. The `Server error …` format itself is
+    // untouched (see consumeTurnSseResponse).
+    onAction('server restarting, retrying…');
+    await sleepWithSignal(options?.retry502DelayMs ?? CHAT_502_RETRY_DELAY_MS, options?.signal);
+    const sid = sessionId;
+    const snap = sid ? await fetchTurnStatus(sid) : null;
+    const survivor = snap
+      && snap.status === 'running'
+      && Date.now() - snap.startedAt < CHAT_502_SURVIVOR_MAX_AGE_MS;
+    if (survivor && sid) {
+      const streamRes = await fetch(`/api/gemini/turns/${encodeURIComponent(sid)}/stream`, {
+        method: 'GET',
+        signal: options?.signal,
+      });
+      await consumeTurnSseResponse(streamRes, streamCallbacks, sid, options);
+      return;
+    }
+    response = await postChatTurn();
+  }
+
   await consumeTurnSseResponse(
     response,
-    {
-      onUpdateText,
-      onAction,
-      onRotateKey,
-      onPreviewReady,
-      onKeyInfo,
-      onActionStep,
-      onFileModified,
-      onAskQuestion,
-    },
+    streamCallbacks,
     sessionId,
     options,
   );

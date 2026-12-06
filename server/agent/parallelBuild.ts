@@ -52,6 +52,7 @@ import { executeServerTool, type ToolExecutionContext } from './geminiService.ts
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
+import { logMemoryUsage } from './memoryInstrumentation.ts';
 import {
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
   applyAiderEdits,
@@ -1280,9 +1281,15 @@ export async function runParallelCoders(opts: {
       opts.planText ? planSliceForPart(opts.planText).architecture : opts.architecture,
     );
 
+    // BVF plan §5 step 5 (2026-12-06): memory instrumentation — the
+    // 04:08 turn ran 4 parallel Hydrogen coders with no memory evidence
+    // either way. Log RSS/heap once before spawning and once per coder
+    // spawn, so the next heavy turn's peak is visible in the log.
+    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders: ${parts.map((p) => p.title).join(' | ')}`);
     // Launch ALL workers together — this is the parallelism (not serial rounds).
     const settled = await Promise.allSettled(
       parts.map(async (part, i) => {
+        logMemoryUsage(`parallel-build session=${opts.sessionId} coder ${String(i + 1)}/${String(n)} spawn part=${part.title}`);
         const s = Date.now();
         const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
         const { text, model, usage, keyId, provider } = await coderFn({

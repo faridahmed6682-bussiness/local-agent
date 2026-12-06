@@ -23,6 +23,7 @@ import { parseSseUsageChunk } from "../router/index.ts";
 import { hasAnyRouterKey } from "../router/keys.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
 import { ensureScaffold, sessionDirFor, noteSerialScaffoldPlan, takeSerialScaffoldPlan, clearSerialScaffoldPlan } from "./ensureScaffold.ts";
+import { logTurnMemory } from "./memoryInstrumentation.ts";
 import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./planFile.ts";
 import { listJobs } from "./jobs.ts";
 import {
@@ -8045,6 +8046,13 @@ export async function handleOrchestratedChat(
   });
   const turnId = activeTurn.record.turnId;
 
+  // BVF plan §5 step 5 (2026-12-06): memory instrumentation FIRST —
+  // the 04:08 double-break + proxy 502 left no memory evidence, so log
+  // RSS/heap at turn start and (in finishTurn below) at turn finish.
+  // The tag carries turn/session/mode so a turn's memory delta is
+  // greppable from the Render log alone.
+  logTurnMemory('started', turnId, effectiveSessionId, `mode=${mode}`);
+
   // F5a: persist the live turn's resolved uid into the checkpoint
   // record at turn start — and persist the record itself immediately —
   // so a restart mid-turn resumes under this verified uid instead of
@@ -8078,6 +8086,10 @@ export async function handleOrchestratedChat(
   }) => {
     if (finalized) return;
     finalized = true;
+    // BVF plan §5 step 5: turn-finish memory line — the matching half
+    // of the turn-start line above. Logged before finalize so the line
+    // exists even if finalization itself fails.
+    logTurnMemory('finished', turnId, effectiveSessionId, `status=${outcome.status}`);
     await finalizeActiveTurn(activeTurn, outcome);
     clearTurnCancellation(sessionId, turnId);
   };

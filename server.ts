@@ -12,6 +12,7 @@ import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import { checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
+import { formatMemoryUsage, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
   executeServerTool,
   isRecord,
@@ -5913,6 +5914,13 @@ service cloud.firestore {
   const bootMem = process.memoryUsage();
   console.log(`[startup] memory rss=${String(Math.round(bootMem.rss / 1048576))} MB heapUsed=${String(Math.round(bootMem.heapUsed / 1048576))} MB heapTotal=${String(Math.round(bootMem.heapTotal / 1048576))} MB (Render limit 512 MB)`);
 
+  // BVF plan §5 step 5 (2026-12-06): 60 s periodic memory sample, so a
+  // slow leak or a spike between turns is visible in the Render log
+  // even when no turn is running. Unref'd — it never keeps the process
+  // alive on its own. The 04:08 double-break + proxy 502 left no
+  // memory evidence; this is what makes the next one diagnosable.
+  startMemorySampler();
+
   // D8: HTTP server errors must be logged, not crash silently.
   httpServer.on('error', (err) => {
     console.error('[server] HTTP server error:', err);
@@ -5924,7 +5932,11 @@ service cloud.firestore {
   const gracefulShutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[shutdown] ${signal} received — stopping...`);
+    // BVF plan §5 step 5: memory snapshot on SIGTERM/SIGINT — Render
+    // sends SIGTERM on redeploy/sleep AND on OOM-kill restart, so this
+    // line is what distinguishes a clean shutdown from a kill at the
+    // memory limit in the log.
+    console.log(`[shutdown] ${signal} received — stopping... ${formatMemoryUsage()}`);
     // ERR-M1: arm the forced-exit timer FIRST — a hung cleanup used to
     // block shutdown forever, because the timer was only armed after
     // the two awaits below. Each cleanup is also raced against the
@@ -6020,12 +6032,14 @@ service cloud.firestore {
 process.on('unhandledRejection', (reason) => {
   // ERR-M2 + ERR-M5: scrub the reason, then exit — a process that
   // keeps serving after an unhandled rejection is in an unknown state.
-  console.error('[unhandledRejection]', scrubKeyMaterial(errMsg(reason)));
+  // BVF plan §5 step 5: memory snapshot on crash, for the same reason
+  // as the SIGTERM line above — a heap-OOM crash must be recognizable.
+  console.error('[unhandledRejection]', scrubKeyMaterial(errMsg(reason)), formatMemoryUsage());
   process.exit(1);
 });
 process.on('uncaughtException', (err) => {
   // ERR-M2 + ERR-M5: scrub, then exit — same unknown-state rule.
-  console.error('[uncaughtException]', scrubKeyMaterial(errMsg(err)));
+  console.error('[uncaughtException]', scrubKeyMaterial(errMsg(err)), formatMemoryUsage());
   process.exit(1);
 });
 
@@ -6038,7 +6052,7 @@ const isMainModule = Boolean(process.argv[1])
   && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMainModule) {
   startServer().catch((err: unknown) => {
-    console.error('[startup] Fatal server error:', scrubKeyMaterial(errMsg(err)));
+    console.error('[startup] Fatal server error:', scrubKeyMaterial(errMsg(err)), formatMemoryUsage());
     process.exit(1);
   });
 }
