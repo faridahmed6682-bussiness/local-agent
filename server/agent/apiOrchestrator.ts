@@ -23,6 +23,8 @@ import {
   deriveRepoWorkBranch,
   isProtectedBranch,
   buildRepoWorkPrBody,
+  collectRepoWorkPublishFiles,
+  summarizeRepoWorkVerify,
   loadRepoWorkCheckpoint,
   runRepoWorkFlow,
   loadRepoWorkPublish,
@@ -8447,8 +8449,9 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       };
       const result = await verifyProjectBuildAndTests(sendEvent, importCtx);
       if (!result.ok) return { ok: false, summary: result.brief || 'Build or tests failed.' };
-      const skipped = result.skipped ? ` (skipped: ${result.skipped})` : '';
-      return { ok: true, summary: `Build + tests passed.${skipped}` };
+      // L-b: summarizeRepoWorkVerify says "skipped", never "passed",
+      // when both scripts were skipped — nothing ran, so nothing passed.
+      return { ok: true, summary: summarizeRepoWorkVerify(result) };
     },
 
     async publish(ctx) {
@@ -8458,16 +8461,13 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       if (ctx.filesChanged.length === 0) {
         throw new Error('Repo-work publish refused: no files changed, nothing to push.');
       }
-      const files: Array<{ path: string; content: string }> = [];
-      for (const rel of ctx.filesChanged) {
-        const abs = path.resolve(ctx.importDir, rel);
-        if (!abs.startsWith(ctx.importDir + path.sep)) {
-          throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
-        }
-        const content = await fs.readFile(abs, 'utf-8').catch(() => null);
-        if (content === null) continue; // deleted file — nothing to push for it
-        files.push({ path: rel, content });
-      }
+      // M-B: read every changed file as strict UTF-8 BEFORE calling
+      // publishRepoWorkChange. A deleted file (gone from disk) or a
+      // binary file (not valid UTF-8) is refused LOUDLY here, naming
+      // the file(s) — no push, no PR. push_files cannot express a
+      // deletion and cannot carry binary content, so skipping the file
+      // or pushing replacement-character bytes is never acceptable.
+      const files = await collectRepoWorkPublishFiles(ctx.importDir, ctx.filesChanged);
       if (files.length === 0) {
         throw new Error('Repo-work publish refused: no changed files left to push (they were deleted).');
       }
@@ -8515,7 +8515,11 @@ function repoWorkSummaryText(state: RepoWorkState): string {
     return `✅ Repo-work done: ${state.repo} (branch ${state.branch}, ${state.filesChanged.length} file(s) changed), but no PR URL was returned — check the branch on GitHub. Tests: ${state.testSummary || 'no tests run'}.`;
   }
   if (state.phase === 'pushed') {
-    return `⚠️ Repo-work stopped after the push: ${state.repo} branch ${state.branch} is pushed, but the pull request was not opened (the turn was interrupted after the push). Send the same request again to open the PR — the publish step is idempotent and will not re-push or duplicate the PR.`;
+    // L-a: corrected to match the real behavior. The 'pushed' phase is
+    // never checkpointed (the single publish call returns only after
+    // the PR step), and a re-run returns a 'pushed' state as-is — it
+    // does NOT open the PR. Do not promise a re-run recovery here.
+    return `⚠️ Repo-work stopped after the push: ${state.repo} branch ${state.branch} is pushed, but the pull request was not opened (the turn was interrupted after the push). Re-running the same request will not open the PR — open it manually on GitHub from branch ${state.branch} (base: ${state.baseBranch}).`;
   }
   return `⚠️ Repo-work failed at phase '${state.phase}' for ${state.repo}: ${scrubKeyMaterial(state.error || 'unknown error').slice(0, 500)}`;
 }

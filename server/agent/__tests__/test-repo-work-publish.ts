@@ -295,6 +295,20 @@ await check('publish: failed default-branch read falls back to opts.baseBranch',
   assert.strictEqual(pr.base, 'main');
 });
 
+await check('publish: resolved default branch containing % refused before any write (M-A)', async () => {
+  const script = happyScript();
+  script.mcp_github_search_repositories = [
+    jsonResult({ items: [{ full_name: REPO, default_branch: 'ma%69n' }] }),
+  ];
+  const mock = mockMcp(script);
+  await assert.rejects(
+    publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool)),
+    /not a valid git branch name/,
+  );
+  assert.strictEqual(mock.calls.length, 1, 'only the default-branch read ran — no branch create, no push, no PR');
+  assert.strictEqual(mock.calls[0].name, 'mcp_github_search_repositories');
+});
+
 await check('publish: issueNumber does NOT append a second link (L1: Fixes #N only)', async () => {
   const mock = mockMcp(happyScript());
   const opts = baseOpts();

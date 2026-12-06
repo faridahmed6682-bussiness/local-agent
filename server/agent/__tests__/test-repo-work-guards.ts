@@ -28,7 +28,7 @@ import {
   buildRepoWorkPrBody,
   type RepoWorkState,
 } from '../repoWork.ts';
-import { assertRepoWorkPublishAllowed, type RepoWorkPublishDeps } from '../repoWorkPublish.ts';
+import { assertRepoWorkPublishAllowed, isValidGitBranchName, type RepoWorkPublishDeps } from '../repoWorkPublish.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -188,6 +188,49 @@ try {
     setAllowList(LISTED_REPO);
     await assertRepoWorkPublishAllowed(LISTED_REPO, 'refs/heads/main', null, UID_DEPS);
   }, 'repo-work/*');
+
+  // M-A percent-encoded traversal (audit fix): WHATWG URL
+  // normalization decodes '%2e' to '.', so 'repo-work/%2e%2e/main'
+  // normalizes to '/refs/heads/main' in the push_files URL while git
+  // check-ref-format accepts the literal ref — the create_branch
+  // backstop does not save it. '%' is therefore refused outright.
+  for (const bad of [
+    'repo-work/%2e%2e/main',
+    'repo-work/%2e/main',
+    '%2e%2e%2fmain',
+    'repo-work/x/%2e%2e/heads/main',
+    'repo-work/.%2e/main',
+    'repo-work/%2fmain',
+    'repo-work/100%25coverage',
+  ]) {
+    await expectRefused(`allow-list: percent-encoded branch refused by shape (${bad})`, async () => {
+      setAllowList(LISTED_REPO);
+      await assertRepoWorkPublishAllowed(LISTED_REPO, bad, null, UID_DEPS);
+    }, 'valid git branch');
+  }
+
+  await check('isValidGitBranchName: % rejected, derived branches accepted', async () => {
+    for (const bad of [
+      'repo-work/%2e%2e/main', 'repo-work/%2e/main', '%2e%2e%2fmain',
+      'repo-work/x/%2e%2e/heads/main', 'repo-work/.%2e/main', 'repo-work/%2fmain',
+      'repo-work/100%25coverage', 'ma%69n',
+    ]) {
+      assert.strictEqual(isValidGitBranchName(bad), false, bad);
+    }
+    for (const good of [GOOD_BRANCH, 'repo-work/task', 'main', 'feature/fix-login']) {
+      assert.strictEqual(isValidGitBranchName(good), true, good);
+    }
+  });
+
+  await expectRefused('allow-list: base branch containing % refused by shape', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH, null, { ...UID_DEPS, baseBranch: 'ma%69n' });
+  }, 'base branch');
+
+  await expectRefused('allow-list: base branch traversal refused by shape', async () => {
+    setAllowList(LISTED_REPO);
+    await assertRepoWorkPublishAllowed(LISTED_REPO, GOOD_BRANCH, null, { ...UID_DEPS, baseBranch: 'x/../../heads/main' });
+  }, 'base branch');
 
   // -----------------------------------------------------------------------
   // 2. New-branch-only: deriveRepoWorkBranch / isProtectedBranch

@@ -318,6 +318,74 @@ export function buildRepoWorkPrBody(state: RepoWorkState): string {
   return lines.join('\n');
 }
 
+/**
+ * Collect the changed files for the publish step (M-B, 2026-12-07):
+ * read every changed file as bytes from the import dir and decode it
+ * as strict UTF-8. A file that is gone (the coder deleted it) or is
+ * not valid UTF-8 (a binary file — image, font, compiled asset) is
+ * REFUSED LOUDLY, naming every offending file, and nothing is
+ * returned — the caller aborts the turn with no push and no PR.
+ * Silently skipping a deleted file would leave the PR body claiming a
+ * change the branch does not contain, and pushing UTF-8-decoded binary
+ * bytes would corrupt the file (replacement characters). push_files
+ * cannot express a deletion (its schema is files[]: {path, content}
+ * only) and cannot carry binary content, so refusal — not a
+ * workaround — is the fix. Paths escaping the import dir are refused
+ * the same way. Makes no MCP call.
+ */
+export async function collectRepoWorkPublishFiles(
+  importDir: string,
+  filesChanged: readonly string[],
+): Promise<Array<{ path: string; content: string }>> {
+  const deleted: string[] = [];
+  const binary: string[] = [];
+  const files: Array<{ path: string; content: string }> = [];
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  for (const rel of filesChanged) {
+    const abs = path.resolve(importDir, rel);
+    if (!abs.startsWith(importDir + path.sep)) {
+      throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
+    }
+    let buf: Buffer;
+    try {
+      buf = await fs.readFile(abs);
+    } catch {
+      deleted.push(rel);
+      continue;
+    }
+    try {
+      files.push({ path: rel, content: utf8.decode(buf) });
+    } catch {
+      binary.push(rel);
+    }
+  }
+  if (deleted.length > 0 || binary.length > 0) {
+    const parts: string[] = [];
+    if (deleted.length > 0) parts.push(`deleted (no longer on disk): ${deleted.join(', ')}`);
+    if (binary.length > 0) parts.push(`not valid UTF-8 text (binary file): ${binary.join(', ')}`);
+    throw new Error(
+      `Repo-work publish refused: changed file(s) cannot be pushed via push_files — ${parts.join('; ')}. `
+      + 'push_files can only push text content and cannot express deletions, so the publish is refused '
+      + 'rather than silently dropping files or pushing corrupted bytes.',
+    );
+  }
+  return files;
+}
+
+/**
+ * Verify-step summary for the repo-work flow (L-b, 2026-12-07): when
+ * BOTH run_build and run_tests were skipped (no runnable scripts, or
+ * a gate refusal on both), the summary must say "skipped", never
+ * "passed" — nothing ran, so nothing passed. A single skip alongside
+ * a real pass keeps "passed" with the skip disclosed.
+ */
+export function summarizeRepoWorkVerify(result: { ok: boolean; skipped?: string }): string {
+  const skipped = result.skipped ?? '';
+  const bothSkipped = skipped.includes('run_build') && skipped.includes('run_tests');
+  if (bothSkipped) return `Build + tests skipped (no runnable scripts): ${skipped}`;
+  return skipped ? `Build + tests passed. (skipped: ${skipped})` : 'Build + tests passed.';
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint store — the EXISTING turn-checkpoint store
 // ---------------------------------------------------------------------------
@@ -587,9 +655,12 @@ function stepAlreadyDone(step: 'import' | 'issue' | 'code' | 'verify' | 'publish
     case 'code': return PHASE_ORDER.indexOf(phase) >= 2;
     case 'verify': return PHASE_ORDER.indexOf(phase) >= 3;
     // 'pushed' means the push already happened: the single publish
-    // call (push + PR together) must NOT run again — the PR is opened
-    // by re-running the request, which re-enters the idempotent
-    // publish; 'pr-opened' means the PR already exists.
+    // call (push + PR together) must NOT run again. Note the phase is
+    // never checkpointed today (no 'pushed' checkpoint is written
+    // anywhere — the publish call returns only after the PR step), so
+    // a resumed 'pushed' state returns as-is and its PR is NOT opened
+    // by a re-run; the turn summary says so (open it manually).
+    // 'pr-opened' means the PR already exists.
     case 'publish': return PHASE_ORDER.indexOf(phase) >= 4;
   }
 }
@@ -635,9 +706,10 @@ export async function runRepoWorkFlow(
 ): Promise<RepoWorkState> {
   const resumed = input.resumed ?? null;
   if (resumed && (resumed.phase === 'done' || resumed.phase === 'failed' || resumed.phase === 'pushed')) {
-    // Terminal — or pushed with no PR yet (the single publish call
-    // cannot open a PR without re-entering the push; the user re-runs
-    // the request and the idempotent publish opens it). Never call
+    // Terminal — or pushed with no PR yet. The single publish call
+    // cannot open a PR without re-entering the push, and no 'pushed'
+    // checkpoint is ever written, so this state returns as-is; the
+    // turn summary tells the user to open the PR manually. Never call
     // any step, never re-push, never re-open a PR.
     return resumed;
   }

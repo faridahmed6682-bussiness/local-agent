@@ -74,20 +74,31 @@ export function parseRepoWorkRepo(repo: string): RepoWorkRepoParts {
 /**
  * Git branch-name shape validation — the upstream
  * `@modelcontextprotocol/server-github` `validateBranchName` rules
- * (dist/common/utils.js:42-60), plus a `.` / empty segment rejection.
- * The pinned server NEVER calls its own validator (zero call sites),
- * and `fetch` normalizes dot-segments in the URL path, so a branch
- * like `x/../../heads/main` would otherwise land its push_files GET +
- * force-PATCH on `main`. isProtectedBranch (normalize-then-compare)
- * does NOT catch that (`x/../../heads/main` normalizes to
- * `heads/main`, which is not protected) — so shape is rejected
- * outright here, before any MCP call. A derived repo-work branch
+ * (dist/common/utils.js:42-60), plus a `.` / empty segment rejection
+ * and a `%` rejection. The pinned server NEVER calls its own validator
+ * (zero call sites), and `fetch` normalizes dot-segments in the URL
+ * path, so a branch like `x/../../heads/main` would otherwise land
+ * its push_files GET + force-PATCH on `main`. isProtectedBranch
+ * (normalize-then-compare) does NOT catch that (`x/../../heads/main`
+ * normalizes to `heads/main`, which is not protected) — so shape is
+ * rejected outright here, before any MCP call. A derived repo-work branch
  * (`repo-work/issue-<n>-<slug>`, charset [a-z0-9-]) always passes.
+ * `%` is rejected outright too (M-A): WHATWG URL normalization also
+ * decodes percent-encoded dot-segments, so `repo-work/%2e%2e/main`
+ * normalizes to `/refs/heads/main` in the push_files URL while `git
+ * check-ref-format` accepts the literal ref — the create_branch
+ * backstop does not save it. No legitimate repo-work branch contains
+ * `%`, and the same rejection covers base/default branches because
+ * they are validated through this one function.
  */
 export function isValidGitBranchName(branch: string): boolean {
   const clean = (branch ?? '').trim();
   if (!clean) return false;
   if (clean.includes('..')) return false;
+  // M-A: any '%' is refused — '%2e' is a dot-segment after URL
+  // normalization, so '%2e%2e' traverses exactly like '..' while git
+  // accepts the literal ref (create_branch cannot backstop it).
+  if (clean.includes('%')) return false;
   if (/[\s~^:?*[\]\\]/.test(clean)) return false;
   if (clean.startsWith('/') || clean.endsWith('/')) return false;
   if (clean.endsWith('.lock')) return false;
@@ -150,7 +161,7 @@ function resolveDeps(deps?: RepoWorkPublishDeps): {
  * - branch is not the base branch (when deps.baseBranch is known —
  *   publishRepoWorkChange always supplies it);
  * - branch AND base branch are valid git branch names (no '..',
- *   no invalid ref characters, no '.' / '..' / empty segments —
+ *   no '%', no invalid ref characters, no '.' / '..' / empty segments —
  *   the MCP server never validates names, see isValidGitBranchName);
  * - branch starts with "repo-work/" (repo-work mode publishes only
  *   to its own derived branches — never to an arbitrary branch);
@@ -188,16 +199,17 @@ export async function assertRepoWorkPublishAllowed(
       + 'Publish to a new branch, never to the base branch.',
     );
   }
-  // Branch-shape validation (H1): reject '..', invalid ref characters,
-  // leading/trailing '/', '.lock', and '.' / '..' / empty segments —
-  // the MCP server never validates branch names and fetch normalizes
-  // dot-segments, so a traversal branch would otherwise target main.
-  // Runs AFTER the protected check so a traversal to main is still
-  // reported as a protected branch.
+  // Branch-shape validation (H1 + M-A): reject '..', '%'
+  // (percent-encoded traversal, e.g. '%2e%2e'), invalid ref
+  // characters, leading/trailing '/', '.lock', and '.' / '..' /
+  // empty segments — the MCP server never validates branch names and
+  // fetch normalizes dot-segments, so a traversal branch would
+  // otherwise target main. Runs AFTER the protected check so a
+  // traversal to main is still reported as a protected branch.
   if (!isValidGitBranchName(cleanBranch)) {
     throw new Error(
       `Repo-work publish refused: branch "${cleanBranch}" is not a valid git branch name — `
-      + 'it must not contain "..", whitespace, or ~ ^ : ? * [ \\, must not start or end with "/", '
+      + 'it must not contain ".." or "%", whitespace, or ~ ^ : ? * [ \\, must not start or end with "/", '
       + 'must not end with ".lock", and must not contain "." / ".." / empty path segments.',
     );
   }

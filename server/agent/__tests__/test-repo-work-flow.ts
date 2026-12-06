@@ -40,6 +40,8 @@ const {
   deriveRepoWorkBranch,
   isProtectedBranch,
   buildRepoWorkPrBody,
+  collectRepoWorkPublishFiles,
+  summarizeRepoWorkVerify,
   saveRepoWorkCheckpoint,
   loadRepoWorkCheckpoint,
   resumeRepoWork,
@@ -544,6 +546,80 @@ try {
     assert.ok(result.error?.includes('Git clone import failed'), result.error);
     assert.strictEqual(calls.readIssue, 0);
     assert.strictEqual(calls.publish, 0);
+  });
+
+  // -----------------------------------------------------------------------
+  // 8. M-B collectRepoWorkPublishFiles + L-b summarizeRepoWorkVerify
+  //
+  // M-B note on "0 MCP calls": collectRepoWorkPublishFiles takes no MCP
+  // dependency at all, and the orchestrator's publish step calls it
+  // BEFORE publishRepoWorkChange — so a refusal here means the publish
+  // module (and therefore every MCP write) is never reached. That
+  // ordering is the guarantee; these tests pin the refusal itself.
+  // -----------------------------------------------------------------------
+  await check('publish-files: valid text files are collected with contents', async () => {
+    const dir = path.join(TMP_DIR, 'pub-ok');
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'src/a.ts'), 'export const a = 1;\n', 'utf-8');
+    await fs.writeFile(path.join(dir, 'README.md'), '# hi\n', 'utf-8');
+    const files = await collectRepoWorkPublishFiles(dir, ['src/a.ts', 'README.md']);
+    assert.deepStrictEqual(files, [
+      { path: 'src/a.ts', content: 'export const a = 1;\n' },
+      { path: 'README.md', content: '# hi\n' },
+    ]);
+  });
+
+  await check('publish-files: deleted file refused loudly, naming the file', async () => {
+    const dir = path.join(TMP_DIR, 'pub-deleted');
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'src/kept.ts'), 'export const k = 1;\n', 'utf-8');
+    // src/gone.ts is in the changed list but no longer on disk.
+    await assert.rejects(
+      collectRepoWorkPublishFiles(dir, ['src/kept.ts', 'src/gone.ts']),
+      /publish refused.*deleted.*src\/gone\.ts/s,
+    );
+  });
+
+  await check('publish-files: binary (non-UTF-8) file refused loudly, naming the file', async () => {
+    const dir = path.join(TMP_DIR, 'pub-binary');
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'assets'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'src/ok.ts'), 'export const o = 1;\n', 'utf-8');
+    // Invalid UTF-8 bytes (PNG-ish header + 0xFF) — must never be
+    // pushed as replacement-character text.
+    await fs.writeFile(path.join(dir, 'assets/logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00]));
+    await assert.rejects(
+      collectRepoWorkPublishFiles(dir, ['src/ok.ts', 'assets/logo.png']),
+      /publish refused.*not valid UTF-8.*assets\/logo\.png/s,
+    );
+  });
+
+  await check('publish-files: path escaping the import dir refused', async () => {
+    const dir = path.join(TMP_DIR, 'pub-escape');
+    await fs.mkdir(dir, { recursive: true });
+    await assert.rejects(
+      collectRepoWorkPublishFiles(dir, ['../outside.ts']),
+      /escapes the project/,
+    );
+  });
+
+  await check('verify-summary: both scripts skipped says skipped, never passed', async () => {
+    const summary = summarizeRepoWorkVerify({
+      ok: true,
+      skipped: 'run_build: no build script in package.json; run_tests: no test script in package.json',
+    });
+    assert.ok(summary.includes('skipped'), summary);
+    assert.ok(!summary.toLowerCase().includes('passed'), summary);
+  });
+
+  await check('verify-summary: one skip keeps passed with the skip disclosed', async () => {
+    const summary = summarizeRepoWorkVerify({ ok: true, skipped: 'run_tests: no test script in package.json' });
+    assert.ok(summary.includes('passed'), summary);
+    assert.ok(summary.includes('run_tests'), summary);
+  });
+
+  await check('verify-summary: nothing skipped says passed', async () => {
+    assert.strictEqual(summarizeRepoWorkVerify({ ok: true }), 'Build + tests passed.');
   });
 } finally {
   process.chdir(ORIGINAL_CWD);
