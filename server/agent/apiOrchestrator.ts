@@ -2550,6 +2550,15 @@ export async function executeToolWithLiveEvents(
       ? { content: rawToolResult }
       : {};
 
+  // F1 (shop repair loop): a 2nd identical compile_applet failure
+  // costs repair budget — the loops' checkRepairBudget closures add
+  // this count to repairRounds, so an in-loop compile failure that
+  // changes nothing can no longer burn rounds for free. The note
+  // itself is injected by the executor into the result message.
+  if (callName === 'compile_applet' && toolResult.repeatedFailure === true) {
+    execCtx.repeatedCompileFailures = (execCtx.repeatedCompileFailures ?? 0) + 1;
+  }
+
   // Parallel multi-agent build (2026-11-29): ONE main agent (this loop) is
   // the only agent the user talks to. When it calls omo_coordinate and the
   // planner splits the build into >=2 independent parts, background coder
@@ -4203,14 +4212,63 @@ export async function verifyProjectBuildAndTests(
       // L12: a failure here does not erase an earlier skip — the
       // other step may have skipped (no script / owner refusal), and
       // the brief must say so instead of implying it ran.
+      // F1 (shop repair loop): the per-file summary goes FIRST in the
+      // brief — tool results truncate at 2400 chars from the head, so
+      // a bare error dump hides which files to fix and the model
+      // rewrites tsconfig.json instead. The summary names the files
+      // with their error counts before the raw output.
+      const fileSummary = buildRepairFileSummary(output);
       return {
         ok: false,
-        brief: `${label}: ${message}${output ? `\n${output}` : ''}`,
+        brief: `${fileSummary ? `${fileSummary}\n` : ''}${label}: ${message}${output ? `\n${output}` : ''}`,
         skipped: skipped.length > 0 ? skipped.join('; ') : undefined,
       };
     }
   }
   return { ok: true, brief: '', skipped: skipped.length > 0 ? skipped.join('; ') : undefined };
+}
+
+// F1 (shop repair loop, 2026-12-06): per-file error summary for a
+// build/test failure's raw output, so the repair brief tells the model
+// WHICH files to edit first instead of dumping a truncated error wall.
+// The live shop failure was 25 TS errors across a few files; the model
+// never saw the file list (tool results truncate at 2400 chars from the
+// head) and rewrote tsconfig.json instead. Callers prepend this summary
+// to the brief FIRST so it survives that truncation. Parses the three
+// shapes the executor returns: tsc `file(line,col): error TS…`, vite /
+// esbuild `file:line:col: ERROR: …`, and the in-process checker
+// `file:line [TS…] …`. Exported for tests.
+export function buildRepairFileSummary(output: string): string {
+  const counts = new Map<string, number>();
+  for (const rawLine of output.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let file: string | undefined;
+    let m = /^(.+?)\(\d+,\d+\): error TS\d+/.exec(line);
+    if (m) file = m[1];
+    if (!file) {
+      m = /^(.+?):\d+:\d+: (?:ERROR|error TS\d+)/.exec(line);
+      if (m) file = m[1];
+    }
+    if (!file) {
+      m = /^(.+?)(?::\d+)? \[TS\d+\]/.exec(line);
+      if (m) file = m[1];
+    }
+    if (!file) continue;
+    file = file.trim().replace(/^\.\//, '');
+    // Only project-relative source paths — never absolute paths or
+    // node_modules noise (a dependency's own type errors are not the
+    // model's files to fix).
+    if (!file || file.startsWith('/') || file.includes('node_modules/')) continue;
+    counts.set(file, (counts.get(file) ?? 0) + 1);
+  }
+  if (counts.size === 0) return '';
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const MAX_FILES = 8;
+  const shown = ranked.slice(0, MAX_FILES);
+  const more = ranked.length - shown.length;
+  const list = shown.map(([f, n]) => `${f} (${String(n)} ${n === 1 ? 'error' : 'errors'})`).join(', ');
+  return `Fix these files first: ${list}.${more > 0 ? ` (+${String(more)} more file${more === 1 ? '' : 's'} with errors — see full output)` : ''}`;
 }
 
 // Deterministic build verification: live-preview check of the built site.
@@ -5220,10 +5278,13 @@ export async function streamOpenAICompatible(
    * fix and the 3rd-round deterministic-only gate. `prospective` is the
    * verify-failure count AFTER the failure now being handled (a verify
    * failure) or unchanged (a reviewer rejection, which is not a verify
-   * failure). */
+   * failure). F1: identical compile failures count against the repair
+   * budget too (execCtx.repeatedCompileFailures, charged in
+   * executeToolWithLiveEvents) — a repeated in-loop compile failure is
+   * a wasted repair attempt even though no verify round dispatched it. */
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds, verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs },
       { nowMs: Date.now(), deterministicFailure },
     );
   /** Record a cap hit: live event now, clear note in the delivered text
@@ -6669,9 +6730,12 @@ export async function runGeminiAgentLoop(
   // can refuse new work past it (see ToolExecutionContext.turnDeadlineMs).
   execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
   let repairCapStop: RepairBudgetCheck | null = null;
+  // F1: identical compile failures count against the repair budget too
+  // (execCtx.repeatedCompileFailures, charged in
+  // executeToolWithLiveEvents) — same rule as the OpenAI loop's gate.
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds, verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs },
       { nowMs: Date.now(), deterministicFailure },
     );
   const noteRepairCap = (check: RepairBudgetCheck, brief: string): void => {

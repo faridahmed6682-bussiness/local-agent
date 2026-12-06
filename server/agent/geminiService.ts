@@ -120,6 +120,14 @@ export interface ToolExecutionContext {
   liveViewCount?: number;
   /** Browser driving actions (goto/click/type/press_key) used this turn. */
   browserDriveSteps?: number;
+  /** F1 (shop repair loop, 2026-12-06): identical compile_applet
+   * failures this turn (same normalised error output twice in a row).
+   * executeToolWithLiveEvents counts them here so both agent loops'
+   * repair-budget gates can charge them against the repair budget —
+   * an in-loop compile failure otherwise costs zero budget while the
+   * model burns rounds re-running the same failing check. Cleared
+   * implicitly: execCtx is rebuilt per turn. */
+  repeatedCompileFailures?: number;
   /** Cancel check for long polls (browse_job): the orchestrator sets this
    * to () => isTurnCancelled(sessionId), so a background browse job stops
    * polling the moment the user stops the turn instead of hanging 10 min. */
@@ -5805,6 +5813,179 @@ function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
   tscRunCache.set(key, entry);
 }
 
+// F1 (shop repair loop, 2026-12-06): identical-failure detection for
+// compile_applet + the last-compile verdict behind the config-edit
+// guard. The live shop failure was 25 identical type errors; the loop
+// detector only fires on the SAME tool-call batch 5x (agentLoop.ts),
+// and varying write contents (20 lines, then 19) reset it — so three
+// tsconfig.json rewrites sailed through while the errors never
+// changed. The executor is the one place that sees every compile
+// verdict, so the comparison lives here: the normalised output hash
+// is compared with the previous failure for the same project dir, and
+// a repeat is flagged on the result for the loops to charge against
+// the repair budget (execCtx.repeatedCompileFailures).
+/** The note injected into a compile_applet result when its errors are
+ * identical to the previous check — the model's last edit changed
+ * nothing about the failure, so repeating it burns a round. */
+export const REPEATED_COMPILE_FAILURE_NOTE =
+  'Same errors as the previous check — your last edit changed nothing. Do not repeat it; edit the source files named in the errors.';
+
+/** Normalise a compile failure output for comparison: trim, drop
+ * blank lines, sort (tsc / checker ordering is stable, but a sort
+ * makes the hash order-independent), keep duplicates (counts matter).
+ * Exported for tests. */
+export function normaliseCompileOutput(output: string): string {
+  return output.split('\n').map((l) => l.trim()).filter((l) => l.length > 0).sort().join('\n');
+}
+
+/** FNV-1a hash of the normalised compile output (hex). Exported for tests. */
+export function hashCompileOutput(output: string): string {
+  const text = normaliseCompileOutput(output);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+interface CompileFailureEntry {
+  hash: string;
+  repeats: number;
+}
+/** Audit #5: bounded like the tsc cache — a 32-entry capped FIFO. */
+const COMPILE_FAILURE_MAX_ENTRIES = 32;
+const compileFailureByProject = new Map<string, CompileFailureEntry>();
+/** Test reset for the identical-failure tracker. Exported for tests. */
+export function clearCompileFailureTracking(): void {
+  compileFailureByProject.clear();
+}
+
+/**
+ * Record a tracked compile failure for `projectDir` and report
+ * whether its normalised output is identical to the previous tracked
+ * failure for the same dir (2nd identical failure onwards). Callers
+ * track only failures that name source files (in-process checker
+ * failures, tsc failures) — scaffold-gate / timeout / crashed-check
+ * failures name no files, so the "edit the named files" note would
+ * be a lie for them; noteCompileOutcome clears the stored hash for
+ * those instead. Exported for tests.
+ */
+export function noteCompileFailure(projectDir: string, output: string): boolean {
+  const key = path.resolve(projectDir);
+  const hash = hashCompileOutput(output);
+  const prev = compileFailureByProject.get(key);
+  if (prev && prev.hash === hash) {
+    prev.repeats += 1;
+    return true;
+  }
+  if (!compileFailureByProject.has(key) && compileFailureByProject.size >= COMPILE_FAILURE_MAX_ENTRIES) {
+    const oldest = compileFailureByProject.keys().next().value;
+    if (oldest !== undefined) compileFailureByProject.delete(oldest);
+  }
+  compileFailureByProject.set(key, { hash, repeats: 0 });
+  return false;
+}
+
+/**
+ * One call per compile_applet verdict: records the last-compile
+ * verdict for the session (the config-edit guard's input) and runs
+ * the identical-failure tracker. Returns true on the 2nd identical
+ * tracked failure onwards. `trackRepeat` is true only for failures
+ * that name source files; every other outcome (success, gate,
+ * timeout, crashed check) clears the stored hash — a failure after
+ * one of those is not a repeat of the previous check.
+ */
+function noteCompileOutcome(
+  projectDir: string,
+  sessionId: string | undefined,
+  ok: boolean,
+  typeErrors: boolean,
+  output: string | undefined,
+  trackRepeat: boolean,
+): boolean {
+  const key = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (key) recordCompileVerdict(key, { ok, typeErrors, atMs: Date.now() });
+  if (ok || !trackRepeat || !output) {
+    compileFailureByProject.delete(path.resolve(projectDir));
+    return false;
+  }
+  return noteCompileFailure(projectDir, output);
+}
+
+/** The last compile_applet verdict for one session — the hard
+ * config-edit guard's input. `typeErrors` is true only when the
+ * failure actually named type errors (a scaffold-gate / timeout /
+ * crashed-check failure is not one). */
+export interface LastCompileVerdict {
+  ok: boolean;
+  typeErrors: boolean;
+  atMs: number;
+}
+/** A verdict older than one turn budget is stale: without a turn id
+ * the executor cannot tell a fresh turn from the one that failed, so
+ * a stale verdict must not block a legitimate config edit in a later
+ * turn. Mirrors TURN_MAX_MS (verifyEscalation.ts) without importing
+ * it (this module must stay importable from the loops' budget code). */
+export const COMPILE_VERDICT_TTL_MS = 10 * 60 * 1000;
+const COMPILE_VERDICT_MAX_ENTRIES = 50;
+const lastCompileVerdictBySession = new Map<string, LastCompileVerdict>();
+/** Exported for tests. */
+export function recordCompileVerdict(sessionKey: string, verdict: LastCompileVerdict): void {
+  if (!lastCompileVerdictBySession.has(sessionKey) && lastCompileVerdictBySession.size >= COMPILE_VERDICT_MAX_ENTRIES) {
+    const oldest = lastCompileVerdictBySession.keys().next().value;
+    if (oldest !== undefined) lastCompileVerdictBySession.delete(oldest);
+  }
+  lastCompileVerdictBySession.set(sessionKey, verdict);
+}
+/** Exported for tests. */
+export function getLastCompileVerdict(sessionKey: string): LastCompileVerdict | null {
+  return lastCompileVerdictBySession.get(sessionKey) ?? null;
+}
+/** Test reset for the verdict store. Exported for tests. */
+export function clearCompileVerdicts(): void {
+  lastCompileVerdictBySession.clear();
+}
+
+/** TS error codes that name the config file itself (the only
+ * justification that lifts the config-edit guard during type-error
+ * repair): TS5055 (cannot write file — would overwrite input),
+ * TS6046 (bad option value), TS18003 (no inputs found), TS18002
+ * (config file error), TS5083 (cannot read file). */
+export const CONFIG_ERROR_CODE_RE = /\bTS(?:5055|6046|18003|18002|5083)\b/;
+
+/**
+ * F1 hard guard (optional slice item): refuse a write/edit of a
+ * session config file (tsconfig.json / vite.config.ts / package.json
+ * inside projects/<session>/) while the session's last compile
+ * verdict is a type-error failure — the live failure mode was the
+ * model silencing 25 type errors by rewriting tsconfig.json three
+ * times. Returns the refusal message, or null when the edit is
+ * allowed: not a session config, no (fresh) type-error verdict, or
+ * the call justifies itself by naming a config error code
+ * (Justification / Reason / Description arg). The guard never fires
+ * before any compile ran (scaffold writes) and never on a success.
+ * Exported for tests.
+ */
+export function configEditRefusalForTypeErrors(
+  relativePath: string,
+  sessionId: string | undefined,
+  justification: string | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  const norm = (relativePath || '').replace(/\\/g, '/');
+  const base = path.posix.basename(norm).toLowerCase();
+  if (!SESSION_WRITABLE_CONFIG_FILES.has(base)) return null;
+  if (!/^projects\/[A-Za-z0-9_-]+\/.+/.test(norm)) return null;
+  const key = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!key) return null;
+  const verdict = getLastCompileVerdict(key);
+  if (!verdict || verdict.ok || !verdict.typeErrors) return null;
+  if (nowMs - verdict.atMs > COMPILE_VERDICT_TTL_MS) return null;
+  if (justification && CONFIG_ERROR_CODE_RE.test(justification)) return null;
+  return `Refused: the last compile for this session failed with type errors, and editing ${base} cannot fix type errors — fix the source files named in the errors instead (see the repair brief). Config edits during type-error repair are forbidden unless the error itself names the config file; if it does, name its TS code (TS5055/TS6046/TS18003 etc.) in the Justification argument and retry.`;
+}
+
 async function tscRunFingerprint(projectDir: string, files: string[]): Promise<string> {
   const parts: string[] = [];
   for (const f of [...files, path.join(projectDir, 'tsconfig.json')]) {
@@ -6238,6 +6419,17 @@ export async function executeServerTool(
             : "'projects/'";
           return { error: `Protected file: writing to ${requested} is prohibited — it is a protected system file. Write inside ${sessionHint}.` };
         }
+        // F1 hard guard: a session config write during type-error
+        // repair is refused — the live failure mode was silencing type
+        // errors by rewriting tsconfig.json. Reads the session's last
+        // compile verdict; a Justification naming a config error code
+        // (TS5055/TS6046/TS18003 etc.) lifts it.
+        const configRefusal = configEditRefusalForTypeErrors(
+          relative,
+          execCtx?.sessionId,
+          strField(toolArgs, 'Justification') || strField(toolArgs, 'Reason') || strField(toolArgs, 'Description') || undefined,
+        );
+        if (configRefusal) return { error: configRefusal };
         // R3 S06 F01: repo source outside projects/ is owner-only — a
         // second pairing's agent may not write server/agent/*.ts, src/* or
         // the manifest through tools (same rule as the HTTP file-write
@@ -6350,6 +6542,15 @@ export async function executeServerTool(
             : "'projects/'";
           return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
+        // F1 hard guard: same rule as write_to_file above — a session
+        // config edit during type-error repair is refused unless the
+        // call justifies itself with a config error code.
+        const configEditRefusal = configEditRefusalForTypeErrors(
+          relative,
+          execCtx?.sessionId,
+          strField(toolArgs, 'Justification') || strField(toolArgs, 'Reason') || strField(toolArgs, 'Description') || undefined,
+        );
+        if (configEditRefusal) return { error: configEditRefusal };
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
         // R5 MERGE-FIX: also check the path as requested — the R5 N1
@@ -6465,6 +6666,15 @@ export async function executeServerTool(
             : "'projects/'";
           return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
+        // F1 hard guard: same rule as write_to_file / replace_file_content
+        // — a session config edit during type-error repair is refused
+        // unless the call justifies itself with a config error code.
+        const multiConfigRefusal = configEditRefusalForTypeErrors(
+          relative,
+          execCtx?.sessionId,
+          strField(toolArgs, 'Justification') || strField(toolArgs, 'Reason') || strField(toolArgs, 'Description') || undefined,
+        );
+        if (multiConfigRefusal) return { error: multiConfigRefusal };
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
         // R5 MERGE-FIX: also check the path as requested (same R5 N1
@@ -7388,7 +7598,12 @@ export async function executeServerTool(
         const projectDir = owned.dir;
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
-        if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        if (tsFiles.length === 0) {
+          // F1: a no-files check is a passing verdict — it clears any
+          // stored failure hash / type-error verdict for the session.
+          noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, undefined, false);
+          return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        }
         // BVF §1 step 4: hard gate at the entry, before either checker
         // branch — a React session with no package.json cannot compile
         // meaningfully. Same canonical message as the §3 step-2 fail-fast
@@ -7398,6 +7613,9 @@ export async function executeServerTool(
         // in-process check is the second layer if the entry gate is ever
         // bypassed.)
         if (await missingReactScaffold(projectDir)) {
+          // F1: a scaffold-gate failure names no source files — not a
+          // type-error verdict, and it clears the repeat tracker.
+          noteCompileOutcome(projectDir, execCtx?.sessionId, false, false, undefined, false);
           return { success: false, message: reactScaffoldGateMessage('compile'), output: '' };
         }
         const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
@@ -7425,6 +7643,9 @@ export async function executeServerTool(
           // verification — say so instead of claiming TypeScript passed.
           if (checkRes.typeCheckError) {
             const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            // F1: a crashed check names no verifiable errors — not a
+            // type-error verdict, and it clears the repeat tracker.
+            noteCompileOutcome(projectDir, execCtx?.sessionId, false, false, output || checkRes.typeCheckError, false);
             return {
               success: false,
               message: `Build check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
@@ -7444,20 +7665,32 @@ export async function executeServerTool(
             const installHint = unlisted.length > 0
               ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then compile again.`
               : '';
+            // F1: a failure naming source-file diagnostics IS a
+            // type-error verdict (an unlisted-dependency-only failure is
+            // an install problem, not a type error). A 2nd identical
+            // failure injects the repeat note + flag for the loops'
+            // repair-budget gate.
+            const hasTypeErrors = checkRes.issues.some((i) => i.category !== 'unlisted-dependency');
+            const repeated = noteCompileOutcome(projectDir, execCtx?.sessionId, false, hasTypeErrors, output, true);
             return {
               success: false,
-              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}`,
+              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}${repeated ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
               output,
+              ...(repeated ? { repeatedFailure: true } : {}),
             };
           }
           // L8: zero files checked is "nothing to check", not a clean
           // verification of zero files.
           if (checkRes.filesChecked === 0) {
+            // F1: passing verdict — clears the repeat tracker / verdict.
+            noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, undefined, false);
             return { success: true, message: 'Nothing to check — the project has no checkable source files (only config/tool files).', stdout: '' };
           }
           // M14: only claim TypeScript was verified when the type-check
           // actually ran (no .ts/.tsx files means it did not).
           const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
+          // F1: passing verdict — clears the repeat tracker / verdict.
+          noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, undefined, false);
           return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})`, stdout: '' };
         }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
@@ -7472,13 +7705,29 @@ export async function executeServerTool(
         const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
         const cachedTsc = tscRunCache.get(projectDir);
         if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
-          return cachedTsc.success
-            ? { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output }
-            : { success: false, message: 'Build failed with TypeScript/compilation errors', output: cachedTsc.output };
+          if (cachedTsc.success) {
+            // F1: passing verdict — clears the repeat tracker / verdict.
+            noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, cachedTsc.output, false);
+            return { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output };
+          }
+          // F1: a cached tsc failure is still a fresh observation of
+          // the same errors — a 2nd identical failure injects the
+          // repeat note + flag. A tsc failure with no `error TS` line
+          // (e.g. TS5055, a config error) is not a type-error verdict,
+          // so the config-edit guard stays off it.
+          const cachedRepeated = noteCompileOutcome(projectDir, execCtx?.sessionId, false, /error TS\d+/.test(cachedTsc.output), cachedTsc.output, true);
+          return {
+            success: false,
+            message: `Build failed with TypeScript/compilation errors${cachedRepeated ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
+            output: cachedTsc.output,
+            ...(cachedRepeated ? { repeatedFailure: true } : {}),
+          };
         }
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
           setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
+          // F1: passing verdict — clears the repeat tracker / verdict.
+          noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, stdout.trim(), false);
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
         } catch (compErr: unknown) {
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
@@ -7491,6 +7740,9 @@ export async function executeServerTool(
           // retry re-runs the check. Detection via execTimedOut, which
           // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
           if (execTimedOut(compErr)) {
+            // F1: a timeout names no errors — not a type-error verdict,
+            // and it clears the repeat tracker.
+            noteCompileOutcome(projectDir, execCtx?.sessionId, false, false, output, false);
             return {
               success: false,
               message: 'tsc timed out after 30s',
@@ -7499,10 +7751,14 @@ export async function executeServerTool(
             };
           }
           setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
+          // F1: 2nd identical tsc failure injects the repeat note +
+          // flag (see the cached branch above for the verdict rule).
+          const repeated = noteCompileOutcome(projectDir, execCtx?.sessionId, false, /error TS\d+/.test(output), output, true);
           return {
             success: false,
-            message: "Build failed with TypeScript/compilation errors",
+            message: `Build failed with TypeScript/compilation errors${repeated ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
             output,
+            ...(repeated ? { repeatedFailure: true } : {}),
           };
         }
       }

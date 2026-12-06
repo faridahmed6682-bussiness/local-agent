@@ -64,6 +64,24 @@
 export const MAX_VERIFY_CHEAP_RETRIES = 2;
 
 /**
+ * F1 (shop repair loop, 2026-12-06): the live shop build failed with 25
+ * TS type errors (properties missing on `{}` — TS2339 family) and the
+ * agent "fixed" it by rewriting tsconfig.json three times instead of
+ * the source files named in the errors. Those errors are
+ * strict-independent (they fire with strict:false too), so loosening
+ * tsconfig can never fix them — and tsconfig.json is listed as a
+ * writable session file (planFile.ts SESSION_WRITABLE_CONFIG_FILES)
+ * with the planner prompt mandating it as its own PART, so nothing
+ * told the model otherwise. This guardrail is the single wording
+ * shared by the verify repair prompt (below) and the system prompt's
+ * VERIFY AFTER EDITING line (websiteDeployer.ts): config edits during
+ * type-error repair are forbidden unless the error itself names the
+ * config file.
+ */
+export const REPAIR_CONFIG_GUARDRAIL =
+  'Do NOT edit tsconfig.json, vite.config.ts, or package.json to silence type errors — fix the source files named in the errors. Config edits during type-error repair are forbidden unless the error itself names the config file (TS5055/TS6046/TS18003 etc.).';
+
+/**
  * Repair-loop bounds (2026-12-05, single change point with
  * apiOrchestrator.ts, which imports these — never duplicate the numbers).
  * - MAX_REPAIR_ROUNDS = 3: one shared budget for verify failures AND
@@ -258,7 +276,7 @@ export function verifyRepairPrompt(
   const marker = escalated
     ? `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)} — ESCALATED REPAIR (verify failed ${failWord})]`
     : `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)}]`;
-  return `${marker}:\n- ${brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+  return `${marker}:\n- ${brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it. ${REPAIR_CONFIG_GUARDRAIL}`;
 }
 
 /** One log line naming the escalation decision for a turn. */
