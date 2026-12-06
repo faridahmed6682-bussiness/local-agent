@@ -374,33 +374,6 @@ export default function App() {
   // from here had no visible UI at all.
   const [fallbackMiniOpen, setFallbackMiniOpen] = useState(false);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
-  // L78: the fallback header's middle row (Settings/Logs/Preview/PWA/
-  // GitHub/Deploy/Firebase) scrolls horizontally with its scrollbar
-  // hidden — same defect R2 L-A fixed in the browser toolbar with a
-  // right-edge fade + chevron, copied here. Re-checked on scroll,
-  // resize/orientation, and whenever the row's size changes
-  // (ResizeObserver covers connect-state changes that add/remove buttons).
-  const headerScrollRef = useRef<HTMLDivElement | null>(null);
-  const [headerCanScrollRight, setHeaderCanScrollRight] = useState(false);
-  const updateHeaderScrollCue = useCallback(() => {
-    const el = headerScrollRef.current;
-    if (!el) return;
-    setHeaderCanScrollRight(el.scrollWidth > el.clientWidth + 4 && el.scrollLeft < el.scrollWidth - el.clientWidth - 4);
-  }, []);
-  useEffect(() => {
-    updateHeaderScrollCue();
-    const el = headerScrollRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => { updateHeaderScrollCue(); });
-    ro.observe(el);
-    window.addEventListener('resize', updateHeaderScrollCue);
-    window.addEventListener('orientationchange', updateHeaderScrollCue);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', updateHeaderScrollCue);
-      window.removeEventListener('orientationchange', updateHeaderScrollCue);
-    };
-  }, [updateHeaderScrollCue]);
   const [currentSessionTitle, setCurrentSessionTitle] = useState('Live Canvas');
   const [currentSessionHtml, setCurrentSessionHtml] = useState<string | null>(null);
   const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
@@ -417,6 +390,55 @@ export default function App() {
   // (no model call) — shows the "cached build" label + "rebuild anyway".
   const [cachedBuild, setCachedBuild] = useState<{ model?: string; cacheHits?: number } | null>(null);
   const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>('general');
+  // L78: the fallback header's middle row (Settings/Logs/Preview/PWA/
+  // GitHub/Deploy/Firebase) scrolls horizontally with its scrollbar
+  // hidden — same defect R2 L-A fixed in the browser toolbar with a
+  // right-edge fade + chevron, copied here. Re-checked on scroll,
+  // resize/orientation, row-size changes, and row-content changes.
+  //
+  // L78 FIX (2026-12-06, live-DOM diagnosis): this block used to live
+  // above activeMode with effect deps [updateHeaderScrollCue], so it ran
+  // only on App mount — but App has two mutually exclusive return
+  // branches and the fallback header (which owns headerScrollRef) only
+  // mounts in the fallback branch (activeMode image/search). At mount
+  // activeMode is 'general', so the ref was null, the effect
+  // early-returned with NO listeners/observer attached, and it never
+  // re-ran — the cue could never appear on load (live DOM: fades=0 with
+  // sw=462/cw=82; a window resize left fades=0; only scrolling the row
+  // showed it, via the onScroll prop). The cue's whole purpose is to
+  // signal the row CAN scroll, so it must show before any scrolling.
+  // Fix: (1) this block now sits below activeMode and the effect depends
+  // on it, so the setup re-runs when the fallback header mounts;
+  // (2) a MutationObserver watches the row's CONTENT — ResizeObserver
+  // only fires when the row's own size changes, but connect-state
+  // buttons mounting inside it grow scrollWidth without changing
+  // clientWidth (the old comment's claim that RO "covers connect-state
+  // changes" was wrong), so the cue must re-check on childList/subtree
+  // changes too.
+  const headerScrollRef = useRef<HTMLDivElement | null>(null);
+  const [headerCanScrollRight, setHeaderCanScrollRight] = useState(false);
+  const updateHeaderScrollCue = useCallback(() => {
+    const el = headerScrollRef.current;
+    if (!el) return;
+    setHeaderCanScrollRight(el.scrollWidth > el.clientWidth + 4 && el.scrollLeft < el.scrollWidth - el.clientWidth - 4);
+  }, []);
+  useEffect(() => {
+    updateHeaderScrollCue();
+    const el = headerScrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => { updateHeaderScrollCue(); });
+    ro.observe(el);
+    const mo = new MutationObserver(() => { updateHeaderScrollCue(); });
+    mo.observe(el, { childList: true, subtree: true, attributes: true });
+    window.addEventListener('resize', updateHeaderScrollCue);
+    window.addEventListener('orientationchange', updateHeaderScrollCue);
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+      window.removeEventListener('resize', updateHeaderScrollCue);
+      window.removeEventListener('orientationchange', updateHeaderScrollCue);
+    };
+  }, [updateHeaderScrollCue, activeMode]);
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>('Default');
   // Coder engine for the parallel-build stage ('antigravity' default

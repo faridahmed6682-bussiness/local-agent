@@ -28,9 +28,20 @@
 // Screenshots land in /tmp/frontend-360/. No real API keys and no message
 // is ever sent, so no provider call happens: the real server runs as a
 // child process (`npx tsx server.ts`, the dev/start path) on PORT 3459
-// with a known test-only auth token and fake keys; its startup catalog
-// refresh may touch provider catalog endpoints with those fake keys and
-// fails/degrades inside its bounded 25s race. No message is sent.
+// with fake keys; its startup catalog refresh may touch provider catalog
+// endpoints with those fake keys and fails/degrades inside its bounded
+// 25s race. No message is sent.
+//
+// SERVER LOCK REMOVED (2026-12-05, user order): the site is public and
+// pairing is intentionally dead — server/auth.ts checkServerAuthToken
+// always returns false (the token is never initialised; server.ts must
+// not call initServerAuth(), pinned by test-a20-security.ts:115), so
+// POST /api/auth/pair can never succeed and this proof does NOT pair.
+// An earlier version of this proof asserted pairing with a test token;
+// that premise predates the lock removal and was deleted here, along
+// with the dead localStorage nexus_server_token write (the lock screen
+// is gone; src/App.tsx has no ServerLock). Do NOT restore the lock or
+// call initServerAuth() to satisfy this proof.
 import assert from 'node:assert';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, symlink, access, writeFile } from 'node:fs/promises';
@@ -40,7 +51,6 @@ import { fileURLToPath } from 'node:url';
 import { asRecord, asRecordArray, asString, asNumber, asBoolean, isRecord } from './proof-helpers.ts';
 
 const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TEST_TOKEN = 'test-frontend-360-token';
 const PORT: number = 3459;
 const BASE = `http://localhost:${String(PORT)}`;
 const SHOT_DIR = '/tmp/frontend-360';
@@ -69,7 +79,6 @@ process.env.OPENROUTER_API_KEYS = 'sk-or-v1_FAKEOPENROUTERONE';
 delete process.env.OPENROUTER_API_KEY;
 delete process.env.FREE_LLM_API_URL;
 delete process.env.FREE_LLM_API_KEY;
-process.env.SERVER_AUTH_TOKEN = TEST_TOKEN;
 process.env.PORT = String(PORT);
 process.env.NODE_ENV = 'production';
 
@@ -90,7 +99,7 @@ const serverLog = path.join(tmp, 'server.log');
 const serverOut = await import('node:fs/promises').then((fs) => fs.open(serverLog, 'w'));
 const serverProc: ChildProcess = spawn('npx', ['tsx', path.join(WORKTREE, 'server.ts')], {
   cwd: tmp,
-  env: { ...process.env, PORT: String(PORT), SERVER_AUTH_TOKEN: TEST_TOKEN, NODE_ENV: 'production' },
+  env: { ...process.env, PORT: String(PORT), NODE_ENV: 'production' },
   stdio: ['ignore', serverOut.fd, serverOut.fd],
 });
 const realFetch = globalThis.fetch;
@@ -107,9 +116,10 @@ async function waitForHealth(): Promise<void> {
 }
 await waitForHealth();
 console.log('[360] server healthy on', BASE);
-const pair = await realFetch(`${BASE}/api/auth/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TEST_TOKEN }) });
-assert.ok(pair.ok, `pairing with the test token must succeed, got ${String(pair.status)}`);
-console.log('[360] paired with test token');
+// No pairing step: the server lock was removed by user order
+// (2026-12-05) and POST /api/auth/pair can never succeed —
+// checkServerAuthToken always returns false with no token
+// initialised. The app mounts with no token; see the header note.
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -237,8 +247,8 @@ try {
   await send('Page.navigate', { url: `${BASE}/` });
   await waitFor(`document.readyState === 'complete' ? 'loaded' : null`, 'first page load');
   await sleep(1500);
-  await evalJs(`localStorage.setItem('nexus_server_token', ${JSON.stringify(TEST_TOKEN)}); 'ok'`);
-  await send('Page.navigate', { url: `${BASE}/` });
+  // No localStorage nexus_server_token write: the lock screen is gone
+  // (lock removed 2026-12-05); the app mounts with no token.
   await waitFor(`document.querySelector('[title^="Dashboard"]') ? 'mounted' : null`, 'app mount (Dashboard button)');
   console.log('[360] app mounted at 360px');
 
@@ -247,9 +257,15 @@ try {
   const coder = asRecord(await evalJs(`(() => {
     const send = document.querySelector('[aria-label="Send message"]');
     const card = send ? send.closest('div.rounded-3xl') : null;
-    const modelBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Default');
+    // H29: read the VISIBLE label via innerText, not textContent — the
+    // button holds two spans (short label below sm, full label at sm+)
+    // and textContent concatenates the hidden span's text too
+    // ("DefaultDefault (Key Model)"), so a textContent === 'Default'
+    // finder can never match even though the button visibly reads
+    // "Default" at 360px.
+    const modelBtn = [...document.querySelectorAll('button')].find(b => b.innerText.trim() === 'Default');
     const r = (el) => el ? (() => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom }; })() : null;
-    return { send: r(send), card: r(card), modelText: modelBtn ? modelBtn.textContent.trim() : null, modelRect: r(modelBtn) };
+    return { send: r(send), card: r(card), modelText: modelBtn ? modelBtn.innerText.trim() : null, modelRect: r(modelBtn) };
   })()`), 'coder row');
   const sendRect = asRect(coder.send);
   const cardRect = asRect(coder.card);
@@ -261,16 +277,24 @@ try {
   await shot('coder-input-360.png');
 
   // Model dropdown opens inside the viewport, anchored to the card.
-  await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Default').click(); 'ok'`);
+  // (innerText again — see the H29 note above.)
+  await evalJs(`[...document.querySelectorAll('button')].find(b => b.innerText.trim() === 'Default').click(); 'ok'`);
   await sleep(700);
   const dd = asRecord(await evalJs(`(() => {
-    const rows = [...document.querySelectorAll('button')].filter(b => b.textContent.includes('Default (Key Model)'));
+    // The dropdown's Default row renders "Default (Auto Chain)" —
+    // NOT the MODEL_OPTIONS label "Default (Key Model)", which only
+    // survives in the model button's hidden sm+ span. Matching the
+    // old label found the button itself, never a row. Filter to the
+    // row buttons actually inside the dropdown panel (closest
+    // div.absolute) — otherwise rows[0] is the model button and
+    // closest('div.absolute') is null.
+    const rows = [...document.querySelectorAll('button')].filter(b => b.textContent.includes('Default (Auto Chain)') && b.closest('div.absolute'));
     const menu = rows.length ? rows[0].closest('div.absolute') : null;
     const r = (el) => el ? (() => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom }; })() : null;
     return { menu: r(menu), fullLabelVisible: rows.length > 0 };
   })()`), 'dropdown');
   const ddRect = asRect(dd.menu);
-  assert.ok(asBoolean(dd.fullLabelVisible), 'H29: dropdown must show the full "Default (Key Model)" label row');
+  assert.ok(asBoolean(dd.fullLabelVisible), 'H29: dropdown must show the full "Default (Auto Chain)" row');
   assert.ok(ddRect.width > 0 && ddRect.x >= 0 && ddRect.right <= 360, `H29: model dropdown must fit the viewport (left ${String(ddRect.x)}, right ${String(ddRect.right)}, width ${String(ddRect.width)})`);
   console.log(`[360] H29: dropdown fits viewport (left ${String(ddRect.x)}, right ${String(ddRect.right)})`);
   await shot('coder-model-dropdown-360.png');
@@ -280,7 +304,7 @@ try {
   // H29 residual: longest short label ("3.8 Flash") + live-call mode.
   // Select Gemini 3.8 Flash, then switch to live-call mode (the Phone
   // toggle swaps the 32px Mic for the VoiceCall button) and re-measure.
-  await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Default').click(); 'ok'`);
+  await evalJs(`[...document.querySelectorAll('button')].find(b => b.innerText.trim() === 'Default').click(); 'ok'`);
   await sleep(600);
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Gemini 3.8 Flash'))?.click(); 'ok'`);
   await sleep(500);
@@ -289,10 +313,10 @@ try {
   const live = asRecord(await evalJs(`(() => {
     const send = document.querySelector('[aria-label="Send message"]');
     const card = send ? send.closest('div.rounded-3xl') : null;
-    const modelBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '3.8 Flash');
+    const modelBtn = [...document.querySelectorAll('button')].find(b => b.innerText.trim() === '3.8 Flash');
     const callBtn = document.querySelector('[aria-label="Start a live voice call"]');
     const r = (el) => el ? (() => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom }; })() : null;
-    return { send: r(send), card: r(card), modelText: modelBtn ? modelBtn.textContent.trim() : null, call: r(callBtn) };
+    return { send: r(send), card: r(card), modelText: modelBtn ? modelBtn.innerText.trim() : null, call: r(callBtn) };
   })()`), 'live-call row');
   const liveSend = asRect(live.send);
   const liveCard = asRect(live.card);
