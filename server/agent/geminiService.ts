@@ -20,7 +20,7 @@ import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts"
 import { searchWeb, formatSearchResults } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, ownerMatches, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
 import { canonicalizePath } from "./pathSafety.ts";
 import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
@@ -3506,7 +3506,14 @@ export function isModelPathReadableByOwner(relative: string, ownerKey: string): 
   const rel = (relative || '').replace(/\\/g, '/');
   const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (projectMatch) {
-    return (getSessionOwner(projectMatch[1]) ?? 'legacy') === ownerKey;
+    // Clone-ownership (live 2026-12-06 ~04:17): this used to compare
+    // the recorded owner by strict equality, so a legacy-owned project
+    // (stored data, no record — e.g. an unclaimed import) was denied
+    // to an owner pairing even though the HTTP routes admit it via
+    // ownerMatches (R3 S01 C-1: a legacy-owned resource also matches
+    // any owner pairing). ownerMatches is pure — no first-use-claim
+    // on read — and a non-owner pairing is still refused.
+    return ownerMatches(getSessionOwner(projectMatch[1]) ?? 'legacy', ownerKey);
   }
   // Similar-bugs H5 mirror: repo source is owner-only. A non-owner
   // pairing reads only its own projects/<session>/ files.
@@ -3593,7 +3600,10 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
       return `path ${token} is outside the working directory`;
     }
     const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
-    if (projectMatch && (getSessionOwner(projectMatch[1]) ?? 'legacy') !== ownerKey) {
+    // Same ownerMatches alignment as isModelPathReadableByOwner: a
+    // legacy-owned project path is usable by the legacy caller and by
+    // an owner pairing (R3 S01 C-1), still refused to any other pairing.
+    if (projectMatch && !ownerMatches(getSessionOwner(projectMatch[1]) ?? 'legacy', ownerKey)) {
       return `path ${token} belongs to another browser\u2019s project`;
     }
   }
@@ -6559,7 +6569,14 @@ export async function executeServerTool(
         }
         if (relSlash.startsWith('projects/')) {
           const sessionId = relSlash.split('/')[1];
-          if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== listOwner) {
+          // Clone-ownership (live 2026-12-06 ~04:17): strict equality
+          // denied an owner-paired browser for a legacy-owned project
+          // (an import with no ownership record), while the HTTP
+          // list-dir route at server.ts:4617 admits it via
+          // ownerMatches (R3 S01 C-1). Same rule here: legacy-owned
+          // matches legacy + owner pairings, never another pairing.
+          // Pure check — no first-use-claim on read.
+          if (sessionId && !ownerMatches(getSessionOwner(sessionId) ?? 'legacy', listOwner)) {
             return { error: "Access denied — this project belongs to another browser." };
           }
         }
@@ -6580,7 +6597,7 @@ export async function executeServerTool(
             if (isSecretRelativePath(path.join(relative, e.name))) return false;
             if (e.name === 'google-services.json') return false;
             if (e.name.endsWith('.key')) return false;
-            if (relSlash === 'projects' && (getSessionOwner(e.name) ?? 'legacy') !== listOwner) return false;
+            if (relSlash === 'projects' && !ownerMatches(getSessionOwner(e.name) ?? 'legacy', listOwner)) return false;
             return true;
           })
           .map(e => ({

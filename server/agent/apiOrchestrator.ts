@@ -8922,6 +8922,17 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       turnCheckpoint.failedFiles = [...validPriorCheckpoint.failedFiles];
     }
     const resumeSummaryLines = [
+      // Clone-ownership follow-up (live 2026-12-06 ~04:17): the pending
+      // tasks below are the PREVIOUS turn's unfinished work for this
+      // chat — background, not the current request. When the user asked
+      // for something else (e.g. cloning a repo) and that path then
+      // failed, the turn silently resumed these old tasks instead of
+      // reporting the failure. The current message always takes
+      // precedence; return to the pending tasks only when it asks to
+      // continue them (e.g. "Continue") or after the current request
+      // is done. This keeps the exhaustion/restart resume flows (their
+      // message IS the continuation) while stopping the silent hijack.
+      'These pending tasks are the PREVIOUS turn\'s unfinished work for this chat — background, NOT the current request. Do the user\'s current message FIRST; only return to these pending tasks if the current message asks to continue them (e.g. "Continue") or after the current request is done. If the current request fails, report the failure — do not silently switch to these tasks.',
       verifiedDiskFiles.length > 0
         ? `Files ALREADY completed & saved on disk (DO NOT rewrite or redo these unless fixing an explicit defect): ${verifiedDiskFiles.join(', ')}`
         : 'Files completed so far: (none yet)',

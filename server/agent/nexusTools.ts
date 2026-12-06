@@ -25,7 +25,7 @@ import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } fr
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey } from './sessionOwnership.ts';
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches } from './sessionOwnership.ts';
 import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
@@ -294,7 +294,11 @@ const SKIP_RAG_DIRS = new Set(['node_modules', 'dist', '.git', 'data']);
 function isNexusPathReadableByOwner(rel: string, ownerKey: string): boolean {
   const r = (rel || '').replace(/\\/g, '/');
   const m = r.match(/^projects\/([^/]+)(?:\/|$)/);
-  if (m) return (getSessionOwner(m[1]) ?? 'legacy') === ownerKey;
+  // Same ownerMatches alignment as isModelPathReadableByOwner
+  // (clone-ownership, live 2026-12-06 ~04:17): a legacy-owned project
+  // is readable by the legacy caller and by an owner pairing, still
+  // refused to any other pairing. Pure check, no claim on read.
+  if (m) return ownerMatches(getSessionOwner(m[1]) ?? 'legacy', ownerKey);
   // Similar-bugs H5 mirror: repo source is owner-only. A non-owner
   // pairing reads only its own projects/<session>/ files.
   return isOwnerKey(ownerKey);
@@ -1424,9 +1428,26 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
   try {
     const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
-    const destDir = path.resolve(process.cwd(), 'projects', `import_${repo}_${Date.now().toString(36)}`);
+    const importId = `import_${repo}_${Date.now().toString(36)}`;
+    // Clone-ownership (live 2026-12-06 ~04:17): the import used to
+    // create projects/import_<repo>_<time>/ with NO ownership record,
+    // so getSessionOwner() classified it 'legacy' (stored data, no
+    // record) and the very next list_dir 403'd for the browser that
+    // asked for the import — list_dir compares the recorded owner with
+    // the turn's pairing by strict equality, and 'legacy' !== pairing.
+    // Claim the import for the requesting browser BEFORE any file
+    // exists for it: claimSession refuses ids that already have stored
+    // data (they belong to legacy), so claiming after the clone would
+    // leave the import legacy-owned. Same claim-before-copy pattern as
+    // the chat clone in memory.ts. The owner key is the turn's own
+    // pairing identity (or 'legacy' for a cookie-less caller) — the
+    // same identity every later file tool checks against, so the
+    // requesting browser can open its own import while any other
+    // pairing is still refused.
+    claimSession(importId, ownerKeyForPairing(pairingId ?? null));
+    const destDir = path.resolve(process.cwd(), 'projects', importId);
     await fs.mkdir(destDir, { recursive: true });
-    
+
     const cloneUrl = token
       ? `https://x-access-token:${token}@github.com/${owner}/${repo}.git`
       : `https://github.com/${owner}/${repo}.git`;
@@ -1446,6 +1467,16 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       }
     };
     await walk(destDir);
+
+    // Loud backstop: never report a successful import the requesting
+    // browser cannot actually open. If the ownership claim above did
+    // not land (e.g. the id collided with pre-existing data), fail
+    // HERE with the reason instead of letting the turn hit "Access
+    // denied" on the next step and drift off to an unrelated
+    // checkpoint's pending work.
+    if (!ensureSessionAccess(importId, pairingId ?? null)) {
+      return { error: `Import cloned into projects/${importId}/ but this browser cannot open it (ownership check failed for this pairing). The files are on disk; ask the owner browser to open projects/${importId}/.` };
+    }
 
     return {
       success: true,
