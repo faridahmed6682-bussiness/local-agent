@@ -4,8 +4,10 @@
 //  1. splitPlanIntoParts parses a structured PARTS: section into disjoint parts.
 //  2. A single-file plan / "PARTS: none" -> null (serial path, zero extra calls).
 //  3. No PARTS: section -> the file-list fallback groups files into parts.
-//  4. assignDistinctKeys gives one DISTINCT key per part, round-robin across
-//     providers (gemini -> groq -> openrouter -> gemini ...).
+//  4. assignDistinctKeys gives one DISTINCT Gemini key per part
+//     (Gemini-first: Groq/OpenRouter only when zero Gemini keys exist;
+//     fewer keys than parts when the Gemini pool is short — the caller
+//     caps the parts to the keys).
 //  5. runParallelCoders really overlaps in time (all workers alive at once),
 //     writes each part's files correctly, never shares a key between workers,
 //     and reports a preview URL for the HTML part.
@@ -17,7 +19,8 @@
 //     is a no-op) and merges via the real hook path.
 // 11. Phase 5 project diversity: assignDistinctKeys prefers DISTINCT Gemini
 //     project units — two Gemini keys in one project + one Groq key yields
-//     the Groq key + exactly one of the Gemini keys.
+//     two Gemini keys from distinct units (one same-project key + the
+//     unlabeled third key), never Groq while Gemini keys remain.
 import assert from 'node:assert';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -141,11 +144,19 @@ ok('no PARTS: section -> file-list fallback groups files', () => {
 // holder releases them. This test releases them explicitly afterwards —
 // a direct assignDistinctKeys caller that never runs the coders owns
 // its leases (runParallelCoders releases in a finally instead).
+// Gemini-first (standing rule, 2026-12-02): coders get Gemini keys only;
+// Groq/OpenRouter are used ONLY when zero Gemini keys are available.
+// Only 3 Gemini keys exist in this fixture, so assignDistinctKeys(4)
+// returns 3 — the caller caps parts to the keys (minimum 2, else serial).
+// The old round-robin expectation (4 keys gemini/groq/openrouter/gemini)
+// pinned pre-Gemini-first behaviour and is stale; the all-12 branch's
+// attempt to satisfy it by reverting production to round-robin was a
+// NO-GO for exactly that reason — the proof, not production, is fixed.
 const assigned = await assignDistinctKeys(4);
-ok('assignDistinctKeys(4) -> 4 distinct keys, round-robin across providers', () => {
-  assert.equal(assigned.length, 4, `expected 4 keys, got ${String(assigned.length)}`);
-  assert.equal(new Set(assigned.map((k) => k.id)).size, 4, 'key ids must be distinct');
-  assert.deepEqual(assigned.map((k) => k.provider), ['gemini', 'groq', 'openrouter', 'gemini']);
+ok('assignDistinctKeys(4) -> 3 distinct Gemini keys (pool short, Gemini-first)', () => {
+  assert.equal(assigned.length, 3, `expected 3 keys, got ${String(assigned.length)}`);
+  assert.equal(new Set(assigned.map((k) => k.id)).size, 3, 'key ids must be distinct');
+  assert.deepEqual(assigned.map((k) => k.provider), ['gemini', 'gemini', 'gemini']);
   console.log('  assigned keys:', assigned.map((k) => `${k.provider}:${k.id}`).join(' | '));
 });
 const defaultHolder = parallelBuildLeaseHolder();
@@ -211,8 +222,15 @@ ok('all 3 workers overlap in time (not serial)', () => {
   const minEnd = Math.min(...coderCalls.map((c) => c.endedAt));
   console.log(`  coder windows: ${coderCalls.map((c) => `${String(c.endedAt - c.startedAt)}ms`).join(', ')} | wall ${String(result.endedAt - result.startedAt)}ms`);
   assert.ok(maxStart < minEnd, `expected overlap: latest start ${String(maxStart)} must be before earliest end ${String(minEnd)}`);
-  const sumDurations = coderCalls.reduce((a, c) => a + (c.endedAt - c.startedAt), 0);
-  assert.ok((result.endedAt - result.startedAt) < sumDurations, 'wall time must be less than the sum of worker times');
+  // NOTE: no wall < sum-of-workers assertion here. The overlap check above
+  // is the direct proof of parallelism (all three workers alive at once).
+  // Wall time also covers by-design serial phases — the pre-spawn lease
+  // loop and the post-run merge/write — so under load it exceeds the sum
+  // of the workers' own windows even when the workers fully overlap
+  // (measured on a loaded box: wall ~1.8s vs ~1.3s summed windows, with
+  // ~1s of that in the merge phase alone). A wall assertion would be a
+  // load-dependent performance heuristic, not a parallelism test, and it
+  // can fail while parallelism is proven — so it is removed, not relaxed.
 });
 ok('no two workers share a key', () => {
   const usedKeys = coderCalls.map((c) => c.pinKeyId);
@@ -341,15 +359,25 @@ clearParallelBuildForSession('parallel-proof-hook');
 await setProjectId('gemini', 'AIzaFAKEGEMINIONE', 'proj-shared');
 await setProjectId('gemini', 'AIzaFAKEGEMINITWO', 'proj-shared');
 const diverse = await assignDistinctKeys(2);
-ok('assignDistinctKeys(2) prefers distinct project units (same-project Gemini + Groq -> Groq + one Gemini)', () => {
+ok('assignDistinctKeys(2) prefers distinct Gemini project units, never Groq while Gemini keys remain', () => {
   assert.equal(diverse.length, 2, `expected 2 keys, got ${String(diverse.length)}`);
   const geminiPicked = diverse.filter((k: RouterKey) => k.provider === 'gemini');
   const groqPicked = diverse.filter((k: RouterKey) => k.provider === 'groq');
-  assert.equal(geminiPicked.length, 1, `expected exactly one Gemini key, got ${String(geminiPicked.length)}`);
-  assert.equal(groqPicked.length, 1, `expected exactly one Groq key, got ${String(groqPicked.length)}`);
-  assert.ok(geminiPicked[0].key === 'AIzaFAKEGEMINIONE' || geminiPicked[0].key === 'AIzaFAKEGEMINITWO',
-    'Gemini pick must be one of the two same-project keys');
-  assert.equal(groqPicked[0].key, 'gsk_FAKEGROQONE', `expected the Groq key, got ${groqPicked[0].key}`);
+  assert.equal(geminiPicked.length, 2, `expected two Gemini keys, got ${String(geminiPicked.length)}`);
+  assert.equal(groqPicked.length, 0, `expected no Groq key while Gemini keys remain, got ${String(groqPicked.length)}`);
+  // Distinct units: exactly one of the two same-project keys (ONE/TWO),
+  // plus the unlabeled third Gemini key (its own unit). Picking both
+  // same-project keys would burn one project's 500/day budget twice.
+  // (Stale expectation fixed: the old "Groq + one Gemini" pinned the
+  // pre-Gemini-first round-robin; under the standing rule Groq is only
+  // used when zero Gemini keys are available.)
+  const picked = geminiPicked.map((k: RouterKey) => k.key);
+  assert.ok(picked.includes('AIzaFAKEGEMINITHREE'), 'one pick must be the unlabeled third Gemini key (fresh unit)');
+  assert.equal(
+    picked.filter((k: string) => k === 'AIzaFAKEGEMINIONE' || k === 'AIzaFAKEGEMINITWO').length,
+    1,
+    'exactly one pick must be one of the two same-project Gemini keys',
+  );
   console.log('  diverse keys:', diverse.map((k: RouterKey) => `${k.provider}:${k.id}`).join(' | '));
 });
 await setProjectId('gemini', 'AIzaFAKEGEMINIONE', undefined);

@@ -524,12 +524,13 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
 // Distinct-key assignment
 // ---------------------------------------------------------------------------
 /**
- * Assign one DISTINCT router key per part, round-robin across providers
- * (Gemini -> Groq -> OpenRouter -> Gemini ...) so parallel workers spread
- * across providers instead of clustering on one. listRouterKeys sorts ready
- * keys (no cooldown) before cooling-down ones, so each pick prefers a
- * healthy key. Returns fewer keys than parts when the pool is short — the
- * caller caps the parts to the keys (minimum 2, else serial).
+ * Assign one DISTINCT Gemini key per part (Gemini-first, standing rule
+ * 2026-12-02: Groq/OpenRouter are used ONLY when zero Gemini keys are
+ * available, so parallel workers never take a non-Gemini key while a
+ * Gemini key is free). listRouterKeys sorts ready keys (no cooldown)
+ * before cooling-down ones, so each pick prefers a healthy key. Returns
+ * fewer keys than parts when the pool is short — the caller caps the parts
+ * to the keys (minimum 2, else serial).
  *
  * Phase 5: for Gemini, prefer DISTINCT project units — two keys in one
  * Google Cloud project share one 500/day budget, so giving two workers

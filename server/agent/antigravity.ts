@@ -271,7 +271,14 @@ async function downloadSnapshot(opts: {
       );
     }
     await writeFile(tarPath, tarBytes);
-    await execFileAsync("tar", ["-xf", tarPath, "-C", opts.snapshotDir], { timeout: TAR_TIMEOUT_MS });
+    // --no-same-owner: a snapshot tar carries the remote sandbox's uid/gid
+    // (and a locally-built tar carries the TMPDIR group's gid — e.g. 65534
+    // under a nogroup TMPDIR). Extracting as root, GNU tar tries to restore
+    // that ownership and fails with EPERM when the gid is not chownable,
+    // which made tar exit non-zero and the whole snapshot come back empty
+    // even though the files had landed. Ownership from a remote snapshot
+    // must never be restored on this server anyway.
+    await execFileAsync("tar", ["-xf", tarPath, "-C", opts.snapshotDir, "--no-same-owner"], { timeout: TAR_TIMEOUT_MS });
   } finally {
     await rm(stageDir, { recursive: true, force: true });
   }
