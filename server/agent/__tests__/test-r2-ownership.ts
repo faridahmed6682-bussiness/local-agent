@@ -462,7 +462,12 @@ await check('source: Firebase add-to-project requires an owned sessionId', () =>
   assert.ok(serverText.includes("error: 'sessionId is required to add Firebase to a project.'"), 'add-to-project must require sessionId');
 });
 await check('source: router keys listing passes the caller owner', () => {
-  assert.ok(serverText.includes('routerKeyStatus(ownerKeyForPairing(resolvePairingId(req)))'), 'GET /api/router/keys must pass the owner');
+  // 4f59430 added googleSub as the 2nd arg (the signed-in account's
+  // Firestore pool is listed only for that uid, keys.ts routerKeyStatus)
+  // — the owner is still passed 1st, and the filter is strictly
+  // narrower than owner-only: isRouterKeyVisibleTo shows a googleSub-
+  // stamped key only to that uid, whatever the pairing stamp says.
+  assert.ok(serverText.includes('routerKeyStatus(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req))'), 'GET /api/router/keys must pass the owner');
 });
 await check('source: test-key/models are legacy-only', () => {
   assert.ok(serverText.includes('Testing a key directly belongs to the owner'), 'test-key must be legacy-only');
@@ -486,7 +491,11 @@ await check('source: SSRF gate wired into all four server-side fetch routes', ()
   assert.ok(hits >= 4, `expected >=4 fetchAllowlisted call sites, got ${String(hits)}`);
 });
 await check('source: chat-turn key pool filtered to the caller’s keys', () => {
-  assert.ok(orchestratorText.includes('isRouterKeyVisibleTo({ id: k.id, source: \'secrets\', addedBy: k.addedBy ?? null }, turnOwnerKey)'), 'handleOrchestratedChat must filter diskSecrets by owner');
+  // 4f59430: the filter entry now also carries the key's googleSub stamp
+  // and the turn's uid is passed as 3rd arg — a googleSub-stamped key
+  // is visible only to that uid (keys.ts isRouterKeyVisibleTo, fail
+  // closed), so the owner filter is strictly narrower than before.
+  assert.ok(orchestratorText.includes('isRouterKeyVisibleTo({ id: k.id, source: \'secrets\', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, turnOwnerKey, turnGoogleSub)'), 'handleOrchestratedChat must filter diskSecrets by owner');
   assert.ok(orchestratorText.includes('getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null), sessionId)'), 'direct-tool cache lookups must be owner-scoped');
 });
 await check('source: HTTP list-dir filters projects/ by ownership', () => {

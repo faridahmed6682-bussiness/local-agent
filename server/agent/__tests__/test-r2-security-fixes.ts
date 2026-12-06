@@ -193,7 +193,10 @@ await check('N3: Antigravity coder forwards ownerKey to the injected key list', 
 
 await check('N3: parallelBuild threads runOwnerKey into antigravityCoderFn', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'parallelBuild.ts'), 'utf-8');
-  assert.ok(src.includes('antigravityCoderFn({ ownerKey: runOwnerKey })'), 'runParallelCoders must pass its owner key at construction');
+  // 4f59430 added googleSub alongside the owner key (the coder's default
+  // key list passes both to listRouterKeys) — the ownerKey threading the
+  // check pins is still there, now with the uid as well.
+  assert.ok(src.includes('antigravityCoderFn({ ownerKey: runOwnerKey, googleSub: runGoogleSub })'), 'runParallelCoders must pass its owner key at construction');
 });
 
 // ---------------------------------------------------------------------------
@@ -212,10 +215,16 @@ await check('N4: decideIntent sends the Decision call on the caller’s key only
 
 await check('N4: decideIntent threads ownerKey to the fast-model classifier', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'intentGate.ts'), 'utf-8');
-  assert.ok(src.includes('return classifyWithFastModel(prompt, ownerKey)'), 'decideIntent must forward ownerKey to classifyWithFastModel');
+  // 4f59430 added googleSub alongside the owner key through decideIntent
+  // -> classifyWithFastModel (the cheap-model fallback passes the uid to
+  // chatOnce so the caller's Firestore pool keys are visible); the
+  // ownerKey forwarding the check pins is unchanged. The Decision-1 call
+  // itself stays ownerKey-scoped (classifyWithDecision has no uid param
+  // — decideWithGemini reads ownerKey-scoped stores only).
+  assert.ok(src.includes('return classifyWithFastModel(prompt, ownerKey, googleSub)'), 'decideIntent must forward ownerKey to classifyWithFastModel');
   assert.ok(src.includes('classifyWithDecision(prompt, ownerKey)'), 'classifyWithFastModel must forward ownerKey to the Decision call');
   const orch = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
-  assert.ok(orch.includes('decideIntent(initialLastMessage, history, undefined, ownerKeyForPairing(req.pairingId ?? null))'), 'the chat-turn path must pass the caller’s owner key');
+  assert.ok(orch.includes('decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey, turnGoogleSub)'), 'the chat-turn path must pass the caller’s owner key');
 });
 
 // ---------------------------------------------------------------------------
