@@ -363,7 +363,8 @@ async function main(): Promise<void> {
     await check('boundary: turn pool reads take only turnGoogleSub (never body/query)', async () => {
       const orchText = await fs.readFile(path.join(TEST_DIR, '..', 'apiOrchestrator.ts'), 'utf-8');
       assert.ok(
-        orchText.includes('loadSecrets(turnGoogleSub ?? undefined)'),
+        orchText.includes('loadSecrets(turnGoogleSub ?? undefined)') ||
+        orchText.includes('loadSecrets(turnGoogleSub ?? undefined, { failOnPoolReadError: true })'),
         'the turn loads secrets with the resolved googleSub only',
       );
       assert.ok(
