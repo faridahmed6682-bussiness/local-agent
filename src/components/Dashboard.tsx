@@ -9,6 +9,7 @@ import { X, Key, BarChart3, Link2, FolderOpen, Clock, Plus, Trash2, Play, Extern
 import { DeployButton } from './DeployButton';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
+import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
 
@@ -495,9 +496,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     if (!jobPrompt.trim() || creatingJob) return;
     setCreatingJob(true);
     try {
+      // F8d: queue-time token identity — the server verifies this Bearer
+      // token best-effort at POST /api/jobs and stamps the verified uid
+      // as job.googleSub, so the job turn runs from the queuing
+      // account's key pool instead of falling back to the pairing-slot
+      // identity. getFreshGoogleIdToken never throws; when no token
+      // exists (signed out / refresh failed) no header is sent and the
+      // server falls back exactly as before. The token is never logged,
+      // never put in the body, and never stored.
+      const idToken = await getFreshGoogleIdToken();
       await fetch('/api/jobs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           prompt: jobPrompt.trim(),
           ...(currentSessionId ? { sessionId: currentSessionId } : {}),
