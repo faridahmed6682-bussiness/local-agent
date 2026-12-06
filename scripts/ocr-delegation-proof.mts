@@ -14,7 +14,10 @@
 //     a throw.
 //  6. Source hygiene: no vendor token-ratio claim, no other open-code-review
 //     project, no model key, and no native-mode (`ocr review` / `ocr scan`)
-//     invocation anywhere in the integration.
+//     invocation anywhere in the integration. The registry skill entry
+//     says delegation is NOT AVAILABLE (R1 H4 resolution — the module
+//     still exists and still enforces its 1.11.1 floor, asserted above,
+//     but the skill must not teach the floor as if it were usable).
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -154,11 +157,21 @@ assert.ok(ocrSrc.includes("['delegate', 'rule'"), 'OCR module must invoke delega
 // argv element, and no `ocr review` / `ocr scan` invocation in the source.
 assert.ok(!/\['(review|scan)'/.test(ocrSrc), 'OCR module must never invoke `ocr review` or `ocr scan`');
 assert.ok(!/\bocr (review|scan)\b/.test(ocrSrc), 'OCR module must never invoke native-mode commands');
-// The skill text must teach delegation mode and the version floor.
+// The skill text must NOT teach delegation mode or the version floor:
+// R1 H4 removed OCR delegation (pinned by test-r1-coders-fixes.ts —
+// no caller wires runOcrDelegation into the reviewer brief, the routing
+// matrix must not route to the skill, and the skill must say NOT
+// AVAILABLE). The old assertion that the skill states the 1.11.1 floor
+// is stale: the floor lives in the module (OCR_MIN_VERSION, asserted at
+// the top of this proof), and a skill that says the feature is
+// unavailable must not teach its version floor as if it were usable.
 const registrySrc = await fs.readFile(path.join(repoRoot, 'server/agent/skillsRegistry.ts'), 'utf-8');
 assert.ok(registrySrc.includes('open-code-review-delegate'), 'registry must hold the open-code-review-delegate skill');
-assert.ok(registrySrc.includes('1.11.1'), 'skill must state the 1.11.1 version floor');
-assert.ok(registrySrc.includes('DELEGATION mode') || registrySrc.includes('delegation mode'), 'skill must teach delegation mode');
-console.log('source hygiene: no token-ratio claim, no other OCR project, no model key, delegation commands only');
+const skillStart = registrySrc.indexOf("name: 'open-code-review-delegate'");
+assert.ok(skillStart >= 0, 'registry must hold the open-code-review-delegate skill');
+const skillBlock = registrySrc.slice(skillStart, skillStart + 3000);
+assert.ok(skillBlock.includes('NOT AVAILABLE'), 'skill must say OCR delegation is NOT AVAILABLE (R1 H4)');
+assert.ok(!skillBlock.includes('1.11.1'), 'skill must not state the 1.11.1 floor (the feature is unavailable; the floor lives in the module)');
+console.log('source hygiene: no token-ratio claim, no other OCR project, no model key, delegation commands only, skill says NOT AVAILABLE (R1 H4)');
 
 console.log('\nocr-delegation-proof: PASS');

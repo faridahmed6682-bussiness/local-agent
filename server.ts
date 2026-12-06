@@ -667,7 +667,13 @@ export async function verifyRouterKey(
 // later in the same process.
 const legacyAdoptionAttemptedPairings = new Set<string>();
 
-async function startServer() {
+// Exported for in-process e2e proofs (paperclip-e2e-proof): importing
+// server.ts still boots nothing (Phase 4A guard below), but a proof
+// whose global fetch stub must apply to the server's own provider calls
+// cannot spawn the server as a child process, so it boots explicitly
+// via this export. A boot failure then throws here with the real error
+// instead of surfacing as a health-check timeout.
+export async function startServer() {
   const app = express();
   // SEC-L7 follow-up (L2): the pair/search/exec throttles key on
   // req.ip, and behind Render req.ip is the shared proxy address

@@ -123,7 +123,28 @@ check(
 );
 
 // --- 5. LIVE: fetch a REAL component, parse it, identify its deps --------
-const liveRes = await fetch(motionBrewComponentUrl('blur-text'), { signal: AbortSignal.timeout(15000) });
+// Live fetches with a per-attempt 15 s abort, retried on transient
+// failure: under a loaded machine (e.g. the full suite running in
+// parallel on 1.5 shared CPUs) a single fetch can stall past 15 s and
+// abort even though the host answers in ~3 s unloaded — the bare
+// `fetch(url, { signal: AbortSignal.timeout(15000) })` crashed the
+// whole test with an uncaught TimeoutError. Retrying does not weaken
+// any assertion below: the same status/content/identity checks still
+// apply to the fetched bytes; only transient slowness is tolerated.
+async function fetchLive(url: string, label: string): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      return res;
+    } catch (e) {
+      lastError = e;
+      console.log(`live fetch ${label} attempt ${attempt}/3 failed (${e instanceof Error ? e.name : String(e)}) — retrying`);
+    }
+  }
+  throw new Error(`live fetch of ${label} failed after 3 attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
+}
+const liveRes = await fetchLive(motionBrewComponentUrl('blur-text'), 'motion-brew.com/r/blur-text.tsx');
 check(liveRes.status === 200, `live fetch of blur-text.tsx must be 200 (got ${String(liveRes.status)})`);
 const liveText = await liveRes.text();
 check(liveText.includes('BlurText'), 'live blur-text.tsx must contain the BlurText component');
@@ -137,7 +158,7 @@ check(
   'live blur-text.tsx imports must map to exactly clsx + motion + tailwind-merge',
 );
 // GitHub raw fallback serves the identical file.
-const rawRes = await fetch(motionBrewGithubRawUrl('blur-text'), { signal: AbortSignal.timeout(15000) });
+const rawRes = await fetchLive(motionBrewGithubRawUrl('blur-text'), 'raw.githubusercontent.com blur-text.tsx');
 check(rawRes.status === 200, `GitHub raw fallback must be 200 (got ${String(rawRes.status)})`);
 const rawText = await rawRes.text();
 check(rawText === liveText, 'GitHub raw fallback must serve the identical blur-text.tsx bytes');

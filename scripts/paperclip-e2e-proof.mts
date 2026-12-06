@@ -16,7 +16,7 @@
 // catalogs) returns canned content + canned usage, while localhost traffic
 // (our own HTTP calls + CDP) passes through to the real fetch.
 import assert from 'node:assert';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, mkdir, symlink, access } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
@@ -27,6 +27,22 @@ const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const TEST_TOKEN = 'e2e-paperclip-test-token'; // test-only, fake — never a real secret
 const PORT: number = 3456;
 const BASE = `http://localhost:${String(PORT)}`;
+
+// R3 L7 (same precondition as frontend-360-proof): the production
+// server only boots when dist/index.html exists (server.ts D11 fails
+// loudly otherwise), so build first when dist is missing; fail fast
+// with a clear precondition error if the build still leaves no dist.
+const distIndex = path.join(WORKTREE, 'dist', 'index.html');
+if (!(await access(distIndex).then(() => true).catch(() => false))) {
+  console.log('[e2e] dist/index.html missing — running `npm run build` first (R3 L7)');
+  const built = spawnSync('npm', ['run', 'build'], { cwd: WORKTREE, stdio: 'inherit' });
+  if (built.status !== 0) {
+    throw new Error('[e2e] PRECONDITION FAILED: `npm run build` failed, so dist/index.html is missing and the server cannot boot — build the frontend, then re-run this proof.');
+  }
+  if (!(await access(distIndex).then(() => true).catch(() => false))) {
+    throw new Error('[e2e] PRECONDITION FAILED: dist/index.html is still missing after a successful build — the server cannot boot; fix the build, then re-run this proof.');
+  }
+}
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEGEMINIONE,AIzaFAKEGEMINITWO,AIzaFAKEGEMINITHREE';
@@ -57,10 +73,10 @@ const PLAN_TEXT = [
 
 const CODER_TEXT = [
   '--- FILE: projects/index.html ---',
-  '<!DOCTYPE html><html><head><title>Shop</title></head><body><h1>MARKER-index</h1></body></html>',
+  '<!DOCTYPE html><html lang="en"><head><title>Shop</title><meta name="description" content="A three-page shop."><meta property="og:title" content="Shop"></head><body><h1>MARKER-index</h1></body></html>',
   '--- END FILE ---',
   '--- FILE: projects/shop.html ---',
-  '<!DOCTYPE html><html><head><title>Shop page</title></head><body><h1>MARKER-shop</h1></body></html>',
+  '<!DOCTYPE html><html lang="en"><head><title>Shop page</title><meta name="description" content="Shop page."><meta property="og:title" content="Shop page"></head><body><h1>MARKER-shop</h1></body></html>',
   '--- END FILE ---',
   '--- FILE: projects/styles.css ---',
   '/* MARKER-styles */ body { font-family: system-ui; }',
@@ -73,6 +89,7 @@ const CODER_TEXT = [
 // --- Global fetch stub (installed BEFORE importing the server) --------------
 const realFetch = globalThis.fetch;
 let streamCalls = 0;
+let streamMainCalls = 0;
 const fetchLog: string[] = [];
 
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -113,6 +130,32 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): P
   // OpenAI-compatible chat completions (router: planner, coders, reviewer).
   if (url.includes('/chat/completions')) {
     const body: Record<string, unknown> = typeof init?.body === 'string' ? parseJsonObject(init.body) : {};
+    // Streaming calls are the main agent loop (streamOpenAICompatible
+    // sends stream:true + stream_options.include_usage; the planner /
+    // coder / reviewer sub-calls below are non-streaming JSON). A plain
+    // JSON body cannot drive the streaming loop: its SSE reader finds
+    // no `data:` lines, records an empty round, and the turn fails over
+    // to the native Gemini loop — which is why this proof used to see
+    // a phantom empty round plus a second planner call. Answer streaming
+    // calls with real OpenAI SSE: odd calls invoke omo_coordinate, even
+    // calls return the summary text, each followed by a usage chunk so
+    // the ledger records provider-reported coder steps.
+    if (body.stream === true) {
+      streamMainCalls++;
+      const isFirst = streamMainCalls % 2 === 1;
+      const sse = isFirst
+        ? [
+            `data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_omo_1', type: 'function', function: { name: 'omo_coordinate', arguments: JSON.stringify({ task: 'Build a three-page shop with a home page, a shop page, styles and app logic' }) } }] } }] })}`,
+            `data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 1200, completion_tokens: 150 } })}`,
+            'data: [DONE]',
+          ].join('\n')
+        : [
+            `data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant', content: 'Built your three-page shop — home, shop, styles and app logic are live in the preview.' } }] })}`,
+            `data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 2400, completion_tokens: 220 } })}`,
+            'data: [DONE]',
+          ].join('\n');
+      return new Response(sse + '\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
     const msgs = asRecordArray(body.messages);
     const sys = asString(msgs.find((m) => asString(m.role) === 'system')?.content);
     let content: string;
@@ -132,7 +175,28 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): P
 });
 
 // --- Start the real server in-process ---------------------------------------
-await import('../server.ts');
+// server.ts only boots when it is the main module (`npx tsx server.ts`);
+// importing it binds no port (Phase 4A guard) — so the old code below
+// never started a server at all and waitForHealth died after 60 s with
+// 'server did not become healthy within 60s' although nothing had
+// failed. Boot explicitly via the exported startServer (importing still
+// boots nothing; this proof opts in because its global fetch stub must
+// apply to the server's own provider calls, so a child process — the
+// frontend-360-proof pattern — cannot be used). A boot failure now
+// throws here with the real error instead of surfacing as a health
+// timeout. Env (PORT, NODE_ENV) + cwd (tmp, with the dist symlink) are
+// already set above, as startServer reads them at boot.
+const { startServer } = await import('../server.ts');
+// Lock removed 2026-12-05 (user order): the server no longer
+// initialises its auth token at boot, so checkServerAuthToken always
+// fails and POST /api/auth/pair cannot mint a pairing unless the token
+// is initialised. This proof supplies its own test token via env, so
+// initialise it explicitly here (production boot is untouched — the
+// lock stays removed; only this proof's in-process server gets a
+// token, which also keeps the pair endpoint's success path covered).
+const { initServerAuth } = await import('../server/auth.ts');
+await initServerAuth();
+await startServer();
 const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' };
 
 async function waitForHealth(): Promise<void> {
@@ -205,9 +269,13 @@ assert.ok(usageSummaryEv, 'turn must emit a usage_summary event');
 console.log(`[e2e] (a) turn events: ${String(turn1.events.length)} (done + usage_summary present)`);
 
 // The parallel coders must have written all four files with their markers.
-for (const f of ['projects/index.html', 'projects/shop.html', 'projects/styles.css', 'projects/app.js']) {
-  const c = await readFile(path.join(tmp, f), 'utf-8');
-  assert.ok(c.includes('MARKER-'), `${f} must contain the coder marker`);
+// Plan paths are re-rooted into the session dir by design
+// (apiOrchestrator: bare `projects/<file>` → `projects/<session>/…`),
+// so the files live under projects/e2e-paperclip-turn/, not projects/.
+const sessionDir = path.join(tmp, 'projects', 'e2e-paperclip-turn');
+for (const f of ['index.html', 'shop.html', 'styles.css', 'app.js']) {
+  const c = await readFile(path.join(sessionDir, f), 'utf-8');
+  assert.ok(c.includes('MARKER-'), `projects/e2e-paperclip-turn/${f} must contain the coder marker`);
 }
 console.log('[e2e] (a) parallel coders wrote all 4 files with markers');
 
@@ -225,13 +293,29 @@ for (const a of ['planner', 'parallel-coder', 'coder']) {
   assert.ok(stepAgents.has(a), `turn steps must include agent ${a}, got [${[...stepAgents].join(', ')}]`);
 }
 const pcSteps = turnSteps.filter((s) => asString(s.agent) === 'parallel-coder');
-assert.ok(pcSteps.length >= 2, `expected >=2 parallel-coder steps (one per part), got ${String(pcSteps.length)}`);
+assert.strictEqual(pcSteps.length, 3, `expected exactly 3 parallel-coder steps (one per part), got ${String(pcSteps.length)}`);
 assert.ok(pcSteps.every((s) => !asBoolean(s.estimated)), 'parallel-coder steps must be provider-reported (estimated=false)');
 assert.ok(pcSteps.every((s) => asString(s.note).startsWith('parallel coder')), 'parallel-coder steps must name the part in the note');
-// Exact provider-reported totals: planner 900/260 + 3 coders x (1100/700)
-// + coder aggregate (last usageMetadata wins: 2400/220).
-assert.strictEqual(asNumber(turn.promptTokens), 900 + 3 * 1100 + 2400, `turn prompt tokens must be the exact stubbed sum, got ${String(asNumber(turn.promptTokens))}`);
-assert.strictEqual(asNumber(turn.completionTokens), 260 + 3 * 700 + 220, `turn completion tokens must be the exact stubbed sum, got ${String(asNumber(turn.completionTokens))}`);
+// Single clean pass (no failover, no repair rounds): exactly 1 planner
+// step and 2 provider-reported coder steps (main-loop rounds: the
+// omo_coordinate call 1200/150, then the summary text 2400/220).
+const plannerSteps = turnSteps.filter((s) => asString(s.agent) === 'planner');
+assert.strictEqual(plannerSteps.length, 1, `expected exactly 1 planner step (single clean pass), got ${String(plannerSteps.length)}`);
+const coderSteps = turnSteps.filter((s) => asString(s.agent) === 'coder');
+assert.strictEqual(coderSteps.length, 2, `expected exactly 2 coder steps (one per main-loop round), got ${String(coderSteps.length)}`);
+assert.ok(coderSteps.every((s) => !asBoolean(s.estimated)), 'coder steps must be provider-reported (the SSE stub sends usage chunks)');
+const reviewerSteps = turnSteps.filter((s) => asString(s.agent) === 'reviewer');
+assert.strictEqual(reviewerSteps.length, 1, `expected exactly 1 reviewer step, got ${String(reviewerSteps.length)}`);
+// Exact provider-reported totals: planner 900/260 + coder rounds
+// (1200/150 + 2400/220) + 3 coders x (1100/700) + reviewer 1500/10.
+// The old model was wrong three ways: it assumed the coder aggregate
+// was "last usageMetadata wins" (2400/220), but the ledger records one
+// step per round and SUMS them (prompt 1200+2400, completion 150+220);
+// it omitted the reviewer step, which runs on a clean pass; and it
+// assumed a single planner call, which only holds once the turn takes
+// the clean path (SSE stub + verify-clean fixture — see above).
+assert.strictEqual(asNumber(turn.promptTokens), 900 + (1200 + 2400) + 3 * 1100 + 1500, `turn prompt tokens must be the exact stubbed sum, got ${String(asNumber(turn.promptTokens))}`);
+assert.strictEqual(asNumber(turn.completionTokens), 260 + (150 + 220) + 3 * 700 + 10, `turn completion tokens must be the exact stubbed sum, got ${String(asNumber(turn.completionTokens))}`);
 const usageByAgent = asRecord(usage.byAgent, 'byAgent');
 const pcTokens = asNumber(asRecord(usageByAgent['parallel-coder'], 'parallel-coder').tokens);
 assert.strictEqual(pcTokens, 3 * 1800, `byAgent parallel-coder tokens must be 5400, got ${String(pcTokens)}`);
@@ -280,7 +364,9 @@ assert.strictEqual(asString(job.status), 'done', `job must finish done, got ${as
 assert.ok(asNumber(job.startedAt) > 0 && asNumber(job.finishedAt) > asNumber(job.startedAt), 'job duration (finishedAt-startedAt) must be positive');
 assert.deepStrictEqual(
   asStringArray(job.filesChanged).sort(),
-  ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css'],
+  // Session-scoped by design (same re-rooting as (a): bare
+  // `projects/<file>` → `projects/<session>/…`).
+  ['projects/e2e-paperclip-job/app.js', 'projects/e2e-paperclip-job/index.html', 'projects/e2e-paperclip-job/shop.html', 'projects/e2e-paperclip-job/styles.css'],
   `job filesChanged must be the 4 coder files, got ${JSON.stringify(job.filesChanged)}`,
 );
 const jobTokenUsage = asRecord(job.tokenUsage, 'job tokenUsage');
@@ -417,16 +503,13 @@ try {
   });
   await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 2, mobile: true });
   await send('Page.navigate', { url: `${BASE}/` });
-  // First load shows the lock screen (no token in this fresh browser
-  // profile yet) — wait for the page to settle, then pair via localStorage.
+  // Lock removed 2026-12-05: no lock screen — the app mounts directly
+  // on first load, so there is no token to pair via localStorage and no
+  // reload to do; wait for the mount below.
   await waitFor(`document.readyState === 'complete' ? 'loaded' : null`, 'first page load');
   await sleep(1500);
   const firstPaint = asRecord(await evalJs(`({ title: document.title, text: document.body.innerText.slice(0, 160), hasDashBtn: !!document.querySelector('[title^="Dashboard"]') })`), 'firstPaint');
   console.log(`[e2e] (c) first load: title=${JSON.stringify(firstPaint.title)} hasDashBtn=${String(asBoolean(firstPaint.hasDashBtn))} text=${JSON.stringify(firstPaint.text)}`);
-  // Pair this browser tab (localStorage token; the cookie was set by /pair
-  // for fetch, but the lock UI hides only when the token is in localStorage).
-  await evalJs(`localStorage.setItem('nexus_server_token', ${JSON.stringify(TEST_TOKEN)}); 'ok'`);
-  await send('Page.navigate', { url: `${BASE}/` });
   // Diagnose the reload instead of failing blind: log state while waiting.
   const mountDeadline = Date.now() + 30000;
   let mounted: unknown = null;
@@ -437,7 +520,7 @@ try {
     const st = await evalJs(`({ rs: document.readyState, title: document.title, text: document.body.innerText.slice(0, 200), btns: document.querySelectorAll('button').length })`).catch(() => null);
     console.log(`[e2e] (c) waiting for mount: ${JSON.stringify(st)} errors=${JSON.stringify(pageErrors.slice(-2))}`);
   }
-  assert.ok(mounted, `app must mount after auth (Dashboard button visible); page errors: ${JSON.stringify(pageErrors)}`);
+  assert.ok(mounted, `app must mount (Dashboard button visible); page errors: ${JSON.stringify(pageErrors)}`);
   // Control: does el.click() reach React handlers at all in this shell?
   // (The mode badge opens its menu via React onClick; a real mouse event
   // did it earlier, so compare the two dispatch methods on the same button.)
@@ -473,7 +556,7 @@ try {
   await evalJs(`[...document.querySelectorAll('[role="button"]')].find(el => el.textContent.includes('Build a three-page bakery')).click(); 'ok'`);
   await sleep(1000);
   const detailText = asString(await evalJs(`document.body.innerText`));
-  for (const s of ['Timeline', 'Queued', 'Started', 'Finished', 'Duration', 'Files changed (4)', 'projects/index.html', 'Tokens by agent', 'Total', 'Open chat', 'Open project']) {
+  for (const s of ['Timeline', 'Queued', 'Started', 'Finished', 'Duration', 'Files changed (4)', 'projects/e2e-paperclip-job/index.html', 'Tokens by agent', 'Total', 'Open chat', 'Open project']) {
     assert.ok(detailText.includes(s), `Job detail must show ${JSON.stringify(s)}`);
   }
   console.log('[e2e] (c) Job detail shows timeline, duration, 4 files, tokens by agent, Open chat/project');
