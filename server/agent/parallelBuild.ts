@@ -484,13 +484,21 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  */
 export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string, googleSub?: string | null): Promise<RouterKey[]> {
   const googleSubOpt = googleSub ?? undefined;
-  const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch((err: unknown) => {
-    // A pool READ failure is not "no keys" — rethrow the coded error so
-    // the turn fails honestly instead of coding with no pool keys. Any
-    // other list failure still reads as an empty list, as before.
-    if (isKeyPoolReadFailed(err)) throw err;
-    return [] as RouterKey[];
-  });
+  // F11: a pool READ failure on ONE provider must not kill the run when
+  // another provider has healthy keys. Remember the FIRST pool-read
+  // failure, keep going to the next provider, and throw the remembered
+  // coded KEY_POOL_READ_FAILED only if no provider yielded keys at all.
+  // Any other list failure still reads as an empty list, as before.
+  let firstPoolReadFailure: unknown = null;
+  const listOrEmpty = async (provider: RouterProvider): Promise<RouterKey[]> => {
+    try {
+      return await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSubOpt });
+    } catch (err: unknown) {
+      if (isKeyPoolReadFailed(err) && firstPoolReadFailure === null) firstPoolReadFailure = err;
+      return [] as RouterKey[];
+    }
+  };
+  const geminiList = await listOrEmpty('gemini');
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
   const usedGroups = new Set<string>();
@@ -517,10 +525,7 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   const fallbackProviders: RouterProvider[] = ['groq', 'openrouter'];
   for (const provider of fallbackProviders) {
     if (assigned.length >= partCount) break;
-    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSubOpt }).catch((err: unknown) => {
-      if (isKeyPoolReadFailed(err)) throw err;
-      return [] as RouterKey[];
-    });
+    const list = await listOrEmpty(provider);
     if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
     while (assigned.length < partCount) {
       const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder, usedGroups);
@@ -538,6 +543,19 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
     console.warn(`All Gemini keys failed — fell back to ${fallbackProviderUsed}/${assigned[0]?.id || 'key'}`);
   }
 
+  if (assigned.length > 0) {
+    // A provider supplied keys despite a remembered pool-read failure
+    // elsewhere — log the failure once (no key material) and use them.
+    if (firstPoolReadFailure !== null) {
+      console.error('[parallel-build] A key pool read failed (KEY_POOL_READ_FAILED) but another provider supplied keys — proceeding on those keys.');
+    }
+    return assigned;
+  }
+  // No provider yielded keys: the remembered pool-read failure is the
+  // honest outcome — never a silent empty key list. With no remembered
+  // failure the pool is genuinely empty, so the empty list stands and
+  // the caller falls back to the serial build, as before.
+  if (firstPoolReadFailure !== null) throw firstPoolReadFailure;
   return assigned;
 }
 
@@ -737,7 +755,10 @@ function coderRetryPrompt(task: string, architecture: string, partIndex: number,
  * Spare keys for the one-retry pass: keys this run has NOT used, leased
  * under the same holder so the retry's pin is a genuinely different key
  * from the failed attempt's. Best-effort — an empty list means the retry
- * runs unpinned on the cheap chain instead of not running at all.
+ * runs unpinned on the cheap chain instead of not running at all. F11: a
+ * pool READ failure on one provider does not fail the spare lookup when
+ * another provider has spares; only when no spares were gathered at all
+ * does the remembered coded KEY_POOL_READ_FAILED throw.
  */
 export async function assignSpareKeys(
   excludeIds: Set<string>,
@@ -753,13 +774,23 @@ export async function assignSpareKeys(
   const pickedIds = new Set<string>(excludeIds);
   const pickedGroups = new Set<string>();
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
+  // F11: same per-provider isolation as assignDistinctKeys — a pool READ
+  // failure on one provider is remembered and the next provider is
+  // tried; the remembered coded KEY_POOL_READ_FAILED is thrown only if
+  // no spares were gathered at all.
+  let firstPoolReadFailure: unknown = null;
+  const listOrEmpty = async (provider: RouterProvider): Promise<RouterKey[]> => {
+    try {
+      return await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSub ?? undefined });
+    } catch (err: unknown) {
+      if (isKeyPoolReadFailed(err) && firstPoolReadFailure === null) firstPoolReadFailure = err;
+      return [] as RouterKey[];
+    }
+  };
 
   for (const provider of providers) {
     if (spares.length >= count) break;
-    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey, googleSub: googleSub ?? undefined }).catch((err: unknown) => {
-      if (isKeyPoolReadFailed(err)) throw err;
-      return [] as RouterKey[];
-    });
+    const list = await listOrEmpty(provider);
     while (spares.length < count) {
       const freshBoth: RouterKey[] = [];
       const freshFromFailed: RouterKey[] = [];
@@ -789,6 +820,18 @@ export async function assignSpareKeys(
       spares.push(chosen);
     }
   }
+  if (spares.length > 0) {
+    // Spares were found despite a remembered pool-read failure
+    // elsewhere — log the failure once (no key material) and use them.
+    if (firstPoolReadFailure !== null) {
+      console.error('[parallel-build] A key pool read failed (KEY_POOL_READ_FAILED) while gathering spare keys — proceeding with the spares found.');
+    }
+    return spares;
+  }
+  // No spares at all: the remembered pool-read failure is the honest
+  // outcome. With no remembered failure the pool is genuinely empty of
+  // spares, so the empty list stands and the retry runs unpinned.
+  if (firstPoolReadFailure !== null) throw firstPoolReadFailure;
   return spares;
 }
 
@@ -1747,7 +1790,10 @@ export async function runParallelCoders(opts: {
 
 // ---------------------------------------------------------------------------
 // Hook entry point (called from executeToolWithLiveEvents after a successful
-// omo_coordinate). Returns null when the build stays serial.
+// omo_coordinate). Returns null when the build stays serial. A total
+// key-pool read failure throws the coded KEY_POOL_READ_FAILED instead of
+// returning null — null is only for single-part / unparseable plans, <2
+// keys, or an already-started run.
 // ---------------------------------------------------------------------------
 /**
  * Session-target mapping (2026-12-02 live failure, dashboard build):

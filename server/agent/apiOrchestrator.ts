@@ -2479,7 +2479,12 @@ export async function executeToolWithLiveEvents(
   // workers run in parallel (each on its own key) and their files are
   // merged here. Workers never talk to the user; the main agent reports the
   // result. Fail-soft — tryRunParallelBuild returns null for single-part /
-  // unparseable plans and the serial path runs unchanged.
+  // unparseable plans (and <2 keys) and the serial path runs unchanged.
+  // A TOTAL key-pool read failure is NOT fail-soft: tryRunParallelBuild
+  // throws the coded KEY_POOL_READ_FAILED out of this call (no catch
+  // here) — it aborts this attempt and surfaces through the turn's
+  // per-key error handling as an honest failure, never as a silent
+  // serial run.
   // The summary goes FIRST in the tool result: tool results are truncated
   // to 3000 chars from the head, so the "do NOT rewrite these files" note
   // must survive the cut. `modifiedFiles` makes both loops absorb the

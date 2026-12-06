@@ -42,6 +42,11 @@
 // close. A spec check fails the run only on an UNEXPECTED error (a test
 // bug, not the missing fix).
 //
+// FIX 1 (F11 parallel-build hole, this worktree): the same isolation
+// now covers the parallel coders — assignDistinctKeys / assignSpareKeys
+// / tryRunParallelBuild (checks prefixed F11-pb). These are HARD checks,
+// not spec-only: they fail the run if the fix regresses.
+//
 // Mocking: a counting FakeFirestore stands in for the Admin SDK handle
 // (same shape as test-user-key-pools.ts). Its `get()` throws for the
 // providers in `failProviders` — after keys were seeded while healthy —
@@ -81,7 +86,15 @@ const UID = 'firebase-uid-test-00000000000000000003';
 // Fake pool key values (valid formats only; never real keys).
 const FAKE_GEMINI_KEY = `AIza${'x'.repeat(35)}`;
 const FAKE_GROQ_KEY = `gsk_${'y'.repeat(32)}`;
+// Second groq key (Fix 1 checks): the 2-coder run needs two healthy
+// groq keys once the gemini pool is failing.
+const FAKE_GROQ_KEY2 = `gsk_${'z'.repeat(32)}`;
 const GROQ_MODEL = 'openai/gpt-oss-20b';
+
+// Two-part plan for the tryRunParallelBuild checks (Fix 1): no
+// index.html, so the merge writes exactly these two files and no
+// preview redeploy runs.
+const TWO_PART_PLAN = 'ARCHITECTURE: test site.\nPARTS:\n1. Page one — files: page1.html\n2. Page two — files: page2.html\n';
 
 type AnyRecord = Record<string, unknown>;
 
@@ -173,6 +186,11 @@ const {
 const { routeChatCompletion } = await import('../../router/index.ts');
 
 const { seedConfiguredProviderModels } = await import('../modelChain.ts');
+
+// Fix 1 (F11 parallel-build hole): key assignment for the parallel
+// coders must isolate per provider exactly like the gate.
+const { assignDistinctKeys, assignSpareKeys, tryRunParallelBuild } = await import('../parallelBuild.ts');
+const { releaseKey } = await import('../keyState.ts');
 
 const failures: string[] = [];
 const specPending: string[] = [];
@@ -400,6 +418,135 @@ async function main(): Promise<void> {
       // instead of letting it escape the turn.
       if (!/catch/.test(loopSlice)) return 'pending';
       return 'pass';
+    });
+
+    // --- Fix 1: F11 parallel-build isolation. assignDistinctKeys /
+    // assignSpareKeys / tryRunParallelBuild must isolate per provider
+    // exactly like the gate: one provider's pool-doc failure never
+    // kills the run when another provider has healthy keys, and a
+    // total outage throws the coded KEY_POOL_READ_FAILED — never a
+    // silent empty key list, never a silent serial run. ---
+    await check('F11-pb setup: second groq key seeds (two groq keys for the 2-coder run)', async () => {
+      const q2 = await addKeysToPool(UID, 'groq', [{ key: FAKE_GROQ_KEY2 }]);
+      assert.equal(q2.added.length, 1, `second groq seed rejected: ${JSON.stringify(q2.rejected)}`);
+      assert.equal((await readPoolKeysForCall(UID, 'groq')).length, 2);
+      setFailures();
+    });
+
+    await check('F11-pb (a): gemini pool failing + healthy groq keys → coders get groq keys', async () => {
+      setFailures('gemini');
+      const holder = 'f11-pb-a';
+      let assigned: Awaited<ReturnType<typeof assignDistinctKeys>> = [];
+      try {
+        assigned = await assignDistinctKeys(2, holder, 'legacy', UID);
+        assert.equal(assigned.length, 2, `expected 2 groq keys, got ${JSON.stringify(assigned.map((k) => `${k.provider}/${k.id}`))}`);
+        for (const k of assigned) assert.equal(k.provider, 'groq', `coder key must come from the healthy provider, got ${k.provider}`);
+      } finally {
+        for (const k of assigned) await releaseKey(k.provider, k.key, holder).catch(() => {});
+        setFailures();
+      }
+    });
+
+    await check('F11-pb (c): assignSpareKeys falls back per provider (gemini failing, groq spare found)', async () => {
+      setFailures('gemini');
+      const holder = 'f11-pb-c';
+      const groqKeys = await listRouterKeys('groq', { ownerKey: 'legacy', googleSub: UID });
+      assert.equal(groqKeys.length, 2, 'two groq keys must be listed for the spare check');
+      let spares: Awaited<ReturnType<typeof assignSpareKeys>> = [];
+      try {
+        spares = await assignSpareKeys(new Set([groqKeys[0].id]), 1, holder, 'legacy', new Set(), UID);
+        assert.equal(spares.length, 1, `expected 1 groq spare, got ${String(spares.length)}`);
+        assert.equal(spares[0].provider, 'groq', `spare must come from the healthy provider, got ${spares[0].provider}`);
+        assert.notEqual(spares[0].id, groqKeys[0].id, 'the spare must differ from the excluded key');
+      } finally {
+        for (const k of spares) await releaseKey(k.provider, k.key, holder).catch(() => {});
+        setFailures();
+      }
+    });
+
+    await check('F11-pb (b): ALL providers failing → assignDistinctKeys throws KEY_POOL_READ_FAILED (not an empty list)', async () => {
+      setFailures('gemini', 'groq', 'openrouter');
+      try {
+        await assert.rejects(
+          assignDistinctKeys(2, 'f11-pb-b', 'legacy', UID),
+          (err: unknown) => isKeyPoolReadFailed(err) && codeOf(err) === KEY_POOL_READ_FAILED_CODE,
+        );
+      } finally {
+        setFailures();
+      }
+    });
+
+    await check('F11-pb (b): ALL providers failing → assignSpareKeys throws KEY_POOL_READ_FAILED', async () => {
+      setFailures('gemini', 'groq', 'openrouter');
+      try {
+        await assert.rejects(
+          assignSpareKeys(new Set(), 1, 'f11-pb-b2', 'legacy', new Set(), UID),
+          (err: unknown) => isKeyPoolReadFailed(err) && codeOf(err) === KEY_POOL_READ_FAILED_CODE,
+        );
+      } finally {
+        setFailures();
+      }
+    });
+
+    await check('F11-pb (a2): tryRunParallelBuild with gemini failing runs the coders on groq keys', async () => {
+      setFailures('gemini');
+      const sessionId = 'f11-pb-e2e';
+      const projectDir = path.join(REPO_ROOT, 'projects', sessionId);
+      try {
+        const result = await tryRunParallelBuild({
+          planText: TWO_PART_PLAN,
+          task: 'F11 test build',
+          sessionId,
+          execCtx: { sessionId, pairingId: null, googleSub: UID, parallelBuildRan: false } as never,
+          coderFn: (async () => ({
+            text: '--- FILE: page1.html ---\n<h1>one</h1>\n--- END FILE ---\n--- FILE: page2.html ---\n<h1>two</h1>\n--- END FILE ---\n',
+            model: 'stub-groq',
+          })) as never,
+        });
+        if (result === null) throw new Error('the parallel build must run (not fail-soft null) when groq keys are healthy');
+        assert.equal(result.ran, true, 'the parallel build must report ran');
+        assert.equal(result.parts.length, 2, `expected 2 coder parts, got ${String(result.parts.length)}`);
+        for (const p of result.parts) assert.equal(p.provider, 'groq', `coder part must run on groq, got ${String(p.provider)}`);
+        assert.equal(result.writtenFiles.length, 2, `expected 2 written files, got ${JSON.stringify(result.writtenFiles)}`);
+        const page1 = await fs.readFile(path.join(projectDir, 'page1.html'), 'utf-8');
+        assert.ok(page1.includes('<h1>one</h1>'), 'page1.html must contain the stub coder output');
+        const page2 = await fs.readFile(path.join(projectDir, 'page2.html'), 'utf-8');
+        assert.ok(page2.includes('<h1>two</h1>'), 'page2.html must contain the stub coder output');
+      } finally {
+        setFailures();
+        await fs.rm(projectDir, { recursive: true, force: true });
+        // write_to_file records the session owner in
+        // data/session-owners.json — drop only this check's entry (and
+        // the file if it ends up empty) so the run leaves no residue.
+        const ownersPath = path.join(DATA_DIR, 'session-owners.json');
+        const ownersRaw = await fs.readFile(ownersPath, 'utf-8').catch(() => null);
+        if (ownersRaw !== null) {
+          try {
+            const owners = JSON.parse(ownersRaw) as Record<string, unknown>;
+            delete owners[sessionId];
+            if (Object.keys(owners).length === 0) await fs.rm(ownersPath, { force: true });
+            else await fs.writeFile(ownersPath, JSON.stringify(owners, null, 2));
+          } catch { /* ownership residue is git-ignored — never fail the check on it */ }
+        }
+      }
+    });
+
+    await check('F11-pb (d): tryRunParallelBuild with ALL providers failing throws KEY_POOL_READ_FAILED (no silent serial)', async () => {
+      setFailures('gemini', 'groq', 'openrouter');
+      try {
+        await assert.rejects(
+          tryRunParallelBuild({
+            planText: TWO_PART_PLAN,
+            task: 'F11 test build',
+            sessionId: 'f11-pb-total',
+            execCtx: { sessionId: 'f11-pb-total', pairingId: null, googleSub: UID, parallelBuildRan: false } as never,
+            coderFn: (async () => ({ text: '', model: 'stub' })) as never,
+          }),
+          (err: unknown) => isKeyPoolReadFailed(err) && codeOf(err) === KEY_POOL_READ_FAILED_CODE,
+        );
+      } finally {
+        setFailures();
+      }
     });
   } finally {
     setUserKeyPoolsCloudHandleForTests(null);
