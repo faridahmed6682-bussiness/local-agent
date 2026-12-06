@@ -4339,16 +4339,24 @@ service cloud.firestore {
   // R1 L7: owner-only — any paired caller could otherwise force
   // repeated live model-list fetches against Google on the owner's
   // first Gemini key, with no throttle at all.
-  app.post('/api/models/refresh', (req, res) => {
+  // T13 (2026-12-06, fix-29): thread the requester's keys into the
+  // refresh — the same (ownerKey, googleSub) shape as GET
+  // /api/router/keys below. readProviderKeysFromStores puts the
+  // shared env keys first, then the requester's own store keys
+  // (owner-scoped, never unfiltered), so an owner whose keys live
+  // only in the store/Firestore pool now gets live discovery, while
+  // a requester with no keys still fails closed on env keys only.
+  app.post('/api/models/refresh', toAsyncHandler(async (req, res) => {
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Refreshing the model catalog belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
-    refreshCatalog().then((counts) => {
+    try {
+      const counts = await refreshCatalog(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req));
       res.json({ success: true, ...counts, catalog: catalogStatus() });
-    }).catch((err: unknown) => {
+    } catch (err: unknown) {
       res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Catalog refresh failed.' });
-    });
-  });
+    }
+  }));
 
   // ---- Router dashboard: provider keys, status, usage ----------------------
   // Keys tab: list (no values ever), add, remove. Env keys are read-only here.
