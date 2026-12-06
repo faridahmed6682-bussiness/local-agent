@@ -8,8 +8,10 @@
 //      is removed afterwards.
 //  (b) files land under projects/<session>/ via sessionFileTarget
 //      (mapping only — no real filesystem writes outside the temp dir).
-//  (c) an "incomplete" Antigravity result becomes a thrown error with
-//      the token budget named (and the lease is still released).
+//  (c) an "incomplete" Antigravity result keeps partial files when the
+//      snapshot has any (053e920 contract), and only throws an error
+//      naming the token budget when the snapshot is EMPTY (the lease is
+//      released in both cases).
 //  (d) parseOrchestratedChatRequest accepts coderEngine and drops
 //      non-string / unknown values.
 //  (e) no key value is logged or embedded in the adapter's text.
@@ -62,11 +64,13 @@ interface FakeTaskCalls {
 }
 const taskCalls: FakeTaskCalls[] = [];
 
-function makeFakeStartTask(status: 'completed' | 'incomplete') {
+function makeFakeStartTask(status: 'completed' | 'incomplete', writeFiles = true) {
   return async (opts: StartAntigravityTaskOptions): Promise<AntigravityTaskResult> => {
     taskCalls.push({ opts });
     const dir = opts.snapshotDir ?? '';
     // The adapter created this dir; populate it like a real snapshot.
+    // writeFiles=false models a budget-exhausted task that wrote nothing.
+    if (writeFiles) {
     await mkdir(path.join(dir, 'src'), { recursive: true });
     await writeFile(path.join(dir, 'index.html'), INDEX_HTML);
     await writeFile(path.join(dir, 'src', 'app.js'), APP_JS);
@@ -76,16 +80,17 @@ function makeFakeStartTask(status: 'completed' | 'incomplete') {
     await writeFile(path.join(dir, '.git', 'config'), 'git config should be skipped');
     // Binary file (PNG magic + NUL) — must be skipped, never synthesized.
     await writeFile(path.join(dir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+    }
     return {
       status,
       interactionId: 'int-fake-1',
       environmentId: 'env-fake-1',
       outputText: 'done',
       usage: { total_tokens: 1234, total_input_tokens: 1000, total_output_tokens: 234, total_cached_tokens: 10 },
-      files: [
+      files: writeFiles ? [
         { path: 'index.html', size: INDEX_HTML.length },
         { path: 'src/app.js', size: APP_JS.length },
-      ],
+      ] : [],
       snapshotDir: dir,
     };
   };
@@ -185,9 +190,32 @@ for (const f of [...parsed.keys()]) {
   );
 }
 
-// --- (c) incomplete -> thrown error naming the budget -------------------------
-const incompleteCoder = antigravityCoderFn({
+// --- (c) incomplete: partial files are kept, empty snapshot throws ----------
+// 053e920 changed the adapter contract: an "incomplete" (budget-exhausted)
+// task that still wrote files returns those files (partial work is kept,
+// not discarded); only an incomplete task with NO files throws naming the
+// budget. This proof asserts both branches of that contract.
+// (c1) incomplete WITH files -> partial FILE blocks returned, no throw.
+const incompleteWithFilesCoder = antigravityCoderFn({
   startTask: makeFakeStartTask('incomplete'),
+  listGeminiKeys: () => Promise.resolve(fakeKeys),
+  leaseKeyFn: fakeLease,
+  releaseKeyFn: fakeRelease,
+});
+const releasesBeforeC1 = releaseCalls.length;
+const partial = await incompleteWithFilesCoder({
+  system: 'sys',
+  user: 'Build it.',
+  chain: ['gemini-4-hydrogen'],
+  maxTokens: 8000,
+  timeoutMs: 90000,
+});
+assert.ok(partial.text.includes('--- FILE: index.html ---'), 'incomplete with files keeps index.html');
+assert.ok(partial.text.includes('--- FILE: src/app.js ---'), 'incomplete with files keeps src/app.js');
+assert.ok(releaseCalls.length > releasesBeforeC1, 'lease released when incomplete task returns partial files');
+// (c2) incomplete with NO files -> throws naming the budget.
+const incompleteCoder = antigravityCoderFn({
+  startTask: makeFakeStartTask('incomplete', false),
   listGeminiKeys: () => Promise.resolve(fakeKeys),
   leaseKeyFn: fakeLease,
   releaseKeyFn: fakeRelease,
@@ -207,7 +235,7 @@ await assert.rejects(
     assert.ok(err.message.includes(String(DEFAULT_BUDGET_TOKENS)), 'error names the token budget');
     return true;
   },
-  'incomplete must throw',
+  'incomplete with no files must throw',
 );
 assert.ok(releaseCalls.length > releasesBefore, 'lease released even when the task is incomplete');
 
@@ -254,4 +282,4 @@ for (const line of captured) {
 const proofTmpMarker = await readFile(path.join(tmp, 'index.html')).catch(() => null);
 assert.strictEqual(proofTmpMarker, null, 'proof never wrote outside its temp dir');
 
-console.log('antigravity-coder-proof: all checks passed (a) FILE blocks + parse + usage/keyId, (b) session targets, (c) incomplete throws naming budget, (d) coderEngine parsing, (e) no key in text/logs)');
+console.log('antigravity-coder-proof: all checks passed (a) FILE blocks + parse + usage/keyId, (b) session targets, (c) incomplete keeps partial files / throws with no files naming budget, (d) coderEngine parsing, (e) no key in text/logs)');
