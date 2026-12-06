@@ -33,7 +33,7 @@ fs.writeFileSync(
 fs.chmodSync(path.join(tmpRoot, 'node_modules', '.bin', 'tsc'), 0o755);
 
 const { checkProjectImportsAndTypes, clearProjectCheckCache } = await import('../projectTypeCheck.ts');
-const { executeServerTool, runDebugErrorAnalysis, runLazyCodex, runOmoCoordinate, runClawDoctor, execTimedOut, installedVersionSatisfies, clearTscRunCache } = await import('../geminiService.ts');
+const { executeServerTool, runDebugErrorAnalysis, runLazyCodex, runOmoCoordinate, runClawDoctor, execTimedOut, installedVersionSatisfies, normalizePackageSpecs, clearTscRunCache } = await import('../geminiService.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -334,6 +334,122 @@ try {
     assert.equal(res.success, true, `the real install should install the missing dep, got ${JSON.stringify(res)}`);
     assert.equal(fs.existsSync(path.join(tmpRoot, 'projects', 'deps-missing', 'node_modules', 'react-dom', 'package.json')), true);
   });
+
+  // BVF §2: normalizePackageSpecs unit tests — space/comma-joined
+  // elements, ranges, scoped names, tags, and the rejection list.
+  await check('normalizePackageSpecs splits packed elements and validates ranges', () => {
+    // The exact log input: two specs packed into one element.
+    assert.deepEqual(
+      normalizePackageSpecs(['react-router-dom@6.22.3 lucide-react@^0.344.0']),
+      { valid: ['react-router-dom@6.22.3', 'lucide-react@^0.344.0'], invalid: [] },
+    );
+    assert.deepEqual(normalizePackageSpecs(['react, react-dom']), { valid: ['react', 'react-dom'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react , react-dom@19']), { valid: ['react', 'react-dom@19'], invalid: [] });
+    // A single string is wrapped first (string-vs-array ambiguity).
+    assert.deepEqual(normalizePackageSpecs('react lucide-react'), { valid: ['react', 'lucide-react'], invalid: [] });
+    // Ranges: caret / tilde / comparators / || alternatives / tags /
+    // wildcards — the grammar satisfiesComparatorSet understands.
+    assert.deepEqual(normalizePackageSpecs(['react@^19.0.0']), { valid: ['react@^19.0.0'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@~18.3.0']), { valid: ['react@~18.3.0'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@>=18 <19']), { valid: ['react@>=18 <19'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@^18 || ^19']), { valid: ['react@^18 || ^19'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@^18||^19']), { valid: ['react@^18||^19'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@latest', 'react@beta', 'react@next']), { valid: ['react@latest', 'react@beta', 'react@next'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@*', 'react@19.x', 'react@19.*']), { valid: ['react@*', 'react@19.x', 'react@19.*'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@19.0.0-beta.1']), { valid: ['react@19.0.0-beta.1'], invalid: [] });
+    // Scoped names (with and without a range) and exact pins.
+    assert.deepEqual(normalizePackageSpecs(['@scope/pkg@^2.0.0']), { valid: ['@scope/pkg@^2.0.0'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['@scope/pkg']), { valid: ['@scope/pkg'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react@19', 'react-dom']), { valid: ['react@19', 'react-dom'], invalid: [] });
+    // Empties are dropped; non-strings and non-arrays are invalid/empty.
+    assert.deepEqual(normalizePackageSpecs(['', '  ', 'react']), { valid: ['react'], invalid: [] });
+    assert.deepEqual(normalizePackageSpecs(['react', 42 as unknown as string]), { valid: ['react'], invalid: ['42'] });
+    assert.deepEqual(normalizePackageSpecs(null), { valid: [], invalid: [] });
+    // Rejection list: shell metachars, flags, URLs, file:/git: specs,
+    // hyphen ranges. Note 'rm' inside `x; rm -rf /` is a valid name on
+    // its own — the call is still rejected by the executor because the
+    // token list is mixed (see the still-invalid checks).
+    assert.deepEqual(normalizePackageSpecs(['x; rm -rf /']), { valid: ['rm'], invalid: ['x;', '-rf', '/'] });
+    assert.deepEqual(normalizePackageSpecs(['--ignore-scripts']), { valid: [], invalid: ['--ignore-scripts'] });
+    assert.deepEqual(normalizePackageSpecs(['react@file:../x']), { valid: [], invalid: ['react@file:../x'] });
+    assert.deepEqual(normalizePackageSpecs(['react@https://example.com/react.tgz']), { valid: [], invalid: ['react@https://example.com/react.tgz'] });
+    assert.deepEqual(normalizePackageSpecs(['react@git+https://github.com/facebook/react.git']), { valid: [], invalid: ['react@git+https://github.com/facebook/react.git'] });
+    assert.deepEqual(normalizePackageSpecs(['$(rm -rf /)']), { valid: [], invalid: ['$(rm', '-rf', '/)'] });
+    assert.deepEqual(normalizePackageSpecs(['react@18.0.0 - 19.0.0']), { valid: ['react@18.0.0', '19.0.0'], invalid: ['-'] });
+    assert.deepEqual(normalizePackageSpecs(['react@^18 | ^19']), { valid: ['react@^18'], invalid: ['|', '^19'] });
+    // BVF audit HIGH (2026-12-06 ~06:45): npm flag injection — the base
+    // regex ACCEPTED leading-dash strings, so `--global`, `--prefix`
+    // etc. reached npm as options (`--global` redirects the install to
+    // the global prefix, `--prefix` consumes the next argv element).
+    // Every flag form must be rejected by the leading-`-` rule.
+    const flags = ['--global', '--prefix', '--foreground-scripts', '--force', '--legacy-peer-deps', '--dry-run', '--save-exact', '--omit', '--no-save', '--audit', '--fund', '--yes'];
+    assert.deepEqual(normalizePackageSpecs(flags), { valid: [], invalid: flags });
+    // A flag packed with a real package is a mixed call — also rejected.
+    assert.deepEqual(normalizePackageSpecs(['react --prefix /tmp/x']), { valid: ['react'], invalid: ['--prefix', '/tmp/x'] });
+  });
+
+  // BVF §2 verification 1: regression test with the exact log input.
+  await check('install_applet_package accepts the log input packed in one element and preserves ranges', async () => {
+    // React 18 (not 19): lucide-react@0.344.0's peer range is
+    // ^16.5.1 || ^17.0.0 || ^18.0.0 — it predates React 19, so a
+    // React-19 fixture makes npm fail ERESOLVE before any code under
+    // test is reached. (The live session's bare-name installs fetched
+    // latest lucide-react, which does support React 19.)
+    makeSession('pkg-packed', {
+      'package.json': JSON.stringify({ name: 'pkg-packed', dependencies: { react: '^18.3.1', 'react-dom': '^18.3.1' } }),
+      'src/App.tsx': 'import { BrowserRouter } from "react-router-dom";\nimport { Search } from "lucide-react";\nexport default function App() { return <BrowserRouter><Search /></BrowserRouter>; }\n',
+    });
+    const res = await executeServerTool('install_applet_package', { PackageNames: ['react-router-dom@6.22.3 lucide-react@^0.344.0'] }, undefined, { sessionId: 'pkg-packed' }) as Record<string, unknown>;
+    assert.equal(res.success, true, `packed install must succeed, got ${JSON.stringify(res)}`);
+    assert.notEqual(res.skipped, true, 'packed install must run npm, not skip');
+    assert.doesNotMatch(String(res.error || ''), /Invalid package name/);
+    const rrd = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'projects', 'pkg-packed', 'node_modules', 'react-router-dom', 'package.json'), 'utf-8')) as Record<string, unknown>;
+    assert.equal(rrd.version, '6.22.3', `react-router-dom must land at the pinned 6.22.3, got ${String(rrd.version)}`);
+    const lucide = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'projects', 'pkg-packed', 'node_modules', 'lucide-react', 'package.json'), 'utf-8')) as Record<string, unknown>;
+    assert.match(String(lucide.version), /^0\.344\./, `lucide-react must satisfy ^0.344.0, got ${String(lucide.version)}`);
+    const declared = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'projects', 'pkg-packed', 'package.json'), 'utf-8')) as Record<string, unknown>;
+    const deps = (declared.dependencies ?? {}) as Record<string, unknown>;
+    assert.ok(deps['react-router-dom'], 'package.json must declare react-router-dom');
+    assert.ok(deps['lucide-react'], 'package.json must declare lucide-react');
+  });
+
+  // BVF §2 verification 1 (step 2): malformed-garbage call falls back
+  // to derivation and installs the project's unlisted imports.
+  await check('install_applet_package with unsalvageable names derives the unlisted imports instead', async () => {
+    makeSession('pkg-derive', {
+      'package.json': JSON.stringify({ name: 'pkg-derive', dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0' } }),
+      'src/App.tsx': 'import { BrowserRouter } from "react-router-dom";\nimport { Search } from "lucide-react";\nexport default function App() { return <BrowserRouter><Search /></BrowserRouter>; }\n',
+    });
+    const res = await executeServerTool('install_applet_package', { PackageNames: [';;;', '---'] }, undefined, { sessionId: 'pkg-derive' }) as Record<string, unknown>;
+    assert.equal(res.success, true, `derivation fallback must succeed, got ${JSON.stringify(res)}`);
+    assert.match(String(res.message), /derived from the project's unlisted imports/);
+    assert.equal(fs.existsSync(path.join(tmpRoot, 'projects', 'pkg-derive', 'node_modules', 'react-router-dom', 'package.json')), true, 'react-router-dom must be installed by derivation');
+    assert.equal(fs.existsSync(path.join(tmpRoot, 'projects', 'pkg-derive', 'node_modules', 'lucide-react', 'package.json')), true, 'lucide-react must be installed by derivation');
+  });
+
+  // BVF §2 verification 1 (step 3): still-invalid calls are rejected
+  // without npm running. The session has no unlisted imports, so the
+  // step-2 derivation is empty and the improved error is returned.
+  // Includes the audit flag-injection list (BVF audit HIGH ~06:45):
+  // every leading-dash flag must be rejected, npm never runs.
+  for (const badInput of ['x; rm -rf /', '--ignore-scripts', 'react@file:../x', '--global', '--prefix', '--foreground-scripts', '--force', '--legacy-peer-deps', '--dry-run', '--save-exact', '--omit', '--no-save', '--audit', '--fund', '--yes']) {
+    await check(`install_applet_package rejects '${badInput}' without running npm`, async () => {
+      const sessionId = `pkg-bad-${badInput.replace(/[^a-z0-9]+/gi, '-')}`;
+      const pkgJson = JSON.stringify({ name: sessionId, dependencies: { react: '^19.0.0' } });
+      makeSession(sessionId, {
+        'package.json': pkgJson,
+        'src/App.tsx': 'import React from "react";\nexport default function App() { return <div/>; }\n',
+      });
+      const dir = path.join(tmpRoot, 'projects', sessionId);
+      const res = await executeServerTool('install_applet_package', { PackageNames: [badInput] }, undefined, { sessionId }) as Record<string, unknown>;
+      assert.equal(res.success, undefined, `expected no success for '${badInput}', got ${JSON.stringify(res)}`);
+      assert.match(String(res.error), /Invalid package name/);
+      assert.match(String(res.error), /one package per PackageNames element/);
+      assert.equal(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8'), pkgJson, 'package.json must be untouched — npm must not have run');
+      assert.equal(fs.existsSync(path.join(dir, 'node_modules')), false, 'node_modules must not exist — npm must not have run');
+      assert.equal(fs.existsSync(path.join(dir, 'package-lock.json')), false, 'package-lock.json must not exist — npm must not have run');
+    });
+  }
 
   // 15. Audit #11a: tscRunCache compile↔lint sharing. The fingerprint
   // is mtime/size, so a same-size edit with the mtime restored keeps

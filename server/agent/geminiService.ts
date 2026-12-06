@@ -600,14 +600,14 @@ const manageTaskTool: FunctionDeclaration = {
 
 const installAppletPackageTool: FunctionDeclaration = {
   name: "install_applet_package",
-  description: "Install npm packages to the project (with --ignore-scripts: package lifecycle scripts never execute). Adds packages to the session project's package.json and installs them there. Call BEFORE importing new packages.",
+  description: "Install npm packages to the project (with --ignore-scripts: package lifecycle scripts never execute). Adds packages to the session project's package.json and installs them there. Call BEFORE importing new packages. One package per array element — never two names in one string, e.g. ['react-router-dom', 'lucide-react']. A version or range may follow the name in the same element ('react@19', 'lucide-react@^0.344.0').",
   parameters: {
     type: Type.OBJECT,
     properties: {
       PackageNames: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
-        description: "The names of npm packages to install (e.g. ['lucide-react', 'date-fns']).",
+        description: "The names of npm packages to install (e.g. ['lucide-react', 'date-fns']). One package per array element — never two names in one string, e.g. ['react-router-dom', 'lucide-react']. A version or range may follow the name in the same element ('react@19', 'lucide-react@^0.344.0').",
       },
       IsDevDependency: { type: Type.BOOLEAN, description: "Whether to install as dev dependency (-D)." },
     },
@@ -5510,6 +5510,86 @@ export function parsePackageSpec(spec: string): { name: string; range: string | 
   return { name: spec.slice(0, atIdx), range: spec.slice(atIdx + 1) || null };
 }
 
+// BVF §2 step 1: the name part of a spec, without any version suffix —
+// the existing validator regex minus its `(@version)?` tail (the range
+// is checked separately by isValidPackageRange below).
+const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+
+// BVF §2 step 1: one comparator of a range, e.g. `^19.0.0`, `>=18`,
+// `~18.3.0`, `latest`, `*`. Mirrors the grammar
+// `satisfiesComparatorSet` already implements (see below) — the
+// validator and the version-aware skip must accept the same ranges.
+const RANGE_COMPARATOR_RE = /^(>=|<=|>|<|=|\^|~)?(latest|beta|alpha|next|canary|[0-9]+(\.[0-9xX*]+){0,2}(-[0-9A-Za-z.-]+)?|\*|x|X)$/;
+
+/** BVF §2 step 1: is `range` (the part after the `@` in a spec) a range
+ * the codebase can reason about? Split on `||`, each alternative split
+ * on whitespace, each comparator matched against the grammar above.
+ * Rejects URLs / `file:` / `git:` specs and shell metachars outright —
+ * those never reach npm. Exported for tests. */
+export function isValidPackageRange(range: string): boolean {
+  // No `: / ; $ ` " ' ( )` — no URLs, `file:`, `git:`, no shell
+  // metachars. Spaces are NOT forbidden: they separate comparators
+  // inside one range (`>=18 <19`, `^18 || ^19`).
+  if (/[:/;$\`"'(]/.test(range)) return false;
+  for (const alt of range.split('||')) {
+    const comparators = alt.trim().split(/\s+/).filter(Boolean);
+    if (comparators.length === 0) return false;
+    for (const c of comparators) {
+      if (!RANGE_COMPARATOR_RE.test(c)) return false;
+    }
+  }
+  return true;
+}
+
+/** BVF §2 step 1: is one whitespace-free token a valid npm spec
+ * (`name[@range]`)? The name keeps the existing regex; the range must
+ * match the comparator grammar. Rejects leading `-` (flags) and any
+ * of `: / ; $ \` " ' ( )` in the range — no URLs, `file:`, `git:`, no
+ * shell metachars. Exported for tests. */
+export function isValidPackageSpec(token: string): boolean {
+  if (token.startsWith('-')) return false;
+  const { name, range } = parsePackageSpec(token);
+  if (!PACKAGE_NAME_RE.test(name)) return false;
+  if (range === null) return true;
+  return isValidPackageRange(range);
+}
+
+/** BVF §2 step 1: normalize a `PackageNames` value into validated
+ * tokens. Accepts an array OR a single string (wrapped first), splits
+ * every element on whitespace/commas, trims, drops empties, and
+ * partitions the tokens into valid specs and rejected ones. The range
+ * is PRESERVED (tokens pass to npm unchanged) — stripping it would
+ * discard the plan's pinned intent and break the `react@19`
+ * end-to-end test. Exported so tests (and the HTTP install route) can
+ * use the same gate as the executor. */
+export function normalizePackageSpecs(input: unknown): { valid: string[]; invalid: string[] } {
+  const elements: unknown[] = typeof input === 'string' ? [input] : Array.isArray(input) ? input : [];
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const el of elements) {
+    if (typeof el !== 'string') {
+      invalid.push(typeof el === 'undefined' ? 'undefined' : JSON.stringify(el) ?? String(el));
+      continue;
+    }
+    const trimmed = el.trim();
+    if (!trimmed) continue;
+    // An element that is already one valid spec — including a spaced
+    // `||` range such as `react@^18 || ^19` — is kept whole: splitting
+    // it on whitespace would shred the range into unparseable pieces.
+    if (isValidPackageSpec(trimmed)) {
+      valid.push(trimmed);
+      continue;
+    }
+    for (const raw of trimmed.split(/[\s,]+/)) {
+      const token = raw.trim();
+      if (!token) continue;
+      if (isValidPackageSpec(token)) valid.push(token);
+      else invalid.push(token);
+    }
+  }
+  return { valid, invalid };
+}
+
 type ParsedVersion = { nums: [number, number, number]; pre: string | null };
 function parseVersion(v: string): ParsedVersion | null {
   const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?/.exec(v.trim());
@@ -6847,7 +6927,10 @@ export async function executeServerTool(
       case 'install_applet_package': {
         const toolArgs = args as Record<string, unknown>;
         const rawPackages: unknown = toolArgs.PackageNames || (toolArgs.packageName ? [toolArgs.packageName] : []);
-        let packages: unknown[] = Array.isArray(rawPackages) ? rawPackages : [];
+        // BVF §2 step 1(a): accept PackageNames as an array OR a single
+        // string (wrap a string first) — closes the string-vs-array
+        // ambiguity; the legacy `packageName` fallback above is kept.
+        let packages: unknown[] = typeof rawPackages === 'string' ? [rawPackages] : Array.isArray(rawPackages) ? rawPackages : [];
         // Resolve the owned dir first: an empty call still needs it to
         // derive what the project is missing (below).
         const owned = await ownedSessionProjectDir(execCtx);
@@ -6870,13 +6953,40 @@ export async function executeServerTool(
           }
         }
         if (packages.length === 0) return { error: "PackageNames is required — no package names were given and the project has no unlisted imports to derive them from. Name the packages to install (e.g. PackageNames: ['lucide-react'])." };
-        // Bug 4: the old code interpolated package names into a shell
-        // string (`npm install ${flag} ${packages.join(' ')}`), so a name
-        // like `x; rm -rf /` executed. Validate each name (npm shape) and
-        // pass them as argv to execFile — no shell at all.
-        const bad = packages.find((p) => typeof p !== 'string' || !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(p));
-        if (bad !== undefined) return { error: `Invalid package name: ${(typeof bad === 'string' ? bad : JSON.stringify(bad) || 'invalid').slice(0, 80)}` };
-        const stringPackages = packages.filter((p): p is string => typeof p === 'string');
+        // BVF §2 step 1: normalize the caller's specs BEFORE validation —
+        // split space/comma-packed elements into one token per package
+        // and widen validation to the range grammar the version-aware
+        // skip already understands (see normalizePackageSpecs). The
+        // range is preserved: tokens pass to npm unchanged.
+        // Bug 4 (kept): the old code interpolated package names into a
+        // shell string (`npm install ${flag} ${packages.join(' ')}`), so
+        // a name like `x; rm -rf /` executed. Invalid tokens are rejected
+        // here and names pass as argv to execFile — no shell at all.
+        const { valid: normalizedPackages, invalid: invalidSpecs } = normalizePackageSpecs(packages);
+        let stringPackages: string[] = normalizedPackages;
+        if (normalizedPackages.length === 0) {
+          // BVF §2 step 2: nothing salvageable — every element was
+          // unparseable. Fall back to the existing derivation (install
+          // what the project's own imports need) instead of failing.
+          // Only as a fallback when normalization yields nothing — never
+          // silently substitute when the model named real packages.
+          const checkRes = await checkProjectImportsAndTypes(owned.dir);
+          const derived = checkRes.unlistedDependencies ?? [];
+          if (derived.length > 0) {
+            stringPackages = [...derived];
+            derivedInstall = true;
+          } else if (invalidSpecs.length > 0) {
+            return { error: `Invalid package name '${invalidSpecs[0]}'. Send one package per PackageNames element, e.g. PackageNames: ['react-router-dom@6.22.3', 'lucide-react@^0.344.0'] — never two package names in one string.` };
+          } else {
+            return { error: "PackageNames is required — no package names were given and the project has no unlisted imports to derive them from. Name the packages to install (e.g. PackageNames: ['lucide-react'])." };
+          }
+        } else if (invalidSpecs.length > 0) {
+          // Mixed call: real packages were named, but at least one token
+          // is unparseable — fail closed on the whole call rather than
+          // installing a partial set (e.g. `x; rm -rf /` must not
+          // install `rm` and `rf` while dropping the rest).
+          return { error: `Invalid package name '${invalidSpecs[0]}'. Send one package per PackageNames element, e.g. PackageNames: ['react-router-dom@6.22.3', 'lucide-react@^0.344.0'] — never two package names in one string.` };
+        }
         // R3 S01 C-2: this used to run `npm install` at the REPO ROOT with
         // no --ignore-scripts and no owner check — the installed package's
         // preinstall/install/postinstall scripts ran as the server user

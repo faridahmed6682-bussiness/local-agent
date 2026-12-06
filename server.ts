@@ -27,7 +27,8 @@ import {
   runOmxProtocol,
   routeClawHipEvent,
   runLazyCodex,
-  serverTools
+  serverTools,
+  normalizePackageSpecs
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
@@ -4995,12 +4996,18 @@ service cloud.firestore {
       const packageName = body.packageName;
       const isDev = Boolean(body.isDev);
       if (!packageName || typeof packageName !== 'string') return res.status(400).json({ error: 'packageName is required' });
-      if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(packageName)) {
+      // BVF §2 step 1(e): validate through the same normalizer/validator
+      // as the executor's install_applet_package case, so the two gates
+      // cannot drift again. The HTTP route takes a single name — a
+      // space/comma-packed value normalizes to != 1 token and is rejected.
+      const { valid: normalizedNames, invalid: invalidNames } = normalizePackageSpecs(packageName);
+      if (normalizedNames.length !== 1 || invalidNames.length > 0) {
         return res.status(400).json({ error: 'Invalid package name.' });
       }
-      const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), packageName];
+      const validatedPackageName = normalizedNames[0];
+      const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), validatedPackageName];
       const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000 });
-      res.json({ success: true, message: `Installed ${packageName}`, stdout, stderr });
+      res.json({ success: true, message: `Installed ${validatedPackageName}`, stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stderr: strField(error, 'stderr') });
     }
