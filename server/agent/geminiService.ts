@@ -7065,8 +7065,27 @@ export async function executeServerTool(
           const checkRes = await checkProjectImportsAndTypes(owned.dir);
           const derived = checkRes.unlistedDependencies ?? [];
           if (derived.length > 0) {
-            stringPackages = [...derived];
-            derivedInstall = true;
+            // BVF re-audit blocking fix #1: derived values come from the
+            // project's own imports (checkProjectImportsAndTypes →
+            // unlistedDependencies) and extractPackageRoot does no
+            // leading-dash filtering, so a planted `import "--global"`
+            // yields a derived token `--global` that would reach npm's
+            // argv as a flag (global install, session confinement
+            // broken). The empty-PackageNames derivation above IS
+            // normalized at :7055, but this fallback assigned derived
+            // values directly. Re-run them through the same validator
+            // as caller specs, and fail closed on ANY invalid derived
+            // token — the same posture as the mixed-call branch below
+            // (never install a partial set while silently dropping a
+            // flag-like token).
+            const rechecked = normalizePackageSpecs(derived);
+            if (rechecked.valid.length > 0 && rechecked.invalid.length === 0) {
+              stringPackages = [...rechecked.valid];
+              derivedInstall = true;
+            } else {
+              const bad = rechecked.invalid[0] ?? invalidSpecs[0] ?? derived[0];
+              return { error: `Invalid package name '${bad}'. Send one package per PackageNames element, e.g. PackageNames: ['react-router-dom@6.22.3', 'lucide-react@^0.344.0'] — never two package names in one string.` };
+            }
           } else if (invalidSpecs.length > 0) {
             return { error: `Invalid package name '${invalidSpecs[0]}'. Send one package per PackageNames element, e.g. PackageNames: ['react-router-dom@6.22.3', 'lucide-react@^0.344.0'] — never two package names in one string.` };
           } else {

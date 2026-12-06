@@ -427,6 +427,42 @@ try {
     assert.equal(fs.existsSync(path.join(tmpRoot, 'projects', 'pkg-derive', 'node_modules', 'lucide-react', 'package.json')), true, 'lucide-react must be installed by derivation');
   });
 
+  // BVF re-audit blocking fix #1: the unsalvageable-call derivation
+  // fallback assigned derived values to stringPackages WITHOUT
+  // re-validation, so a planted `import "--global"` reached npm's argv
+  // as a flag (global install, session confinement broken). Derived
+  // values must go through normalizePackageSpecs first, and a
+  // flag-like derived token must fail the call closed — npm never runs.
+  await check('install_applet_package derivation fallback rejects a planted flag import', async () => {
+    makeSession('pkg-derive-flag', {
+      'package.json': JSON.stringify({ name: 'pkg-derive-flag', dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0' } }),
+      'src/App.tsx': 'import "--global";\nimport { Search } from "lucide-react";\nexport default function App() { return <Search />; }\n',
+    });
+    const dir = path.join(tmpRoot, 'projects', 'pkg-derive-flag');
+    const res = await executeServerTool('install_applet_package', { PackageNames: ['--global'] }, undefined, { sessionId: 'pkg-derive-flag' }) as Record<string, unknown>;
+    assert.equal(res.success, undefined, `expected no success, got ${JSON.stringify(res)}`);
+    assert.match(String(res.error), /Invalid package name '--global'/);
+    assert.match(String(res.error), /one package per PackageNames element/);
+    assert.equal(fs.existsSync(path.join(dir, 'node_modules')), false, 'node_modules must not exist — npm must not have run');
+    assert.equal(fs.existsSync(path.join(dir, 'package-lock.json')), false, 'package-lock.json must not exist — npm must not have run');
+  });
+
+  // Same fallback, all-invalid derivation: every derived token is a
+  // flag, so there is nothing salvageable — the call must still fail
+  // closed naming the derived flag, not fall through to npm.
+  await check('install_applet_package derivation fallback rejects an all-flag derivation', async () => {
+    makeSession('pkg-derive-allflag', {
+      'package.json': JSON.stringify({ name: 'pkg-derive-allflag', dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0' } }),
+      'src/App.tsx': 'import "--global";\nimport "--prefix";\nexport default function App() { return <div/>; }\n',
+    });
+    const dir = path.join(tmpRoot, 'projects', 'pkg-derive-allflag');
+    const res = await executeServerTool('install_applet_package', { PackageNames: [';;;'] }, undefined, { sessionId: 'pkg-derive-allflag' }) as Record<string, unknown>;
+    assert.equal(res.success, undefined, `expected no success, got ${JSON.stringify(res)}`);
+    assert.match(String(res.error), /Invalid package name '--(global|prefix)'/);
+    assert.equal(fs.existsSync(path.join(dir, 'node_modules')), false, 'node_modules must not exist — npm must not have run');
+    assert.equal(fs.existsSync(path.join(dir, 'package-lock.json')), false, 'package-lock.json must not exist — npm must not have run');
+  });
+
   // BVF §2 verification 1 (step 3): still-invalid calls are rejected
   // without npm running. The session has no unlisted imports, so the
   // step-2 derivation is empty and the improved error is returned.
