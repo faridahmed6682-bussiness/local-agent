@@ -3036,7 +3036,7 @@ export async function runOmoCoordinate(
     .catch(() => false) : false;
   const verifyToolsList = hasLocalNodeModules
     ? 'compile_applet + lint_applet + run_build + run_tests'
-    : 'compile_applet + lint_applet (this Sandpack/browser project has no local node_modules, so do NOT call run_build, run_tests, or run_command npm run build)';
+    : 'compile_applet + lint_applet + run_build + run_tests (deps auto-install first when node_modules is missing; do NOT use run_command npm run build, which bypasses the auto-install)';
   const reviewerOutput = `${baseline.output} Post-edit verification will re-run ${verifyToolsList} before final report.`;
   execCtx?.onAgentStep?.({
     id: revStepId,
