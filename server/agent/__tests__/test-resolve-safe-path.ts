@@ -26,6 +26,10 @@ await fs.mkdir(path.join(tmp, 'projects', 'session_test'), { recursive: true });
 // the model reads <tmp>/src/index.html by its absolute path.
 await fs.writeFile(path.join(tmp, 'src', 'index.html'), '<!DOCTYPE html>\n<html><body>tea shop marker</body></html>\n', 'utf-8');
 await fs.writeFile(path.join(tmp, 'projects', 'session_test', 'app.txt'), 'session app marker\n', 'utf-8');
+// R5 N1 fixture: a relative `src/index.html` re-roots into the session,
+// so the session needs its own src/index.html with a distinct marker.
+await fs.mkdir(path.join(tmp, 'projects', 'session_test', 'src'), { recursive: true });
+await fs.writeFile(path.join(tmp, 'projects', 'session_test', 'src', 'index.html'), '<!DOCTYPE html>\n<html><body>session src marker</body></html>\n', 'utf-8');
 // M96 fixtures: a file to move, and an empty session dir to delete.
 await fs.writeFile(path.join(tmp, 'src', 'move-me.txt'), 'move me\n', 'utf-8');
 await fs.mkdir(path.join(tmp, 'projects', 'session_test', 'old-dir'), { recursive: true });
@@ -104,10 +108,16 @@ await check('view_file missing absolute in-cwd file reports the CORRECT path (no
   assert.equal(e.split(tmp).length - 1, 1, `error must name the temp dir once, not doubled, got ${e}`);
 });
 
-await check('view_file relative path behaviour unchanged', async () => {
+// R5 N1 (deliberate, post-dates the old form of this check): EVERY
+// relative path re-roots into projects/<session>/ — a relative
+// `src/index.html` now reads the SESSION's file, never the repo-root
+// site source the old check pinned. Repo source stays readable by the
+// owner through its absolute path (live-case checks above).
+await check('view_file relative path routes into the session (R5 N1)', async () => {
   const r = await callTool('view_file', { AbsolutePath: 'src/index.html' });
   assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
-  assert.ok(asString(r).includes('tea shop marker'), `expected file content, got ${asString(r)}`);
+  assert.ok(asString(r).includes('session src marker'), `expected the session file, got ${asString(r)}`);
+  assert.ok(!asString(r).includes('tea shop marker'), `must not return the repo-root file, got ${asString(r)}`);
 });
 
 // --- Escapes are refused, never re-rooted or read --------------------------
