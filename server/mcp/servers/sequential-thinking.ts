@@ -1,0 +1,246 @@
+// Sequential Thinking MCP server definition — slice D (coding MCPs,
+// MCP build).
+//
+// Structured step-by-step reasoning for planning and debugging, via
+// the upstream @modelcontextprotocol/server-sequential-thinking
+// package (2.2.1, installed as a repo dependency), spawned per-turn
+// over stdio with `node <entry>` — NEVER npx, never a runtime
+// download. Slice A owns the MCP client core (server/mcp/: registry,
+// client, types); this file owns the Sequential Thinking server
+// definition, its verified tool list, and the read-only turn gate the
+// client calls before registering any mcp_sequential_thinking_* tool.
+//
+// CONTRACT NOTE — the slice brief described the def as
+// { transport, command, args: [entryPoint], env: {} }; slice A's
+// server/mcp/types.ts (the landed contract) instead uses
+// { packageName, entry, env?: McpEnvSpec[] } with the entry resolved
+// by server/mcp/resolveEntry.ts. This file follows types.ts — the
+// coordinator reconciles the brief text at integration. No behaviour
+// difference: the spawn is still exactly `node <resolved entry>`.
+//
+// TOOL NAME — verified live 2026-12-06 by spawning the installed
+// package over stdio and calling tools/list (the repo test
+// test-mcp-coding.ts repeats this listing): the server lists exactly
+// one tool, "sequentialthinking". It is a pure reasoning tool — the
+// model passes a thought and gets structured thinking back; it has no
+// side effects on any system, so it is read-only in the same sense as
+// Context7's docs tools.
+//
+// AUTH — none. The package takes no API key and no env vars; the def
+// env is []. Its README/config is just `node dist/index.js` over stdio.
+//
+// NODE VERSION FLAG — the package's engines field requires node >=24,
+// but render.yaml pins NODE_VERSION "22" for the site. Node does not
+// enforce `engines` at runtime, and the server lists tools fine on the
+// local node 24 — but on Render's node 22 it runs on an unsupported
+// version, so a spawn/list failure there is possible. That is exactly
+// what the failure-isolation path below is for (the server stays down,
+// the turn proceeds); the coordinator should consider bumping
+// NODE_VERSION to 24 at integration if Sequential Thinking is wanted
+// in production.
+//
+// SCOPING — read-only, ownerOnly: false: any SIGNED-IN user gets the
+// tool; a signed-out visitor gets zero MCP tools (the gate below
+// returns no tools when signedIn is false). The client derives
+// "signed in" from the verified Google identity for the turn's pairing
+// (getGoogleIdentity) — this file takes it as an explicit boolean so
+// the gate stays pure and testable without Firestore.
+//
+// FAILURE ISOLATION — a dead Sequential Thinking server (bad entry
+// point, spawn failure, tools/list timeout) must never break a turn or
+// boot: the gate returns { available: false } and the client proceeds
+// without the tool. listSequentialThinkingMcpTools() never throws —
+// it reports a listing failure as { tools: [], error } instead.
+import fs from 'node:fs';
+import { isMcpServerEnabledForUser } from '../config.ts';
+import { resolveServerEntry } from '../resolveEntry.ts';
+import type { McpServerDef } from '../types.ts';
+
+// ---------------------------------------------------------------------------
+// Server definition (slice A types.ts contract)
+// ---------------------------------------------------------------------------
+
+export const sequentialThinkingDef: McpServerDef = {
+  id: 'sequential-thinking',
+  name: 'Sequential Thinking',
+  description:
+    'Step-by-step reasoning helper for planning and debugging — a structured thinking tool with no side effects. Read-only; no API key needed.',
+  transport: 'stdio',
+  command: 'node',
+  packageName: '@modelcontextprotocol/server-sequential-thinking',
+  entry: 'dist/index.js',
+  env: [],
+  readOnly: true,
+  requiresAuth: 'none',
+  defaultEnabled: true,
+  ownerOnly: false,
+};
+
+/** The resolved stdio entry point, or null when the package is not
+ * installed. Canonical resolver (server/mcp/resolveEntry.ts): the
+ * package has no "exports" map blocking the subpath, so
+ * require.resolve('@modelcontextprotocol/server-sequential-thinking/dist/index.js')
+ * is used. */
+export function sequentialThinkingMcpEntryPoint(): string | null {
+  return resolveServerEntry(sequentialThinkingDef);
+}
+
+export function sequentialThinkingMcpEntryPointExists(): boolean {
+  const entry = sequentialThinkingMcpEntryPoint();
+  return entry !== null && fs.existsSync(entry);
+}
+
+/** Tools verified live in
+ * node_modules/@modelcontextprotocol/server-sequential-thinking 2.2.1
+ * (stdio tools/list, 2026-12-06): exactly this one tool. */
+export const SEQUENTIAL_THINKING_MCP_TOOLS: readonly string[] = Object.freeze([
+  'sequentialthinking',
+]);
+
+/** Prefix the MCP client registers Sequential Thinking tools under. */
+export const SEQUENTIAL_THINKING_MCP_TOOL_PREFIX = 'mcp_sequential_thinking_';
+
+/** The client-facing name of a Sequential Thinking tool. */
+export function sequentialThinkingMcpToolName(tool: string): string {
+  return `${SEQUENTIAL_THINKING_MCP_TOOL_PREFIX}${tool}`;
+}
+
+/** All tools under their client-facing names. */
+export function sequentialThinkingMcpToolNames(): string[] {
+  return SEQUENTIAL_THINKING_MCP_TOOLS.map((t) => sequentialThinkingMcpToolName(t));
+}
+
+/** True when a client-facing tool name belongs to the Sequential
+ * Thinking MCP server. */
+export function isSequentialThinkingMcpTool(name: string): boolean {
+  return typeof name === 'string' && name.startsWith(SEQUENTIAL_THINKING_MCP_TOOL_PREFIX)
+    && (SEQUENTIAL_THINKING_MCP_TOOLS as readonly string[]).includes(
+      name.slice(SEQUENTIAL_THINKING_MCP_TOOL_PREFIX.length),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Live tool listing — verifies the def against the real server
+// ---------------------------------------------------------------------------
+
+export interface SequentialThinkingMcpListResult {
+  /** Tool names the spawned server actually listed (bare, unprefixed). */
+  tools: string[];
+  /** Set when the server could not be listed at all (spawn/list error). */
+  error?: string;
+}
+
+/**
+ * Spawn the installed Sequential Thinking server over stdio and list
+ * its tools. Used by the repo test to prove the def's tool list
+ * matches reality. The listing itself needs no network and no API
+ * key. Never throws: a missing entry point or a spawn/list failure
+ * returns { tools: [], error } — a dead coding server must never
+ * break a turn or boot; the caller treats an error result as "server
+ * down, proceed without it". The caller owns the timeout (default
+ * 60s) so a hung server cannot hang the turn. No secret is ever in
+ * the error string.
+ */
+export async function listSequentialThinkingMcpTools(options?: {
+  entryPoint?: string | null;
+  timeoutMs?: number;
+}): Promise<SequentialThinkingMcpListResult> {
+  const entry = options?.entryPoint ?? sequentialThinkingMcpEntryPoint();
+  if (!entry || !fs.existsSync(entry)) {
+    return { tools: [], error: `Sequential Thinking MCP entry point is missing: ${entry ?? '(unresolved)'}` };
+  }
+  const timeoutMs = options?.timeoutMs ?? 60_000;
+  try {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    const transport = new StdioClientTransport({
+      command: 'node',
+      args: [entry],
+      stderr: 'ignore',
+    });
+    const client = new Client({ name: 'mcp-sequential-thinking-list', version: '1.0.0' }, { capabilities: {} });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Sequential Thinking MCP tools/list timed out')), timeoutMs);
+      });
+      const listed = await Promise.race([
+        (async () => {
+          await client.connect(transport);
+          return await client.listTools();
+        })(),
+        timeout,
+      ]);
+      return { tools: listed.tools.map((t) => t.name) };
+    } finally {
+      if (timer) clearTimeout(timer);
+      try { await client.close(); } catch { /* already down — fine */ }
+    }
+  } catch (e) {
+    return { tools: [], error: `Sequential Thinking MCP list failed: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Turn gate — the single decision the MCP client calls per turn
+// ---------------------------------------------------------------------------
+
+export type SequentialThinkingMcpAvailability = 'ok' | 'signed-out' | 'disabled';
+
+export interface SequentialThinkingMcpTurnGate {
+  available: boolean;
+  reason: SequentialThinkingMcpAvailability;
+  /** mcp_sequential_thinking_* tool names when available, otherwise []. */
+  tools: string[];
+}
+
+export interface SequentialThinkingMcpTurnContext {
+  /** True when the turn has a verified signed-in Google identity.
+   * The client derives this from getGoogleIdentity() for the turn's
+   * pairing — a signed-out visitor is never signed in. */
+  signedIn: boolean;
+  /** Verified Firebase uid, for the per-user enabled toggle. Null for
+   * a signed-in user with no uid on record (falls back to env/default). */
+  uid?: string | null;
+}
+
+export interface SequentialThinkingMcpTurnGateDeps {
+  /** Override for tests: the enabled flag without touching config/env. */
+  enabledOverride?: boolean;
+}
+
+/**
+ * Decide whether this turn gets the Sequential Thinking tool, in
+ * order: signed in? → enabled for this user? Any "no" yields zero
+ * tools and a reason — the server stays down and the turn proceeds
+ * without it. Never throws (an enabled-check failure falls back to
+ * the def default, true — hiding a read-only server on a transient
+ * config blip would be the F11 failure mode), never touches the
+ * network, never needs a credential. A signed-out visitor gets no MCP
+ * tools at all (per the task's scoping rule); a signed-in non-owner
+ * DOES get this read-only tool (ownerOnly is false — unlike the
+ * GitHub/Supabase servers).
+ */
+export async function getSequentialThinkingMcpToolsForTurn(
+  ctx: SequentialThinkingMcpTurnContext,
+  deps?: SequentialThinkingMcpTurnGateDeps,
+): Promise<SequentialThinkingMcpTurnGate> {
+  const none = (reason: SequentialThinkingMcpAvailability): SequentialThinkingMcpTurnGate => ({
+    available: false,
+    reason,
+    tools: [],
+  });
+  if (!ctx.signedIn) return none('signed-out');
+  let enabled: boolean;
+  if (deps?.enabledOverride !== undefined) {
+    enabled = deps.enabledOverride;
+  } else {
+    try {
+      enabled = await isMcpServerEnabledForUser(ctx.uid ?? null, sequentialThinkingDef);
+    } catch {
+      enabled = sequentialThinkingDef.defaultEnabled;
+    }
+  }
+  if (!enabled) return none('disabled');
+  return { available: true, reason: 'ok', tools: sequentialThinkingMcpToolNames() };
+}
