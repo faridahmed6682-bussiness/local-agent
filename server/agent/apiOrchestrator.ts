@@ -7757,7 +7757,11 @@ function checkpointedGoogleSub(cp: PersistedTurnRecord | null | undefined): stri
  *    only from the verified token, never from the body/query. A
  *    verification failure (stale/expired token — it may have expired
  *    between send and verify) falls through to the pairing slot; the
- *    turn is NOT failed on a stale token.
+ *    turn is NOT failed on a stale token. On a successful verify the
+ *    pairing-slot uid is ALSO read (Fix 6, 2026-12-06) and compared:
+ *    a mismatch is logged loudly and the token uid still wins; a
+ *    slot-read failure is logged and the token uid still wins — a
+ *    verified token is never blocked on the slot.
  * 2. Otherwise, when `req.googleSub` is present — the server-trusted
  *    uid runJobTurn passes from the job record (written at queue time
  *    from a verified token, never client-supplied), or the uid
@@ -7802,7 +7806,30 @@ export async function resolveTurnGoogleSub(req: {
   if (req.idToken) {
     try {
       const profile = await verifyFirebaseIdToken(req.idToken);
-      return profile.uid;
+      const tokenUid = profile.uid;
+      // Fix 6 (2026-12-06): token/slot mismatch detection. A verified
+      // token is authoritative, but a token uid that differs from the
+      // pairing-slot uid means the slot is stale (e.g. the user
+      // re-signed-in under a new pairing) — log loudly instead of
+      // silently running as the slot uid. This extra slot read happens
+      // ONLY on the token-verified path; the token-less path below is
+      // unchanged. No identifier is ever logged (googleSignIn.ts
+      // revalidate convention).
+      if (req.pairingId != null) {
+        try {
+          const slotUid = (await getGoogleIdentity(req.pairingId))?.uid ?? null;
+          if (slotUid !== null && slotUid !== tokenUid) {
+            console.warn('[turn-identity] Verified token uid differs from pairing-slot uid — preferring the verified token uid.');
+          }
+        } catch {
+          // The verified token is authoritative: a slot-read failure
+          // (including a coded GOOGLE_IDENTITY_READ_FAILED) must never
+          // block it or surface as an error here — the turn already
+          // has a verified identity. Log and keep the token uid.
+          console.warn('[turn-identity] Pairing-slot identity read failed after token verification; preferring the verified token uid.');
+        }
+      }
+      return tokenUid;
     } catch {
       // Stale/expired/invalid token — fall through to the pairing
       // slot. The token value is never logged.

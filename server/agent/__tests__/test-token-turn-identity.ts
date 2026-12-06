@@ -17,6 +17,10 @@
 //     (mock verifyFirebaseIdToken);
 //   - the verified token wins on conflict with the pairing-slot
 //     identity AND with the server-trusted job googleSub;
+//   - a verified token uid that differs from the pairing-slot uid is
+//     logged loudly and the token uid still wins; matching uids log
+//     nothing; a slot-read failure after a verified token never
+//     blocks the token (Fix 6);
 //   - a stale/invalid token falls through (turn not failed) to the job
 //     googleSub, then the pairing slot, then null;
 //   - a coded identity-read failure is rethrown honestly, never null;
@@ -82,6 +86,28 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
     await fn();
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+// Minimal log capture (Fix 6): captures console.warn/error emitted
+// during one call, restores both afterwards. Follows the file's
+// existing console override pattern (client tests below).
+async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
+  const logs: string[] = [];
+  const origWarn = console.warn;
+  const origError = console.error;
+  console.warn = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
+  console.error = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  };
+  try {
+    const result = await fn();
+    return { result, logs };
+  } finally {
+    console.warn = origWarn;
+    console.error = origError;
   }
 }
 
@@ -232,6 +258,47 @@ async function main(): Promise<void> {
       setupSlotIdentity(UID_B);
       const resolved = await resolveTurnGoogleSub({ pairingId: PAIRING_A, idToken: 'good-token', googleSub: UID_A });
       assert.equal(resolved, UID_C, 'the job googleSub must not win over a verified token');
+    });
+
+    // --- Fix 6: token/slot mismatch is logged loudly, token still wins --
+    await check('token: token uid != slot uid returns the token uid AND logs the mismatch', async () => {
+      setupSlotIdentity(UID_B);
+      const { result, logs } = await captureLogs(() =>
+        resolveTurnGoogleSub({ pairingId: PAIRING_A, idToken: 'good-token' }));
+      assert.equal(result, UID_C, 'the verified token uid wins on mismatch');
+      const mismatch = logs.filter((l) => l.includes('differs from pairing-slot uid'));
+      assert.equal(mismatch.length, 1, `exactly one mismatch log expected, got: ${JSON.stringify(logs)}`);
+      assert.equal(logs.length, 1, `no other log expected, got: ${JSON.stringify(logs)}`);
+      assert.ok(!mismatch[0].includes(UID_C), 'the mismatch log must name no uid (token)');
+      assert.ok(!mismatch[0].includes(UID_B), 'the mismatch log must name no uid (slot)');
+      assert.ok(!mismatch[0].includes(PAIRING_A), 'the mismatch log must name no pairing id');
+    });
+
+    await check('token: token uid == slot uid returns the uid with no mismatch log', async () => {
+      setupSlotIdentity(UID_C);
+      const { result, logs } = await captureLogs(() =>
+        resolveTurnGoogleSub({ pairingId: PAIRING_A, idToken: 'good-token' }));
+      assert.equal(result, UID_C);
+      assert.ok(
+        !logs.some((l) => l.includes('differs from pairing-slot uid')),
+        `no mismatch log expected, got: ${JSON.stringify(logs)}`,
+      );
+      assert.equal(logs.length, 0, `no log at all expected on matching uids, got: ${JSON.stringify(logs)}`);
+    });
+
+    await check('token: slot-read failure after a verified token never blocks the token', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(identityDocPath(PAIRING_A), validIdentity());
+      fake.state.failGetTimes = 10;
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      const { result, logs } = await captureLogs(() =>
+        resolveTurnGoogleSub({ pairingId: PAIRING_A, idToken: 'good-token' }));
+      assert.equal(result, UID_C, 'the verified token uid wins even when the slot read fails');
+      assert.ok(
+        logs.some((l) => l.includes('Pairing-slot identity read failed after token verification')),
+        `the slot-read failure must be logged, got: ${JSON.stringify(logs)}`,
+      );
+      assert.equal(fake.state.getCalls, 3, 'the slot read still retries exactly 3 times before giving up');
     });
 
     // --- Stale/invalid token falls through; the turn is NOT failed -------
