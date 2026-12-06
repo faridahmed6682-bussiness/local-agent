@@ -2479,10 +2479,11 @@ async function startServer() {
   // provider call (~10 s round trip), so a human owner testing keys
   // one by one cannot plausibly exceed ~5/min; 10 is generous for
   // legitimate use and bounds probing to 10 guesses per minute per
-  // pairing/IP. Applies to this route only, checked after the
-  // owner/admin gate — anonymous and non-admin callers still get
-  // their 403 and never consume the budget. Entries are pruned
-  // lazily and the map is bounded by the prune.
+  // pairing/IP. Applies to both oracle routes (/api/secrets/test-key
+  // and /api/secrets/models — one shared budget per pairing/IP),
+  // checked after the owner/admin gate — anonymous and non-admin
+  // callers still get their 403 and never consume the budget. Entries
+  // are pruned lazily and the map is bounded by the prune.
   const testKeyThrottle = new Map<string, { windowStart: number; count: number }>();
   const TEST_KEY_THROTTLE_MAX = 10;
   const TEST_KEY_THROTTLE_WINDOW_MS = 60_000;
@@ -2564,6 +2565,16 @@ async function startServer() {
   app.post('/api/secrets/models', toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Listing provider models with a key belongs to the owner — save the key in the Keys tab instead; saving verifies it.', code: OWNER_PAIRING_REQUIRED_CODE });
+      // Fix 2: same oracle class as test-key (an arbitrary key is sent
+      // to the provider's live /models endpoint and the response
+      // reveals whether it is valid), so the same shared bucket
+      // applies. Throttle AFTER the gate — non-owners still get their
+      // 403 and never consume budget. Same 429 shape as test-key.
+      const throttle = testKeyThrottleCheck(req);
+      if (!throttle.allowed) {
+        res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+        return res.status(429).json({ success: false, error: 'Too many model-list requests — please wait a minute and try again.' });
+      }
       const body = bodyRecord(req);
       const provider = strVal(body.provider, 'openrouter') || 'openrouter';
       const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
