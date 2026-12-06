@@ -883,6 +883,17 @@ await check('VER-L3: compile_applet type-checks .tsx without a tsconfig (--jsx r
     '',
   ].join('\n'), 'utf-8');
   fs.writeFileSync(path.join(sessionDir, 'App.tsx'), "export const App = () => <div>Hi</div>;\n", 'utf-8');
+  // BVF §1 step 4 hard gate (geminiService.ts compile_applet): a React
+  // session (.tsx present) with no package.json fails fast with
+  // reactScaffoldGateMessage('compile') BEFORE any checker runs — so
+  // this fixture must carry a package.json. The point of THIS check is
+  // unchanged: no tsconfig, so tsc gets --jsx react-jsx and must still
+  // type-check the .tsx. Do not remove the package.json to "simplify"
+  // the fixture: without it the gate fires and the test fails.
+  fs.writeFileSync(path.join(sessionDir, 'package.json'), JSON.stringify({
+    name: 'ver-l3', private: true, version: '1.0.0',
+    dependencies: { react: '^19.0.0' },
+  }, null, 2) + '\n', 'utf-8');
   const out = await executeServerTool('compile_applet', {}, () => {}, { sessionId }) as Record<string, unknown>;
   assert.equal(out.success, true, `tsx must compile without a tsconfig, got ${JSON.stringify(out).slice(0, 500)}`);
 });
