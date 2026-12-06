@@ -1148,17 +1148,24 @@ export async function loadSecrets(
   // memory only. A pool READ failure is not "no pool keys": on the turn
   // path it is rethrown (coded KEY_POOL_READ_FAILED, gate message) so
   // the turn fails honestly instead of reporting "no API key" for a
-  // pool that exists; other callers keep the fail-closed `[]`.
+  // pool that exists — but only when NO provider's pool read succeeded
+  // at all (F11: one provider's failure must not kill a turn that has
+  // usable keys on another provider; the gate already proceeds in that
+  // case). Other callers keep the fail-closed `[]`.
+  let firstPoolReadFailure: unknown = null;
+  let anyPoolReadSucceeded = false;
   if (googleSub) {
     for (const provider of ['gemini', 'groq', 'openrouter'] as UserKeyProvider[]) {
-      const poolRows = await readPoolKeysForCall(googleSub, provider).catch((err: unknown) => {
-        if (opts?.failOnPoolReadError && isKeyPoolReadFailed(err)) {
-          const coded = new Error(KEY_POOL_READ_FAILED_MESSAGE);
-          (coded as { code?: string }).code = KEY_POOL_READ_FAILED_CODE;
-          throw coded;
+      let poolRows: Awaited<ReturnType<typeof readPoolKeysForCall>>;
+      try {
+        poolRows = await readPoolKeysForCall(googleSub, provider);
+      } catch (err) {
+        if (isKeyPoolReadFailed(err)) {
+          if (!firstPoolReadFailure) firstPoolReadFailure = err;
         }
-        return [];
-      });
+        continue;
+      }
+      anyPoolReadSucceeded = true;
       for (const row of poolRows) {
         if (all.some((k) => (k.apiKey || '').trim() === row.apiKey)) continue;
         all.push({
@@ -1174,6 +1181,11 @@ export async function loadSecrets(
           googleSub,
         });
       }
+    }
+    if (opts?.failOnPoolReadError && firstPoolReadFailure && !anyPoolReadSucceeded) {
+      const coded = new Error(KEY_POOL_READ_FAILED_MESSAGE);
+      (coded as { code?: string }).code = KEY_POOL_READ_FAILED_CODE;
+      throw coded;
     }
   }
   // R3 MEMORY L5: pruneKeyStates existed with zero callers — disabled /
