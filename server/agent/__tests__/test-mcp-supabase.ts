@@ -1,0 +1,439 @@
+// Supabase MCP server (slice C) tests.
+// Run: npx tsx server/agent/__tests__/test-mcp-supabase.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Covers the contract slice A integrates against:
+//  - the def resolves to a real entry point (node, never npx);
+//  - with NO credentials anywhere the server is DISABLED and boot/turn
+//    are unaffected (the key test — Supabase is optional);
+//  - with stubbed credentials the real server process spawns and lists
+//    its tools over stdio (dummy token only — tools/list needs no
+//    network and no real Supabase account);
+//  - owner-scoping: signed-out / non-owner -> zero mcp_supabase_* tools;
+//  - no credential value appears in any log/error output;
+//  - the stored access token is encrypted at rest (key-pool helpers).
+//
+// No live services: a FakeFirestore stands in for the Admin SDK handle,
+// and the spawned server is the installed local package only.
+
+import assert from 'node:assert';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+
+// Fake Firebase uid (test fixture only — not a real account id).
+const UID = 'firebase-uid-test-00000000000000000002';
+const OTHER_UID = 'firebase-uid-test-00000000000000000003';
+
+// Test-only encryption key (64 hex chars) — not a real secret.
+process.env.KEY_POOL_ENCRYPTION_KEY = 'cc'.repeat(32);
+// Start clean: no env credentials unless a check sets them.
+delete process.env.SUPABASE_ACCESS_TOKEN;
+delete process.env.SUPABASE_PROJECT_REF;
+
+type AnyRecord = Record<string, unknown>;
+
+class FakeSnapshot {
+  constructor(private readonly dataObj: AnyRecord | null) {}
+  get exists(): boolean {
+    return this.dataObj !== null;
+  }
+  data(): AnyRecord | null {
+    return this.dataObj ? JSON.parse(JSON.stringify(this.dataObj)) : null;
+  }
+}
+
+class FakeDocRef {
+  constructor(private readonly store: Map<string, AnyRecord>, private readonly path: string) {}
+  collection(name: string): FakeCollectionRef {
+    return new FakeCollectionRef(this.store, `${this.path}/${name}`);
+  }
+  async get(): Promise<FakeSnapshot> {
+    return new FakeSnapshot(this.store.get(this.path) ?? null);
+  }
+  async set(data: AnyRecord, _options?: { merge?: boolean }): Promise<void> {
+    this.store.set(this.path, JSON.parse(JSON.stringify(data)));
+  }
+}
+
+class FakeCollectionRef {
+  constructor(private readonly store: Map<string, AnyRecord>, private readonly path: string) {}
+  doc(id: string): FakeDocRef {
+    return new FakeDocRef(this.store, `${this.path}/${id}`);
+  }
+}
+
+class FakeFirestore {
+  readonly store = new Map<string, AnyRecord>();
+  collection(name: string): FakeCollectionRef {
+    return new FakeCollectionRef(this.store, name);
+  }
+}
+
+const fakeDb = new FakeFirestore();
+
+const {
+  SUPABASE_MCP_DEF,
+  MCP_SUPABASE_TOOL_PREFIX,
+  resolveSupabaseEntryPoint,
+  supabaseEntryPointExists,
+  readSupabaseMcpConfig,
+  writeSupabaseMcpConfig,
+  readSupabaseEnvConfig,
+  resolveSupabaseConfigForTurn,
+  supabaseMcpState,
+  buildSupabaseSpawn,
+  buildSupabaseSpawnArgs,
+  buildSupabaseSpawnEnv,
+  isSupabaseMcpAllowedForTurn,
+  supabaseToolNamesForTurn,
+  prefixSupabaseToolName,
+  scrubSupabaseSecrets,
+} = await import('../../mcp/servers/supabase.ts');
+
+const { setMcpConfigDbForTests } = await import('../../mcp/configRoutes.ts');
+
+const { encryptSecretString, decryptSecretString } = await import('../userKeyPools.ts');
+
+setMcpConfigDbForTests(fakeDb as never);
+
+// Dummy credentials — fixtures only, never a real token.
+const DUMMY_TOKEN = 'sbp_dummytesttoken1234567890abcdef';
+const DUMMY_REF = 'testref1234567890';
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Minimal JSON-RPC-over-stdio client for the spawned MCP server. */
+async function listToolsViaStdio(
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ names: string[]; stderr: string }> {
+  const child: ChildProcessWithoutNullStreams = spawn(command, args, {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdoutBuf = '';
+  let stderr = '';
+  let nextId = 0;
+  const pending = new Map<number, (msg: AnyRecord) => void>();
+  child.stdout.on('data', (d: Buffer) => {
+    stdoutBuf += d.toString();
+    let idx: number;
+    while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line) as AnyRecord;
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+          pending.get(msg.id)!(msg);
+          pending.delete(msg.id);
+        }
+      } catch {
+        // Non-JSON stdio line — ignore.
+      }
+    }
+  });
+  child.stderr.on('data', (d: Buffer) => {
+    stderr += d.toString();
+  });
+  const send = (method: string, params: AnyRecord): Promise<AnyRecord> =>
+    new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error(`timeout waiting for ${method}`));
+        }
+      }, timeoutMs);
+    });
+  try {
+    const init = await send('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-mcp-supabase', version: '0.0.0' },
+    });
+    assert.ok(
+      (init.result as AnyRecord | undefined)?.serverInfo,
+      'initialize must return serverInfo',
+    );
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const tools = await send('tools/list', {});
+    const list = (tools.result as AnyRecord | undefined)?.tools;
+    assert.ok(Array.isArray(list), 'tools/list must return a tools array');
+    return { names: (list as Array<{ name: string }>).map((t) => t.name), stderr };
+  } finally {
+    child.kill();
+  }
+}
+
+async function main(): Promise<void> {
+  try {
+    await check('def: contract shape (id/name/transport/owner-only/write-capable)', () => {
+      assert.equal(SUPABASE_MCP_DEF.id, 'supabase');
+      assert.equal(SUPABASE_MCP_DEF.name, 'Supabase');
+      assert.equal(SUPABASE_MCP_DEF.transport, 'stdio');
+      assert.equal(SUPABASE_MCP_DEF.command, 'node');
+      assert.equal(SUPABASE_MCP_DEF.packageName, '@supabase/mcp-server-supabase');
+      assert.equal(SUPABASE_MCP_DEF.entry, 'dist/cli.js');
+      assert.deepEqual(SUPABASE_MCP_DEF.env, [
+        { name: 'SUPABASE_ACCESS_TOKEN', credentialField: 'accessToken', required: true },
+      ]);
+      assert.equal(SUPABASE_MCP_DEF.readOnly, false);
+      assert.equal(SUPABASE_MCP_DEF.requiresAuth, 'supabase');
+      assert.equal(SUPABASE_MCP_DEF.defaultEnabled, false);
+      assert.equal(SUPABASE_MCP_DEF.ownerOnly, true);
+      assert.ok(!(SUPABASE_MCP_DEF.args ?? []).join(' ').includes('npx'), 'never npx');
+    });
+
+    await check('def: entry point resolves to a real file, never npx', () => {
+      const entry = resolveSupabaseEntryPoint();
+      assert.ok(entry, 'entry point must resolve');
+      assert.ok(entry!.endsWith('node_modules/@supabase/mcp-server-supabase/dist/cli.js'));
+      assert.equal(supabaseEntryPointExists(), true);
+      assert.equal(SUPABASE_MCP_DEF.command, 'node');
+      // Spawn argv is [entry, ...flags] — the client supplies the entry
+      // itself and appends only the flags (registry slices [1:]).
+      const args = buildSupabaseSpawnArgs({ enabled: true, accessToken: DUMMY_TOKEN, projectRef: DUMMY_REF, source: 'env' });
+      assert.equal(args[0], entry);
+      assert.deepEqual(args.slice(1), ['--project-ref', DUMMY_REF]);
+      assert.ok(!args.join(' ').includes('npx'), 'never npx');
+    });
+
+    await check('no credentials: disabled + not-configured, boot/turn unaffected', async () => {
+      // Nothing in Firestore, nothing in env — the key test.
+      delete process.env.SUPABASE_ACCESS_TOKEN;
+      delete process.env.SUPABASE_PROJECT_REF;
+      assert.equal(await readSupabaseMcpConfig(UID), null);
+      assert.equal(await resolveSupabaseConfigForTurn(UID), null);
+      assert.deepEqual(readSupabaseEnvConfig(), { enabled: false, source: 'none' });
+      const state = supabaseMcpState(null);
+      assert.equal(state.status, 'not-configured');
+      assert.ok(state.reason.includes('not configured'), 'honest reason, no value');
+      assert.equal(buildSupabaseSpawn(null), null);
+      assert.equal(buildSupabaseSpawn({ enabled: true, source: 'none' }), null);
+      // The def itself constructs without throwing and carries no secret.
+      assert.ok(JSON.stringify(SUPABASE_MCP_DEF).length > 0);
+      assert.ok(!JSON.stringify(SUPABASE_MCP_DEF).includes('sbp_'));
+    });
+
+    await check('env defaults: token -> ready; token in env only, never argv', () => {
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      process.env.SUPABASE_PROJECT_REF = DUMMY_REF;
+      try {
+        const envCfg = readSupabaseEnvConfig();
+        assert.equal(envCfg.enabled, true);
+        assert.equal(envCfg.accessToken, DUMMY_TOKEN);
+        assert.equal(envCfg.projectRef, DUMMY_REF);
+        assert.equal(envCfg.source, 'env');
+        assert.equal(supabaseMcpState(envCfg).status, 'ready');
+        const spec = buildSupabaseSpawn(envCfg);
+        assert.ok(spec, 'spawn spec must exist with env credentials');
+        assert.equal(spec!.command, 'node');
+        assert.ok(spec!.args[0]!.endsWith('dist/cli.js'));
+        assert.deepEqual(spec!.args.slice(1), ['--project-ref', DUMMY_REF]);
+        assert.equal(spec!.env.SUPABASE_ACCESS_TOKEN, DUMMY_TOKEN);
+        assert.ok(
+          !spec!.args.join(' ').includes(DUMMY_TOKEN),
+          'token must never appear on argv',
+        );
+        assert.ok(
+          !spec!.args.join(' ').includes('--access-token'),
+          'token flag must not be used (env only)',
+        );
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+        delete process.env.SUPABASE_PROJECT_REF;
+      }
+    });
+
+    await check('env defaults: no project ref -> no --project-ref arg', () => {
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      try {
+        const spec = buildSupabaseSpawn(readSupabaseEnvConfig());
+        assert.ok(spec);
+        assert.deepEqual(spec!.args.slice(1), []);
+        assert.equal(spec!.env.SUPABASE_ACCESS_TOKEN, DUMMY_TOKEN);
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+      }
+    });
+
+    await check('per-user config: write/read round-trips, token encrypted at rest', async () => {
+      await writeSupabaseMcpConfig(UID, {
+        enabled: true,
+        accessToken: DUMMY_TOKEN,
+        projectRef: DUMMY_REF,
+      });
+      const stored = fakeDb.store.get(`nexus_users/${UID}/mcp/supabase`) as AnyRecord | undefined;
+      assert.ok(stored, 'doc lands at nexus_users/{uid}/mcp/supabase');
+      assert.equal(stored!.ownerUid, UID);
+      assert.equal(stored!.serverId, 'supabase');
+      assert.equal(stored!.enabled, true);
+      const rawJson = JSON.stringify(stored);
+      assert.ok(!rawJson.includes(DUMMY_TOKEN), 'plaintext token must never be stored');
+      assert.ok(!rawJson.includes(DUMMY_REF), 'plaintext project ref must never be stored');
+      // Slice E's store: every credential field is one opaque serialized
+      // ciphertext string (encryptSecretString), never a bare object.
+      const creds = stored!.credentials as AnyRecord;
+      assert.ok(creds && typeof creds.accessToken === 'string', 'token stored as encrypted string');
+      assert.ok(creds && typeof creds.projectRef === 'string', 'project ref stored as encrypted string');
+      const parsed = JSON.parse(creds.accessToken as string) as AnyRecord;
+      assert.ok(typeof parsed.iv === 'string' && typeof parsed.tag === 'string' && typeof parsed.data === 'string');
+      const read = await readSupabaseMcpConfig(UID);
+      assert.ok(read);
+      assert.equal(read!.enabled, true);
+      assert.equal(read!.accessToken, DUMMY_TOKEN);
+      assert.equal(read!.projectRef, DUMMY_REF);
+      assert.equal(read!.source, 'user-config');
+      const resolved = await resolveSupabaseConfigForTurn(UID);
+      assert.equal(resolved!.accessToken, DUMMY_TOKEN);
+      assert.equal(supabaseMcpState(resolved).status, 'ready');
+      assert.ok(buildSupabaseSpawn(resolved), 'user config spawns');
+    });
+
+    await check('per-user config: disabled doc beats env defaults', async () => {
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      try {
+        await writeSupabaseMcpConfig(UID, { enabled: false, accessToken: DUMMY_TOKEN });
+        const resolved = await resolveSupabaseConfigForTurn(UID);
+        assert.ok(resolved);
+        assert.equal(resolved!.enabled, false);
+        assert.equal(supabaseMcpState(resolved).status, 'disabled');
+        assert.equal(buildSupabaseSpawn(resolved), null);
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+        // Restore the enabled config for later checks.
+        await writeSupabaseMcpConfig(UID, {
+          enabled: true,
+          accessToken: DUMMY_TOKEN,
+          projectRef: DUMMY_REF,
+        });
+      }
+    });
+
+    await check('per-user config: ownerUid mismatch reads as not-found', async () => {
+      // No doc under the other uid at all.
+      assert.equal(await readSupabaseMcpConfig(OTHER_UID), null);
+      assert.equal(await resolveSupabaseConfigForTurn(OTHER_UID), null);
+      // A doc planted under the other uid but stamped with this uid's
+      // ownerUid is tampered — it must read as not-found, never served.
+      fakeDb.store.set(`nexus_users/${OTHER_UID}/mcp/supabase`, {
+        ownerUid: UID,
+        serverId: 'supabase',
+        schemaVersion: 1,
+        enabled: true,
+        updatedAtMs: Date.now(),
+      });
+      assert.equal(await readSupabaseMcpConfig(OTHER_UID), null);
+      fakeDb.store.delete(`nexus_users/${OTHER_UID}/mcp/supabase`);
+      // The owner's own read still works after the probe.
+      assert.equal((await readSupabaseMcpConfig(UID))?.accessToken, DUMMY_TOKEN);
+    });
+
+    await check('per-user config: invalid token / ref rejected at write', async () => {
+      await assert.rejects(() =>
+        writeSupabaseMcpConfig(UID, { enabled: true, accessToken: 'not-a-supabase-token' }),
+      );
+      await assert.rejects(() =>
+        writeSupabaseMcpConfig(UID, { enabled: true, accessToken: DUMMY_TOKEN, projectRef: 'BAD REF!' }),
+      );
+      await assert.rejects(() => writeSupabaseMcpConfig(null, { enabled: true }));
+    });
+
+    await check('encryption helpers: round-trip, wrong shape -> null', async () => {
+      const enc = await encryptSecretString(DUMMY_TOKEN);
+      assert.equal(typeof enc, 'string');
+      assert.ok(!enc.includes(DUMMY_TOKEN), 'ciphertext must not contain the token');
+      assert.equal(await decryptSecretString(enc), DUMMY_TOKEN);
+      assert.equal(await decryptSecretString('not-json'), null);
+      assert.equal(await decryptSecretString('{"iv":"x","tag":"y","data":"z"}'), null);
+      assert.equal(await decryptSecretString(''), null);
+    });
+
+    await check('owner gating: signed-out / non-owner -> zero tools; admin -> full list', () => {
+      const names = ['mcp_supabase_execute_sql', 'mcp_supabase_list_tables', 'other_tool'];
+      assert.deepEqual(supabaseToolNamesForTurn(names, null), []);
+      assert.deepEqual(supabaseToolNamesForTurn(names, undefined), []);
+      assert.deepEqual(supabaseToolNamesForTurn(names, { email: null }), []);
+      assert.deepEqual(
+        supabaseToolNamesForTurn(names, { email: 'someone@example.com' }),
+        [],
+        'non-owner signed-in user gets none',
+      );
+      assert.equal(isSupabaseMcpAllowedForTurn({ email: 'someone@example.com' }), false);
+      assert.equal(isSupabaseMcpAllowedForTurn({ email: null }), false);
+      // The two centralized admins (googleSignIn.ts ADMIN_EMAILS).
+      for (const admin of ['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com']) {
+        assert.equal(isSupabaseMcpAllowedForTurn({ email: admin }), true);
+        assert.deepEqual(supabaseToolNamesForTurn(names, { email: admin }), [
+          'mcp_supabase_execute_sql',
+          'mcp_supabase_list_tables',
+        ]);
+      }
+      // Pairing-owner gate also allows (isOwnerRequest, server/auth.ts).
+      assert.equal(isSupabaseMcpAllowedForTurn({ email: null, isOwnerRequest: true }), true);
+      assert.equal(isSupabaseMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: false }), false);
+      assert.equal(prefixSupabaseToolName('execute_sql'), `${MCP_SUPABASE_TOOL_PREFIX}execute_sql`);
+    });
+
+    await check('no credential in logs: scrubber removes token, env assignment, sbp_ shape', () => {
+      const dirty = `spawn failed env SUPABASE_ACCESS_TOKEN=${DUMMY_TOKEN} token ${DUMMY_TOKEN} and sbp_abcdef0123456789 rest`;
+      const clean = scrubSupabaseSecrets(dirty, [DUMMY_TOKEN]);
+      assert.ok(!clean.includes(DUMMY_TOKEN), 'token value must not survive scrubbing');
+      assert.ok(!clean.includes('sbp_abcdef0123456789'), 'sbp_ shape must not survive');
+      assert.ok(clean.includes('[redacted]'));
+      assert.ok(clean.includes('spawn failed env'), 'non-secret text preserved');
+      assert.equal(scrubSupabaseSecrets('nothing secret here', [DUMMY_TOKEN]), 'nothing secret here');
+    });
+
+    await check('stubbed credentials: real server spawns and lists tools over stdio', async () => {
+      const spec = buildSupabaseSpawn({
+        enabled: true,
+        accessToken: DUMMY_TOKEN,
+        projectRef: DUMMY_REF,
+        source: 'env',
+      });
+      assert.ok(spec, 'spawn spec must exist for the stubbed config');
+      // Generous timeout: the VM is heavily loaded and cold-starting the
+      // server took ~14s in a scratch probe.
+      const { names, stderr } = await listToolsViaStdio(spec!.command, spec!.args, spec!.env, 90000);
+      assert.ok(names.length > 0, 'server must list tools');
+      assert.ok(names.includes('execute_sql'), 'write-capable execute_sql present');
+      assert.ok(names.includes('list_tables'), 'list_tables present');
+      assert.ok(!stderr.includes(DUMMY_TOKEN), 'server stderr must never contain the token');
+      // The registry prefix is applied by slice A, not the server: the
+      // raw names are unprefixed, the prefixed form gates cleanly.
+      const prefixed = names.map(prefixSupabaseToolName);
+      assert.ok(
+        supabaseToolNamesForTurn(prefixed, { email: 'faridahmed6682@gmail.com' }).length === names.length,
+      );
+      assert.deepEqual(supabaseToolNamesForTurn(prefixed, { email: 'someone@example.com' }), []);
+    });
+  } finally {
+    setMcpConfigDbForTests(null);
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+    delete process.env.SUPABASE_PROJECT_REF;
+  }
+
+  if (failures.length > 0) {
+    console.error(`\ntest-mcp-supabase: ${String(checks - failures.length)}/${String(checks)} checks passed`);
+    for (const f of failures) console.error(`  FAIL: ${f}`);
+    process.exit(1);
+  }
+  console.log(`test-mcp-supabase: ${String(checks)}/${String(checks)} checks passed`);
+}
+
+await main();

@@ -1,0 +1,380 @@
+// Supabase MCP server definition (slice C, 2026-12-06).
+//
+// The Supabase MCP server (@supabase/mcp-server-supabase 0.21.0) gives the
+// agent database tools — list_tables, execute_sql, apply_migration,
+// list_edge_functions, ... — over stdio. It is WRITE-CAPABLE, so it is
+// owner-only and optional: with no credentials anywhere it stays
+// DISABLED and must never break boot or a turn.
+//
+// Verified against the installed package (node_modules — package.json
+// does not list it yet; the integration coordinator adds the dep):
+//   entry point : node_modules/@supabase/mcp-server-supabase/dist/cli.js
+//                 (the package bin `mcp-server-supabase`)
+//   run as     : node <entry> [--project-ref <ref>]
+//                 (NEVER npx — no runtime download)
+//   token via  : env SUPABASE_ACCESS_TOKEN (preferred) or the
+//                --access-token flag (NOT used here: argv is visible in
+//                `ps` and in spawn-error logs, env is not)
+//   other args : --project-ref <ref>, --read-only (default false —
+//                this server is intentionally write-capable),
+//                --api-url, --content-api-url, --features
+//   no token   : prints "Please provide a personal access token (PAT) ..."
+//                and exits 1 — so we never spawn without one.
+//
+// Config sources (in precedence order, owner-only):
+//   1. Per-user Firestore doc nexus_users/{uid}/mcp/supabase — owned
+//      by slice E's config layer (server/mcp/configRoutes.ts): this
+//      module DELEGATES all reads/writes to it (readMcpConfigDoc /
+//      writeMcpConfigDoc / readMcpCredentialsForSpawn) so the doc shape
+//      lives in exactly one place. { ownerUid, serverId: 'supabase',
+//        schemaVersion: 1, enabled,
+//        credentials?: { accessToken: <encrypted string>,
+//                        projectRef: <encrypted string> } }
+//      Credential values are opaque serialized ciphertext
+//      (encryptSecretString — AES-256-GCM with the key-pool key, never
+//      plaintext, never logged). NOTE: the project ref is stored
+//      ENCRYPTED like the token, not plaintext — the landed write path
+//      encrypts every credential field, and the UI (POST /api/mcp/config)
+//      is that path, so a plaintext projectRef written here would be
+//      unreadable there. The token is decrypted only inside the spawn
+//      path (readMcpCredentialsForSpawn).
+//   2. Server env defaults SUPABASE_ACCESS_TOKEN / SUPABASE_PROJECT_REF
+//      (Render env, owner-only use).
+// With neither, the server is DISABLED with state 'not-configured'.
+//
+// Owner gating: mcp_supabase_* tools are registered ONLY when the
+// turn's user is an owner/admin — centralized isAdmin(email) in
+// server/agent/googleSignIn.ts, or isOwnerRequest(req) in server/auth.ts
+// (pairing owner). A signed-out visitor or a non-owner gets zero tools
+// and never another user's Supabase credentials. (Task brief named the
+// gate "server/agent/auth.ts" — that file does not exist; the two real
+// locations are the ones above.)
+//
+// Slice A owns the registry/client/types under server/mcp/; this
+// module owns the Supabase def + its auth wiring + the owner-only
+// turn gate. The def is slice A's canonical McpServerDef
+// (server/mcp/types.ts); the registry adapts it and wires the
+// per-user credential hook (resolveCredentials) to the functions
+// below. The client (server/mcp/client.ts) spawns it per user;
+// a non-owner turn never reaches the spawn path at all.
+//
+// The site's default backend stays Firebase. Supabase here is an
+// additive, optional MCP only; nothing in this file touches Firebase
+// behaviour.
+import fs from 'node:fs';
+import path from 'node:path';
+import { isAdmin } from '../../agent/googleSignIn.ts';
+import {
+  readMcpConfigDoc,
+  readMcpCredentialsForSpawn,
+  writeMcpConfigDoc,
+} from '../configRoutes.ts';
+import { resolveServerEntry } from '../resolveEntry.ts';
+import type { McpServerDef } from '../types.ts';
+
+// ---------------------------------------------------------------------------
+// Def (contract with slice A)
+// ---------------------------------------------------------------------------
+
+export const SUPABASE_MCP_ID = 'supabase';
+
+/** Prefix the registry applies to this server's tools, so a turn's tool
+ * list shows them as mcp_supabase_execute_sql, mcp_supabase_list_tables,
+ * ... — the prefix the owner gate filters on. */
+export const MCP_SUPABASE_TOOL_PREFIX = 'mcp_supabase_';
+
+/** The def, in slice A's canonical shape (server/mcp/types.ts
+ * McpServerDef). The registry (server/mcp/registry.ts) adapts this
+ * def and wires the per-user credential hook: resolveCredentials calls
+ * resolveSupabaseConfigForTurn + buildSupabaseSpawnEnv/Args below, so
+ * the --project-ref flag is appended at spawn time from the resolved
+ * config and the token travels in env only, never on argv. `args` is
+ * empty on purpose: the client resolves the entry point itself via
+ * resolveServerEntry (never npx) and appends the hook's extra args. */
+export const SUPABASE_MCP_DEF: McpServerDef = {
+  id: SUPABASE_MCP_ID,
+  name: 'Supabase',
+  description:
+    'Supabase MCP server: manage Postgres tables, run SQL, apply migrations, manage edge functions and branches for one Supabase project. Write-capable — owner-only.',
+  transport: 'stdio',
+  command: 'node',
+  packageName: '@supabase/mcp-server-supabase',
+  entry: 'dist/cli.js',
+  env: [{ name: 'SUPABASE_ACCESS_TOKEN', credentialField: 'accessToken', required: true }],
+  readOnly: false,
+  requiresAuth: 'supabase',
+  defaultEnabled: false,
+  ownerOnly: true,
+};
+
+/** Resolve the stdio entry point from the installed package. Absolute
+ * path, verified to exist. Null when the package is absent (e.g. a
+ * checkout where the integration dep install has not run yet) — the
+ * caller treats that as "not configured", never as a boot failure. */
+export function resolveSupabaseEntryPoint(): string | null {
+  try {
+    const viaRequire = resolveServerEntry(SUPABASE_MCP_DEF);
+    if (viaRequire) return viaRequire;
+  } catch {
+    // Fall through to the cwd-based check.
+  }
+  const entry = path.resolve(
+    process.cwd(),
+    'node_modules/@supabase/mcp-server-supabase/dist/cli.js',
+  );
+  try {
+    if (fs.existsSync(entry) && fs.statSync(entry).isFile()) return entry;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function supabaseEntryPointExists(): boolean {
+  return resolveSupabaseEntryPoint() !== null;
+}
+
+// ---------------------------------------------------------------------------
+// Config — resolved (decrypted, in-memory only) vs stored (encrypted)
+// ---------------------------------------------------------------------------
+
+/** Resolved config: the decrypted token lives in memory only, for the
+ * single spawn that uses it. Never persisted, never logged. */
+export interface SupabaseMcpConfig {
+  /** False = explicitly disabled by the owner (beats env defaults). */
+  enabled: boolean;
+  /** Decrypted Supabase personal access token (sbp_...). In-memory only. */
+  accessToken?: string;
+  /** Supabase project ref (the short id in the project URL). */
+  projectRef?: string;
+  /** Where the credentials came from — for honest "not configured"
+   * reporting, never for logging a value. */
+  source: 'user-config' | 'env' | 'none';
+}
+
+function cleanUid(uid: string | null | undefined): string | null {
+  const s = (uid || '').trim();
+  return s ? s : null;
+}
+
+/** Read this user's stored Supabase MCP config (decrypted, in-memory
+ * only) via slice E's config layer. Returns null when there is no doc,
+ * the doc belongs to someone else (ownerUid mismatch reads as
+ * not-found, never returned — enforced in configRoutes.ts), the cloud
+ * store is unavailable, or no credential can be decrypted. A stored
+ * token that cannot be decrypted is treated as "no usable credentials"
+ * rather than crashing the turn — the owner must re-add it via the
+ * Keys tab / MCP settings. Never throws. */
+export async function readSupabaseMcpConfig(
+  uid: string | null | undefined,
+): Promise<SupabaseMcpConfig | null> {
+  const clean = cleanUid(uid);
+  if (!clean) return null;
+  const doc = await readMcpConfigDoc(clean, 'supabase').catch(() => null);
+  if (!doc) return null;
+  const creds = await readMcpCredentialsForSpawn(clean, 'supabase').catch(() => null);
+  const token = creds?.accessToken;
+  const projectRef = creds?.projectRef;
+  return {
+    enabled: doc.enabled,
+    ...(token ? { accessToken: token } : {}),
+    ...(projectRef ? { projectRef } : {}),
+    source: 'user-config',
+  };
+}
+
+/** Store this user's Supabase MCP config via slice E's config layer
+ * (the same writer the POST /api/mcp/config route uses, so the doc
+ * shape is identical whichever path saves it). Credential values are
+ * encrypted before they touch Firestore; the plaintext is never
+ * stored. Throws when the cloud store is unavailable — the route turns
+ * that into a 500, never a silent "saved" that did not persist. */
+export async function writeSupabaseMcpConfig(
+  uid: string | null | undefined,
+  input: { enabled: boolean; accessToken?: string; projectRef?: string },
+): Promise<void> {
+  const clean = cleanUid(uid);
+  if (!clean) throw new Error('A signed-in Google account is required to save Supabase MCP config.');
+  const token = (input.accessToken || '').trim();
+  const projectRef = (input.projectRef || '').trim();
+  if (token && !/^sbp_[A-Za-z0-9]+$/.test(token)) {
+    throw new Error('The Supabase access token must start with "sbp_".');
+  }
+  // Same shape as the POST /api/mcp/config route validation.
+  if (projectRef && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(projectRef)) {
+    throw new Error('The Supabase project ref must be lowercase letters, numbers and dashes.');
+  }
+  await writeMcpConfigDoc(clean, 'supabase', {
+    enabled: input.enabled,
+    ...(token || projectRef
+      ? {
+          credentials: {
+            ...(token ? { accessToken: token } : {}),
+            ...(projectRef ? { projectRef } : {}),
+          },
+        }
+      : {}),
+  });
+}
+
+/** Env defaults (Render env, owner-only use). No per-user doc needed. */
+export function readSupabaseEnvConfig(): SupabaseMcpConfig {
+  const token = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
+  const projectRef = (process.env.SUPABASE_PROJECT_REF || '').trim();
+  if (!token) return { enabled: false, source: 'none' };
+  return {
+    enabled: true,
+    accessToken: token,
+    ...(projectRef ? { projectRef } : {}),
+    source: 'env',
+  };
+}
+
+/** Resolve the effective config for one owner's turn: the per-user doc
+ * governs when present (its `enabled: false` beats env defaults);
+ * otherwise the env defaults apply. Returns null when the user has no
+ * usable config at all — the server stays disabled. Never throws. */
+export async function resolveSupabaseConfigForTurn(
+  uid: string | null | undefined,
+): Promise<SupabaseMcpConfig | null> {
+  const userConfig = await readSupabaseMcpConfig(uid);
+  if (userConfig) {
+    if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
+    if (userConfig.accessToken) return userConfig;
+    // Doc exists, enabled, but no credentials: fall through to env.
+    const env = readSupabaseEnvConfig();
+    return env.accessToken ? env : { enabled: true, source: 'none' };
+  }
+  const env = readSupabaseEnvConfig();
+  return env.accessToken ? env : null;
+}
+
+// ---------------------------------------------------------------------------
+// State + spawn — the optional behaviour
+// ---------------------------------------------------------------------------
+
+export type SupabaseMcpStatus = 'ready' | 'disabled' | 'not-configured';
+
+export interface SupabaseMcpState {
+  status: SupabaseMcpStatus;
+  /** Human-readable, value-free reason (safe to show in UI/logs). */
+  reason: string;
+}
+
+/** Honest state for the UI / boot log. Never throws; no credentials in
+ * the reason. */
+export function supabaseMcpState(config: SupabaseMcpConfig | null): SupabaseMcpState {
+  if (!config) {
+    return {
+      status: 'not-configured',
+      reason:
+        'Supabase MCP is not configured: no per-user Supabase credentials and no SUPABASE_ACCESS_TOKEN env var. Add a Supabase personal access token (Keys tab) or set SUPABASE_ACCESS_TOKEN on Render.',
+    };
+  }
+  if (!config.enabled) {
+    return { status: 'disabled', reason: 'Supabase MCP is disabled for this user.' };
+  }
+  if (!config.accessToken) {
+    return {
+      status: 'not-configured',
+      reason:
+        'Supabase MCP is enabled but has no access token. Add a Supabase personal access token (Keys tab) or set SUPABASE_ACCESS_TOKEN on Render.',
+    };
+  }
+  if (!supabaseEntryPointExists()) {
+    return {
+      status: 'not-configured',
+      reason: 'Supabase MCP server package is not installed (node_modules/@supabase/mcp-server-supabase missing).',
+    };
+  }
+  return { status: 'ready', reason: 'Supabase MCP is configured.' };
+}
+
+/** Spawn argv: node <entry> [--project-ref <ref>]. Never npx, never a
+ * runtime download, and never the token on argv. */
+export function buildSupabaseSpawnArgs(config: SupabaseMcpConfig): string[] {
+  const entry = resolveSupabaseEntryPoint();
+  if (!entry) return [];
+  const args = [entry];
+  if (config.projectRef) args.push('--project-ref', config.projectRef);
+  return args;
+}
+
+/** Spawn env: the token travels in the child env only — never on argv
+ * (visible in `ps`), never in a log line. */
+export function buildSupabaseSpawnEnv(config: SupabaseMcpConfig): Record<string, string> {
+  if (!config.accessToken) return {};
+  return { SUPABASE_ACCESS_TOKEN: config.accessToken };
+}
+
+export interface SupabaseSpawnSpec {
+  command: 'node';
+  args: string[];
+  env: Record<string, string>;
+}
+
+/** Full spawn spec, or null when the server must not be spawned (not
+ * configured / disabled / no entry point). A null here is normal — the
+ * server is optional and boot/turns proceed without it. */
+export function buildSupabaseSpawn(config: SupabaseMcpConfig | null): SupabaseSpawnSpec | null {
+  if (!config || !config.enabled || !config.accessToken) return null;
+  const args = buildSupabaseSpawnArgs(config);
+  if (args.length === 0) return null;
+  return { command: 'node', args, env: buildSupabaseSpawnEnv(config) };
+}
+
+// ---------------------------------------------------------------------------
+// Owner gating — write-capable tools, so owner/admin only
+// ---------------------------------------------------------------------------
+
+export interface SupabaseTurnIdentity {
+  /** Verified Google email (from the ID token), or null when signed out. */
+  email?: string | null;
+  /** True when the request passed the centralized pairing-owner gate
+   * (isOwnerRequest, server/auth.ts). */
+  isOwnerRequest?: boolean;
+}
+
+/** True only for an owner/admin turn. Signed-out visitors and non-owner
+ * signed-in users get false — and therefore zero mcp_supabase_* tools
+ * and never another user's Supabase credentials. */
+export function isSupabaseMcpAllowedForTurn(identity: SupabaseTurnIdentity | null | undefined): boolean {
+  if (!identity) return false;
+  if (identity.isOwnerRequest === true) return true;
+  return isAdmin(identity.email);
+}
+
+/** Filter a turn's Supabase tool names through the owner gate: the full
+ * list for an owner/admin, [] for everyone else. Tool names arrive with
+ * the mcp_supabase_ prefix already applied by the registry. */
+export function supabaseToolNamesForTurn(
+  toolNames: readonly string[],
+  identity: SupabaseTurnIdentity | null | undefined,
+): string[] {
+  if (!isSupabaseMcpAllowedForTurn(identity)) return [];
+  return toolNames.filter((n) => n.startsWith(MCP_SUPABASE_TOOL_PREFIX));
+}
+
+/** Prefix one raw server tool name (e.g. execute_sql) for registration. */
+export function prefixSupabaseToolName(rawName: string): string {
+  return `${MCP_SUPABASE_TOOL_PREFIX}${rawName}`;
+}
+
+// ---------------------------------------------------------------------------
+// Secret scrubbing — no credential value in any log/error output
+// ---------------------------------------------------------------------------
+
+/** Remove every known secret value from text before logging it. Also
+ * scrubs `SUPABASE_ACCESS_TOKEN=<value>` assignments and any sbp_*
+ * token-shaped string, so a value that arrived through an unexpected
+ * path still never lands in a log. */
+export function scrubSupabaseSecrets(text: string, secrets: readonly (string | undefined | null)[]): string {
+  let out = text || '';
+  for (const secret of secrets) {
+    const s = (secret || '').trim();
+    if (s.length >= 8) out = out.split(s).join('[redacted]');
+  }
+  out = out.replace(/SUPABASE_ACCESS_TOKEN=\S+/g, 'SUPABASE_ACCESS_TOKEN=[redacted]');
+  out = out.replace(/sbp_[A-Za-z0-9]{16,}/g, '[redacted]');
+  return out;
+}
