@@ -283,9 +283,15 @@ await check('4. handleOrchestratedChat finishes even after initial SSE client cl
   let fetchCallCount = 0;
   let releaseRound2!: () => void;
   const round2Barrier = new Promise<void>((r) => { releaseRound2 = r; });
+  // Resolved by the mocked fetch the moment round 2 starts (see below).
+  // Check 4 waits on this event, not on a wall-clock deadline: see the
+  // wait below for why a deadline on reaching round 2 is a race.
+  let resolveRound2Started!: () => void;
+  const round2Started = new Promise<void>((r) => { resolveRound2Started = r; });
 
   globalThis.fetch = (async () => {
     fetchCallCount++;
+    if (fetchCallCount === 2) resolveRound2Started();
     if (fetchCallCount === 1) {
       const sse = sseToolRound([
         { name: 'read_skill', args: { SkillName: 'frontend-design' } },
@@ -320,12 +326,32 @@ await check('4. handleOrchestratedChat finishes even after initial SSE client cl
       preferOnlyCustomKeys: true,
     }, resA);
 
-    // Wait until round 1 tool write finishes and round 2 enters fetch
-    const deadline = Date.now() + 5000;
-    while (fetchCallCount < 2 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    assert.ok(fetchCallCount >= 2, 'should reach round 2');
+    // Wait until round 1 tool write finishes and round 2 enters fetch.
+    // Event-driven, not a wall-clock deadline: reaching round 2 is pure
+    // local work (turn setup + round-1 read_skill/write_to_file, no
+    // network), but it is arbitrarily slow under load — measured 22.8s
+    // just to reach the FIRST fetch at load avg ~25, and >47s (first
+    // fetch never arrived) at load avg ~86, so the old 5s polling
+    // deadline failed correct code. The 120s timeout below is only a
+    // hang guard, and matches the turn's own per-round abort
+    // (makeTurnAbortSignal 120_000); timer starvation can only delay
+    // it, never fire it early. If the turn settles first (error path),
+    // stop waiting and let `await runPromise` surface the real error.
+    const hangGuard = new Promise<'timeout'>((resolve) => {
+      const timer = setTimeout(() => resolve('timeout'), 120_000);
+      timer.unref();
+    });
+    const turnSettled = runPromise.then(
+      () => 'settled' as const,
+      () => 'settled' as const,
+    );
+    const outcome = await Promise.race([
+      round2Started.then(() => 'started' as const),
+      turnSettled,
+      hangGuard,
+    ]);
+    if (outcome === 'settled') await runPromise; // rethrow the turn's real error
+    assert.ok(outcome === 'started', 'should reach round 2 within 120s');
 
     // Simulate page refresh disconnecting resA BEFORE round 2 returns!
     resA.emit('close');
