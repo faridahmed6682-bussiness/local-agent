@@ -1,0 +1,598 @@
+// MCP server config — per-user enable toggles + credentials.
+//
+// Mounted from server.ts: registerMcpConfigRoutes(app). The client core
+// (slices A–D) reads the effective config through readMcpCredentialsForSpawn
+// / mcpServerEnabledForSpawn at spawn time; this module owns the HTTP
+// surface (GET/POST /api/mcp/config) and the Firestore store.
+//
+//   GET  /api/mcp/config   list the MCP servers with enabled state +
+//                          whether credentials are set — NEVER a
+//                          credential value, only booleans.
+//   POST /api/mcp/config   set enabled + save credentials for one server.
+//
+// Store (mirrors the key-pool shape in server/agent/userKeyPools.ts):
+//
+//   nexus_users/{uid}/mcp/{serverId}
+//     { ownerUid, serverId, schemaVersion: 1, enabled, credentials?,
+//       allowedRepos?, writeEnabled?, updatedAtMs }
+//
+//   credentials is { <field>: <encrypted string> } — each value is one
+//   opaque string from encryptSecretString (AES-256-GCM, same key as the
+//   key pools). Plaintext is never written, never logged, never returned.
+//   allowedRepos (github only) is the repo allow-list for write tools —
+//   a write to a repo outside the list is refused, and with no list at
+//   all every write is refused (default-deny). writeEnabled (supabase
+//   only) lifts the default read-only mode; false/absent means the
+//   server spawns with --read-only.
+//
+// Auth (fail closed, same identity path as the router-keys routes):
+// the acting uid comes ONLY from the verified Google identity for this
+// request's pairing cookie (getGoogleIdentity(resolvePairingId(req))) —
+// never from the request body/query. A caller with no pairing cookie
+// or no stored identity is signed out → 401. Only an owner/admin
+// (isAdmin on the verified email) may read/write the owner-only
+// servers (github, supabase) or write anything at all; a signed-in
+// non-owner GET sees only the read-only servers' enabled state and
+// POST always 403s for them. A non-owner can never read or write
+// another user's config — the Firestore ref is built from the token
+// uid, and every read asserts ownerUid === uid.
+//
+// Env defaults (server-side, owner-only use): SUPABASE_ACCESS_TOKEN /
+// SUPABASE_PROJECT_REF count as configured credentials for supabase
+// when no stored credentials exist; MCP_<SERVER>_ENABLED
+// (MCP_GITHUB_ENABLED, MCP_SUPABASE_ENABLED, MCP_CONTEXT7_ENABLED,
+// MCP_SEQUENTIAL_THINKING_ENABLED) overrides the default enabled state
+// ('1'/'true'/'yes' on, '0'/'false'/'no' off). Unset: read-only servers
+// default on, owner-only servers default off — except supabase, which
+// defaults on when SUPABASE_ACCESS_TOKEN is set (the owner put a token
+// in env, so the server is usable).
+import type { Express, Request, Response } from 'express';
+import type { Firestore } from 'firebase-admin/firestore';
+import { resolvePairingId } from '../auth.ts';
+import { getGoogleIdentity, isAdmin } from '../agent/googleSignIn.ts';
+import { getGitHubConnection } from '../agent/githubAuth.ts';
+import { getFirestoreDb } from '../agent/durableMemory.ts';
+import { encryptSecretString, decryptSecretString } from '../agent/userKeyPools.ts';
+
+// H5 (MCP audit): the helpers below refuse a null uid INSIDE
+// themselves (fail closed at the helper level, not just at the
+// caller). A null uid means "no verified identity" — server-wide env
+// credentials or env defaults must never be served without a user:
+// readMcpCredentialsForSpawn(null, …) returns null even when env
+// vars are set, and mcpServerEnabledForSpawn(null, …) returns false
+// even for a read-only server whose env default is on. The client
+// core (config.ts) adds its own null-uid refusal on top; both layers
+// must hold. (The one exception is the *route* layer, which reads
+// the env default only to *display* the toggle state for a verified
+// signed-in uid — never for a null uid.)
+export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking';
+
+/** UI-facing server catalog entry. Named McpServerUiDef (not
+ * McpServerDef) on purpose: the spawn def is server/mcp/types.ts
+ * McpServerDef — two types with one name in one directory was a
+ * real misread risk, so the UI shape carries its own name. */
+export interface McpServerUiDef {
+  id: McpServerId;
+  name: string;
+  description: string;
+  /** Owner/admin-only: a signed-in non-owner never sees this server. */
+  ownerOnly: boolean;
+  /** Credential fields this server accepts (empty = none). */
+  credentialFields: Array<{ field: string; label: string; input: 'password' | 'text' }>;
+}
+
+export const MCP_SERVERS: readonly McpServerUiDef[] = [
+  {
+    id: 'github',
+    name: 'GitHub',
+    description: 'Read and write repos, issues and pull requests from the agent.',
+    ownerOnly: true,
+    credentialFields: [],
+  },
+  {
+    id: 'supabase',
+    name: 'Supabase',
+    description: 'Query and manage the Supabase project — tables, SQL and auth — from the agent.',
+    ownerOnly: true,
+    credentialFields: [
+      { field: 'accessToken', label: 'Access token', input: 'password' },
+      { field: 'projectRef', label: 'Project ref', input: 'text' },
+    ],
+  },
+  {
+    id: 'context7',
+    name: 'Context7',
+    description: 'Up-to-date library documentation for the coder — no sign-in needed.',
+    ownerOnly: false,
+    credentialFields: [],
+  },
+  {
+    id: 'sequential-thinking',
+    name: 'Sequential Thinking',
+    description: 'Step-by-step reasoning helper for planning and debugging — no sign-in needed.',
+    ownerOnly: false,
+    credentialFields: [],
+  },
+];
+
+export function isMcpServerId(value: unknown): value is McpServerId {
+  return value === 'github' || value === 'supabase' || value === 'context7' || value === 'sequential-thinking';
+}
+
+function mcpServerDef(id: McpServerId): McpServerUiDef {
+  return MCP_SERVERS.find((s) => s.id === id) as McpServerUiDef;
+}
+
+// ---------------------------------------------------------------------------
+// Env defaults
+// ---------------------------------------------------------------------------
+
+function envFlag(name: string): boolean | null {
+  const raw = (process.env[name] || '').trim().toLowerCase();
+  if (raw === '1' || raw === 'true' || raw === 'yes') return true;
+  if (raw === '0' || raw === 'false' || raw === 'no') return false;
+  return null;
+}
+
+function envEnabledName(id: McpServerId): string {
+  return `MCP_${id.replace(/-/g, '_').toUpperCase()}_ENABLED`;
+}
+
+/** Effective default enabled state when the user stored no toggle. */
+export function mcpEnvDefaultEnabled(id: McpServerId): boolean {
+  const flag = envFlag(envEnabledName(id));
+  if (flag !== null) return flag;
+  if (id === 'context7' || id === 'sequential-thinking') return true;
+  if (id === 'supabase') return Boolean((process.env.SUPABASE_ACCESS_TOKEN || '').trim());
+  return false;
+}
+
+/** Credentials supplied by env vars (owner-only use). Supabase only:
+ * GitHub authenticates through the connected GitHub account (OAuth),
+ * never through an env token here. */
+export function mcpEnvCredentials(id: McpServerId): Record<string, string> {
+  if (id !== 'supabase') return {};
+  const out: Record<string, string> = {};
+  const token = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
+  const ref = (process.env.SUPABASE_PROJECT_REF || '').trim();
+  if (token) out.accessToken = token;
+  if (ref) out.projectRef = ref;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Firestore store (test override mirrors userKeyPools.ts)
+// ---------------------------------------------------------------------------
+
+export interface McpConfigDoc {
+  ownerUid: string;
+  serverId: McpServerId;
+  schemaVersion: 1;
+  enabled: boolean;
+  /** { <field>: <encrypted string> } — opaque ciphertext, never plaintext. */
+  credentials?: Record<string, string>;
+  /** GitHub only: repos (`owner/repo`) write tools may touch. Absent
+   * = no repo is allowed (default-deny for writes). */
+  allowedRepos?: string[];
+  /** Supabase only: true lifts the default read-only mode (the server
+   * then spawns WITHOUT --read-only). Absent/false = read-only. */
+  writeEnabled?: boolean;
+  updatedAtMs: number;
+}
+
+/** One `owner/repo` allow-list entry: two non-empty path segments,
+ * no slashes inside a segment, no leading dash (flag injection). */
+export function isGitHubRepoAllowEntry(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)
+    && !value.startsWith('-')
+    && !value.includes('/-');
+}
+
+/** Normalize + validate a caller-supplied repo allow-list: trims,
+ * lower-cases (GitHub repo names are case-insensitive), dedupes,
+ * caps at 50 entries. Throws on the first bad entry — a bad list is
+ * refused outright, never silently trimmed to a smaller allow-list. */
+export function normalizeGitHubAllowedRepos(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error('allowedRepos must be an array of "owner/repo" strings.');
+  if (value.length > 50) throw new Error('allowedRepos holds at most 50 repos.');
+  const out: string[] = [];
+  for (const entry of value) {
+    if (!isGitHubRepoAllowEntry(entry)) {
+      throw new Error(`Bad repo in allowedRepos: ${typeof entry === 'string' ? entry : '(not a string)'}. Use "owner/repo".`);
+    }
+    const clean = (entry as string).trim().toLowerCase();
+    if (!out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
+let dbOverride: Firestore | null | undefined;
+export function setMcpConfigDbForTests(db: Firestore | null): void {
+  dbOverride = db;
+}
+
+function getDb(): Firestore | null {
+  if (dbOverride !== undefined) return dbOverride;
+  return getFirestoreDb();
+}
+
+function mcpDocRef(db: Firestore, uid: string, serverId: McpServerId) {
+  return db
+    .collection('nexus_users').doc(uid)
+    .collection('mcp').doc(serverId);
+}
+
+function isMcpConfigDoc(value: unknown): value is McpConfigDoc {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.ownerUid !== 'string' || !isMcpServerId(v.serverId)) return false;
+  if (typeof v.enabled !== 'boolean') return false;
+  if (v.credentials !== undefined) {
+    if (!v.credentials || typeof v.credentials !== 'object' || Array.isArray(v.credentials)) return false;
+    for (const val of Object.values(v.credentials as Record<string, unknown>)) {
+      if (typeof val !== 'string') return false;
+    }
+  }
+  if (v.allowedRepos !== undefined) {
+    if (!Array.isArray(v.allowedRepos)) return false;
+    for (const entry of v.allowedRepos as unknown[]) {
+      if (!isGitHubRepoAllowEntry(entry)) return false;
+    }
+  }
+  if (v.writeEnabled !== undefined && typeof v.writeEnabled !== 'boolean') return false;
+  return true;
+}
+
+/** Read one server's stored config for this user, or null when absent,
+ * unavailable, or owned by someone else (tampered ownerUid reads as
+ * not-found, never returned). Never throws. */
+export async function readMcpConfigDoc(uid: string | null | undefined, serverId: McpServerId): Promise<McpConfigDoc | null> {
+  return readMcpConfigDocStrict(uid, serverId).catch(() => null);
+}
+
+/** Strict read (M3): same as readMcpConfigDoc, but a Firestore read
+ * FAILURE throws instead of reading as "absent" — the caller must
+ * decide the failure direction deliberately (config.ts fails closed
+ * for owner-only servers, open for read-only ones). Null still means
+ * absent / no store / wrong owner / malformed doc — never an error. */
+export async function readMcpConfigDocStrict(uid: string | null | undefined, serverId: McpServerId): Promise<McpConfigDoc | null> {
+  const clean = (uid || '').trim();
+  if (!clean || !isMcpServerId(serverId)) return null;
+  const db = getDb();
+  if (!db) return null;
+  const snap = await mcpDocRef(db, clean, serverId).get();
+  if (!snap.exists) return null;
+  const data: unknown = snap.data();
+  if (!isMcpConfigDoc(data)) return null;
+  if (data.ownerUid !== clean) return null;
+  return data;
+}
+
+/** Store one server's config for this user. Credential values in
+ * `credentials` are PLAINTEXT here and are encrypted before the write;
+ * the stored doc holds ciphertext only. Merges with the existing doc:
+ * omitted credential fields keep their stored (encrypted) value, an
+ * omitted `enabled` keeps the stored toggle. Throws when the store is
+ * unavailable — the route turns that into a 500, never a silent
+ * "saved" that did not persist. Throws (never silently skips) on an
+ * empty or non-string credential value, a bad allowedRepos entry, or
+ * a non-boolean writeEnabled — a bad save is refused outright. */
+export async function writeMcpConfigDoc(
+  uid: string,
+  serverId: McpServerId,
+  patch: { enabled?: boolean; credentials?: Record<string, string>; allowedRepos?: string[]; writeEnabled?: boolean },
+): Promise<McpConfigDoc> {
+  const clean = (uid || '').trim();
+  if (!clean) throw new Error('A signed-in Google account is required to save MCP settings.');
+  if (!isMcpServerId(serverId)) throw new Error('Unknown MCP server.');
+  if (patch.allowedRepos !== undefined && serverId !== 'github') {
+    throw new Error('allowedRepos applies to the GitHub server only.');
+  }
+  if (patch.writeEnabled !== undefined && serverId !== 'supabase') {
+    throw new Error('writeEnabled applies to the Supabase server only.');
+  }
+  const allowedRepos = patch.allowedRepos !== undefined
+    ? normalizeGitHubAllowedRepos(patch.allowedRepos)
+    : undefined;
+  if (patch.writeEnabled !== undefined && typeof patch.writeEnabled !== 'boolean') {
+    throw new Error('writeEnabled must be a boolean.');
+  }
+  const db = getDb();
+  if (!db) throw new Error('MCP settings storage is not configured.');
+  const existing = await readMcpConfigDoc(clean, serverId);
+  const encrypted: Record<string, string> = { ...(existing?.credentials ?? {}) };
+  for (const [field, value] of Object.entries(patch.credentials ?? {})) {
+    // Low (f): an empty or non-string credential field is an honest
+    // error, never a silent skip — a save that drops a field the
+    // caller meant to set must not report success.
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new Error(`Credential field ${field} must be a non-empty string.`);
+    }
+    encrypted[field] = await encryptSecretString(value);
+  }
+  const doc: McpConfigDoc = {
+    ownerUid: clean,
+    serverId,
+    schemaVersion: 1,
+    enabled: patch.enabled !== undefined ? patch.enabled : existing?.enabled ?? mcpEnvDefaultEnabled(serverId),
+    ...(Object.keys(encrypted).length > 0 ? { credentials: encrypted } : {}),
+    ...(allowedRepos !== undefined ? { allowedRepos } : existing?.allowedRepos !== undefined ? { allowedRepos: existing.allowedRepos } : {}),
+    ...(patch.writeEnabled !== undefined ? { writeEnabled: patch.writeEnabled } : existing?.writeEnabled !== undefined ? { writeEnabled: existing.writeEnabled } : {}),
+    updatedAtMs: Date.now(),
+  };
+  await mcpDocRef(db, clean, serverId).set(doc, { merge: true });
+  return doc;
+}
+
+/** Decrypted credentials for the client core at spawn time ONLY.
+ * Stored credentials win over env credentials; a stored value that
+ * cannot be decrypted is skipped (logged without values). Returns null
+ * when neither source has anything. Never called from a route.
+ * H5: a null uid returns null — env credentials are never served
+ * without a verified identity. */
+export async function readMcpCredentialsForSpawn(
+  uid: string | null | undefined,
+  serverId: McpServerId,
+): Promise<Record<string, string> | null> {
+  const clean = (uid || '').trim();
+  if (!clean) return null;
+  const env = mcpEnvCredentials(serverId);
+  const doc = await readMcpConfigDoc(clean, serverId);
+  const out: Record<string, string> = { ...env };
+  if (doc?.credentials) {
+    for (const [field, serialized] of Object.entries(doc.credentials)) {
+      const value = await decryptSecretString(serialized);
+      if (value === null) {
+        console.error('[mcp-config] A stored MCP credential could not be decrypted — it must be re-entered.');
+        continue;
+      }
+      out[field] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** Effective enabled state for the client core at spawn time: the
+ * owner's stored toggle, else the env default. H5: a signed-out
+ * caller (no uid) gets false — the env default is never served
+ * without a verified identity. (Use isMcpServerEnabledForUser in
+ * config.ts when the failure direction matters: it fails closed for
+ * owner-only servers and open for read-only ones on a config-read
+ * error; this helper reads as "absent" on any read failure.) */
+export async function mcpServerEnabledForSpawn(
+  uid: string | null | undefined,
+  serverId: McpServerId,
+): Promise<boolean> {
+  const clean = (uid || '').trim();
+  if (!clean) return false;
+  const doc = await readMcpConfigDoc(clean, serverId);
+  return doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+}
+
+// ---------------------------------------------------------------------------
+// Public (safe-to-send) view — booleans only, never a credential value.
+// ---------------------------------------------------------------------------
+
+export interface McpServerStatus {
+  id: McpServerId;
+  name: string;
+  description: string;
+  ownerOnly: boolean;
+  enabled: boolean;
+  /** A credential is stored (or supplied by env / connected account). */
+  credentialsSet: boolean;
+  /** An owner-only server that still needs a credential to be usable. */
+  needsCredentials: boolean;
+  /** GitHub only: repos write tools may touch (empty = none allowed). */
+  allowedRepos?: string[];
+  /** Supabase only: true = writes allowed (spawned WITHOUT --read-only). */
+  writeEnabled?: boolean;
+}
+
+async function serverStatus(
+  uid: string | null,
+  serverId: McpServerId,
+  githubConnected: boolean,
+): Promise<McpServerStatus> {
+  const def = mcpServerDef(serverId);
+  const doc = uid ? await readMcpConfigDoc(uid, serverId) : null;
+  const enabled = doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+  let credentialsSet = false;
+  if (serverId === 'supabase') {
+    credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0)
+      || Object.keys(mcpEnvCredentials('supabase')).length > 0;
+  } else if (serverId === 'github') {
+    credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0) || githubConnected;
+  }
+  return {
+    id: def.id,
+    name: def.name,
+    description: def.description,
+    ownerOnly: def.ownerOnly,
+    enabled,
+    credentialsSet,
+    needsCredentials: def.ownerOnly && !credentialsSet,
+    ...(serverId === 'github' ? { allowedRepos: doc?.allowedRepos ?? [] } : {}),
+    ...(serverId === 'supabase' ? { writeEnabled: doc?.writeEnabled ?? false } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+interface ActingIdentity {
+  uid: string;
+  email: string;
+  isOwner: boolean;
+}
+
+/** The verified identity for this request's pairing slot, or null when
+ * signed out. A caller with NO pairing cookie is signed out — unlike
+ * the older googleSubForRequest path, the legacy (null-pairing) slot
+ * is never inherited here, so a cookie-less visitor cannot ride the
+ * last signed-in identity. */
+async function actingIdentity(req: Request): Promise<ActingIdentity | null> {
+  const pairingId = resolvePairingId(req);
+  if (!pairingId) return null;
+  let identity;
+  try {
+    identity = await getGoogleIdentity(pairingId);
+  } catch {
+    return null;
+  }
+  if (!identity) return null;
+  return { uid: identity.uid, email: identity.email, isOwner: isAdmin(identity.email) };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : 'Request failed.';
+}
+
+export function registerMcpConfigRoutes(app: Express): void {
+  app.get('/api/mcp/config', (req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const identity = await actingIdentity(req);
+        if (!identity) {
+          return res.status(401).json({ error: 'Sign in with Google first — MCP settings need a signed-in account.' });
+        }
+        // A signed-in non-owner sees only the read-only servers' enabled
+        // state — no owner-only server, no credential info, no Firestore
+        // read of anyone's config.
+        const visible = identity.isOwner
+          ? MCP_SERVERS
+          : MCP_SERVERS.filter((s) => !s.ownerOnly);
+        let githubConnected = false;
+        if (identity.isOwner) {
+          try {
+            githubConnected = (await getGitHubConnection(resolvePairingId(req))).connected;
+          } catch {
+            githubConnected = false;
+          }
+        }
+        const servers: McpServerStatus[] = [];
+        for (const def of visible) {
+          servers.push(await serverStatus(identity.uid, def.id, githubConnected));
+        }
+        res.json({ servers });
+      } catch (err) {
+        res.status(500).json({ error: errorMessage(err) });
+      }
+    })();
+  });
+
+  app.post('/api/mcp/config', (req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const identity = await actingIdentity(req);
+        if (!identity) {
+          return res.status(401).json({ error: 'Sign in with Google first — MCP settings need a signed-in account.' });
+        }
+        if (!identity.isOwner) {
+          return res.status(403).json({ error: 'MCP settings belong to the owner — sign in with an owner account.' });
+        }
+        // NOTE: no uid is ever read from the body — the config is always
+        // written under the verified token uid above. A `uid` field in
+        // the body, if present, is ignored outright.
+        const body: unknown = req.body ?? {};
+        if (!isRecord(body)) return res.status(400).json({ error: 'Expected a JSON object.' });
+        const serverId = body.serverId;
+        if (!isMcpServerId(serverId)) {
+          return res.status(400).json({ error: 'serverId must be one of: github, supabase, context7, sequential-thinking.' });
+        }
+        const def = mcpServerDef(serverId);
+        if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+          return res.status(400).json({ error: 'enabled must be a boolean.' });
+        }
+        // H3 write controls: the GitHub repo allow-list and the
+        // Supabase write-enable flag. Each belongs to one server only
+        // and is validated the same way the store validates it — a
+        // bad value 400s, never silently drops.
+        let allowedRepos: string[] | undefined;
+        if (body.allowedRepos !== undefined) {
+          if (serverId !== 'github') {
+            return res.status(400).json({ error: 'allowedRepos applies to the GitHub server only.' });
+          }
+          try {
+            allowedRepos = normalizeGitHubAllowedRepos(body.allowedRepos);
+          } catch (err) {
+            return res.status(400).json({ error: errorMessage(err) });
+          }
+        }
+        let writeEnabled: boolean | undefined;
+        if (body.writeEnabled !== undefined) {
+          if (serverId !== 'supabase') {
+            return res.status(400).json({ error: 'writeEnabled applies to the Supabase server only.' });
+          }
+          if (typeof body.writeEnabled !== 'boolean') {
+            return res.status(400).json({ error: 'writeEnabled must be a boolean.' });
+          }
+          writeEnabled = body.writeEnabled;
+        }
+        let credentials: Record<string, string> | undefined;
+        if (body.credentials !== undefined) {
+          if (def.credentialFields.length === 0) {
+            if (serverId === 'github') {
+              return res.status(400).json({ error: 'GitHub uses the connected GitHub account — connect it with GitHub OAuth; no token is stored here.' });
+            }
+            return res.status(400).json({ error: 'This server needs no credentials.' });
+          }
+          if (!isRecord(body.credentials)) {
+            return res.status(400).json({ error: 'credentials must be an object of field names to values.' });
+          }
+          const allowed = new Set(def.credentialFields.map((f) => f.field));
+          credentials = {};
+          for (const [field, value] of Object.entries(body.credentials)) {
+            if (!allowed.has(field)) {
+              return res.status(400).json({ error: `Unknown credential field: ${field}.` });
+            }
+            if (typeof value !== 'string' || !value.trim()) {
+              return res.status(400).json({ error: `Credential field ${field} must be a non-empty string.` });
+            }
+            if (value.length > 512) {
+              return res.status(400).json({ error: `Credential field ${field} is too long.` });
+            }
+            if (field === 'projectRef' && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(value.trim())) {
+              return res.status(400).json({ error: 'Project ref must be lowercase letters, numbers and dashes.' });
+            }
+            credentials[field] = value.trim();
+          }
+          if (Object.keys(credentials).length === 0) {
+            return res.status(400).json({ error: 'No credentials were provided.' });
+          }
+        }
+        if (body.enabled === undefined && credentials === undefined && allowedRepos === undefined && writeEnabled === undefined) {
+          return res.status(400).json({ error: 'Nothing to save — pass enabled and/or credentials.' });
+        }
+        const db = getDb();
+        if (!db) {
+          return res.status(500).json({ error: 'MCP settings storage is not configured.' });
+        }
+        await writeMcpConfigDoc(identity.uid, serverId, {
+          ...(body.enabled !== undefined ? { enabled: body.enabled as boolean } : {}),
+          ...(credentials ? { credentials } : {}),
+          ...(allowedRepos !== undefined ? { allowedRepos } : {}),
+          ...(writeEnabled !== undefined ? { writeEnabled } : {}),
+        });
+        let githubConnected = false;
+        if (serverId === 'github') {
+          try {
+            githubConnected = (await getGitHubConnection(resolvePairingId(req))).connected;
+          } catch {
+            githubConnected = false;
+          }
+        }
+        const status = await serverStatus(identity.uid, serverId, githubConnected);
+        res.json({ success: true, server: status });
+      } catch (err) {
+        res.status(500).json({ error: errorMessage(err) });
+      }
+    })();
+  });
+}

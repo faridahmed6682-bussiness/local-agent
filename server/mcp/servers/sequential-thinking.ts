@@ -199,8 +199,9 @@ export interface SequentialThinkingMcpTurnContext {
    * The client derives this from getGoogleIdentity() for the turn's
    * pairing — a signed-out visitor is never signed in. */
   signedIn: boolean;
-  /** Verified Firebase uid, for the per-user enabled toggle. Null for
-   * a signed-in user with no uid on record (falls back to env/default). */
+  /** Verified Firebase uid, for the per-user enabled toggle. Null
+   * (no verified identity) is disabled (H5) — env defaults are
+   * never served without a uid. */
   uid?: string | null;
 }
 

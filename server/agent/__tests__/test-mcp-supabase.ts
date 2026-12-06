@@ -79,6 +79,8 @@ const {
   writeSupabaseMcpConfig,
   readSupabaseEnvConfig,
   resolveSupabaseConfigForTurn,
+  isSupabaseWriteEnabledForTurn,
+  isSupabaseWriteTool,
   supabaseMcpState,
   buildSupabaseSpawn,
   buildSupabaseSpawnArgs,
@@ -206,10 +208,14 @@ async function main(): Promise<void> {
       assert.equal(SUPABASE_MCP_DEF.command, 'node');
       // Spawn argv is [entry, ...flags] — the client supplies the entry
       // itself and appends only the flags (registry slices [1:]).
+      // H3: --read-only is on by default (readOnly !== false appends
+      // it, so a config built without the field is read-only too).
       const args = buildSupabaseSpawnArgs({ enabled: true, accessToken: DUMMY_TOKEN, projectRef: DUMMY_REF, source: 'env' });
       assert.equal(args[0], entry);
-      assert.deepEqual(args.slice(1), ['--project-ref', DUMMY_REF]);
+      assert.deepEqual(args.slice(1), ['--project-ref', DUMMY_REF, '--read-only']);
       assert.ok(!args.join(' ').includes('npx'), 'never npx');
+      const writableArgs = buildSupabaseSpawnArgs({ enabled: true, accessToken: DUMMY_TOKEN, projectRef: DUMMY_REF, readOnly: false, source: 'env' });
+      assert.deepEqual(writableArgs.slice(1), ['--project-ref', DUMMY_REF], 'writes enabled: no --read-only flag');
     });
 
     await check('no credentials: disabled + not-configured, boot/turn unaffected', async () => {
@@ -218,7 +224,7 @@ async function main(): Promise<void> {
       delete process.env.SUPABASE_PROJECT_REF;
       assert.equal(await readSupabaseMcpConfig(UID), null);
       assert.equal(await resolveSupabaseConfigForTurn(UID), null);
-      assert.deepEqual(readSupabaseEnvConfig(), { enabled: false, source: 'none' });
+      assert.deepEqual(readSupabaseEnvConfig(), { enabled: false, readOnly: true, source: 'none' });
       const state = supabaseMcpState(null);
       assert.equal(state.status, 'not-configured');
       assert.ok(state.reason.includes('not configured'), 'honest reason, no value');
@@ -243,7 +249,7 @@ async function main(): Promise<void> {
         assert.ok(spec, 'spawn spec must exist with env credentials');
         assert.equal(spec!.command, 'node');
         assert.ok(spec!.args[0]!.endsWith('dist/cli.js'));
-        assert.deepEqual(spec!.args.slice(1), ['--project-ref', DUMMY_REF]);
+        assert.deepEqual(spec!.args.slice(1), ['--project-ref', DUMMY_REF, '--read-only']);
         assert.equal(spec!.env.SUPABASE_ACCESS_TOKEN, DUMMY_TOKEN);
         assert.ok(
           !spec!.args.join(' ').includes(DUMMY_TOKEN),
@@ -264,8 +270,63 @@ async function main(): Promise<void> {
       try {
         const spec = buildSupabaseSpawn(readSupabaseEnvConfig());
         assert.ok(spec);
-        assert.deepEqual(spec!.args.slice(1), []);
+        assert.deepEqual(spec!.args.slice(1), ['--read-only']);
         assert.equal(spec!.env.SUPABASE_ACCESS_TOKEN, DUMMY_TOKEN);
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+      }
+    });
+
+    // H3: read-only is the default everywhere a config is resolved —
+    // env, per-user doc, and the write-enable helpers. Writes need
+    // the explicit opt-in (doc writeEnabled or
+    // SUPABASE_MCP_ALLOW_WRITES=1).
+    await check('H3: read-only by default; writes need explicit enable', async () => {
+      // No doc yet: the env path governs. A token alone never
+      // enables writes; only SUPABASE_MCP_ALLOW_WRITES=1 does.
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      try {
+        assert.equal(readSupabaseEnvConfig().readOnly, true);
+        assert.equal(await isSupabaseWriteEnabledForTurn(UID), false, 'a token alone must not enable writes');
+        process.env.SUPABASE_MCP_ALLOW_WRITES = '1';
+        assert.equal(readSupabaseEnvConfig().readOnly, false);
+        assert.equal(await isSupabaseWriteEnabledForTurn(UID), true);
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+        delete process.env.SUPABASE_MCP_ALLOW_WRITES;
+      }
+      // A stored doc with no write opt-in governs over env: even
+      // with ALLOW_WRITES=1, the doc's read-only default wins.
+      await writeSupabaseMcpConfig(UID, {
+        enabled: true,
+        accessToken: DUMMY_TOKEN,
+        projectRef: DUMMY_REF,
+      });
+      process.env.SUPABASE_MCP_ALLOW_WRITES = '1';
+      try {
+        const doc = fakeDb.store.get(`nexus_users/${UID}/mcp/supabase`) as AnyRecord | undefined;
+        assert.ok(doc);
+        assert.equal(doc.writeEnabled, undefined, 'the enabled fixture doc has no write opt-in');
+        const resolved = await resolveSupabaseConfigForTurn(UID);
+        assert.ok(resolved);
+        assert.equal(resolved!.readOnly, true);
+        assert.ok(buildSupabaseSpawnArgs(resolved!).includes('--read-only'));
+        assert.equal(await isSupabaseWriteEnabledForTurn(UID), false, 'a doc without writeEnabled beats the env flag');
+      } finally {
+        delete process.env.SUPABASE_MCP_ALLOW_WRITES;
+      }
+      assert.equal(isSupabaseWriteTool('execute_sql'), true);
+      assert.equal(isSupabaseWriteTool('apply_migration'), true);
+      assert.equal(isSupabaseWriteTool('list_tables'), false);
+    });
+
+    // H5: a null uid resolves to no config at all — env credentials
+    // are never served without a verified identity.
+    await check('H5: null uid resolves to null even with env credentials', async () => {
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      try {
+        assert.equal(await resolveSupabaseConfigForTurn(null), null);
+        assert.equal(await isSupabaseWriteEnabledForTurn(null), false);
       } finally {
         delete process.env.SUPABASE_ACCESS_TOKEN;
       }

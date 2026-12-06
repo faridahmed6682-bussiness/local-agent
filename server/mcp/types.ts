@@ -1,0 +1,143 @@
+// MCP client core — shared types (slice A, feat/mcp-core).
+//
+// The def type below is the contract every server def module
+// (server/mcp/servers/<id>.ts) must satisfy. Sibling slices own the
+// per-server def files; this file owns the shape. Keep it simple:
+// an allow-listed stdio server, fixed command/args (never
+// user-supplied), credentials by field name only (values live in the
+// per-user Firestore config, encrypted — see server/mcp/config.ts).
+
+/** The only MCP servers the agent may ever start. A server id outside
+ * this list is refused everywhere — there is no path from a client
+ * request to a spawned command. */
+export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking';
+
+/** Which account a server's tools act as. 'github-oauth' = the user's
+ * connected GitHub account (githubAuth.ts); 'supabase' = the user's
+ * Supabase access token; 'none' = no account needed. */
+export type McpRequiresAuth = 'github-oauth' | 'supabase' | 'none';
+
+/** One environment variable the server process needs, mapped to a
+ * credential field in the per-user MCP config. `name` is the literal
+ * env var the server reads (e.g. GITHUB_PERSONAL_ACCESS_TOKEN);
+ * `credentialField` is the key under `credentials` in the config doc
+ * (e.g. 'githubToken'). Values are never logged; a `required` var
+ * that cannot be resolved fails the server start honestly. */
+export interface McpEnvSpec {
+  name: string;
+  credentialField: string;
+  required: boolean;
+}
+
+/** Context a per-server credential hook resolves credentials for:
+ * the verified turn identity. `uid` is the Firebase uid (never from
+ * a client body); `pairingId` selects the browser slot (e.g. whose
+ * stored GitHub OAuth token to use). */
+export interface McpCredentialContext {
+  uid: string;
+  pairingId: string | null;
+}
+
+/** What a credential hook returns for one spawn: extra child env
+ * (token values, in memory only — never logged) and extra argv
+ * AFTER the entry point (e.g. --project-ref <ref>; never a token,
+ * argv is visible in `ps`). Null = this user cannot run the server
+ * (not connected / not configured) — the server stays down, honestly. */
+export interface McpSpawnCredentials {
+  env: Record<string, string>;
+  args: string[];
+}
+
+/** Allow-listed definition for one MCP server. The command is always
+ * `node` and the entry point is resolved from node_modules at runtime
+ * (see resolveServerEntry) — never `npx`, never a runtime download:
+ * servers are bundled dependencies installed at build time. `args`
+ * are fixed at def time; no user or model input ever reaches them.
+ *
+ * Credential sourcing: a def EITHER declares `env` specs (resolved
+ * generically from the per-user MCP config doc / process env — see
+ * server/mcp/config.ts) OR a `resolveCredentials` hook (the def
+ * module resolves them itself, e.g. GitHub from the stored OAuth
+ * token, Supabase from its own config reader). A hook, when present,
+ * wins; its null means "not configured for this user". */
+export interface McpServerDef {
+  id: McpServerId;
+  name: string;
+  description: string;
+  /** All four planned servers are stdio. There is no HTTP transport:
+   * the only hosted-MCP option (GitHub's remote server) needs OAuth
+   * the site cannot do, and the Docker image cannot run on Render —
+   * see docs/MCP.md (H4). No http def may be added without an audit. */
+  transport: 'stdio';
+  /** Fixed spawn command — always 'node'. */
+  command: 'node';
+  /** npm package holding the server, e.g. '@modelcontextprotocol/server-github'. */
+  packageName: string;
+  /** Entry file inside the package, e.g. 'dist/index.js'. */
+  entry: string;
+  /** Fixed extra args (e.g. a --read-only flag). Never user-supplied. */
+  args?: string[];
+  /** Env vars the server needs, resolved from per-user config/env. */
+  env?: McpEnvSpec[];
+  /** True when the server only reads (context7, sequential-thinking).
+   * Read-only servers are available to any signed-in user. */
+  readOnly: boolean;
+  requiresAuth: McpRequiresAuth;
+  /** Default when neither per-user config nor MCP_<SERVER>_ENABLED env
+   * says otherwise. */
+  defaultEnabled: boolean;
+  /** True for write-capable servers (github, supabase): owner/admin
+   * only, enforced at registration AND at call time. */
+  ownerOnly: boolean;
+  /** Per-call timeout in ms (default MCP_DEFAULT_CALL_TIMEOUT_MS). */
+  callTimeoutMs?: number;
+  /** Start (spawn + initialize) timeout in ms (default MCP_DEFAULT_START_TIMEOUT_MS). */
+  startTimeoutMs?: number;
+  /** Per-server credential sourcing (github OAuth, supabase config).
+   * Takes precedence over `env` when present. */
+  resolveCredentials?: (ctx: McpCredentialContext) => Promise<McpSpawnCredentials | null>;
+}
+
+/** Default per-call timeout: an MCP tool call that runs longer than
+ * this is reported as a timeout error and the turn continues. */
+export const MCP_DEFAULT_CALL_TIMEOUT_MS = 30_000;
+
+/** Default start timeout: spawn + MCP initialize. */
+export const MCP_DEFAULT_START_TIMEOUT_MS = 30_000;
+
+/** How long a failed server stays down before a new start is
+ * attempted (a dead server must never spin the turn in retries). */
+export const MCP_FAILED_RETRY_AFTER_MS = 60_000;
+
+/** Idle TTL: a (user, server) child process with no list/call for
+ * this long is closed and evicted on the next public entry point
+ * (lazy sweep — no keep-alive timer). Bounds the child-process count
+ * when many users enable servers. */
+export const MCP_IDLE_TTL_MS = 600_000;
+
+/** Per-caller MCP call budget: at most this many tool calls per
+ * (pairing, server) in MCP_CALL_RATE_WINDOW_MS. A burst past the
+ * budget is refused with an honest error, never queued. */
+export const MCP_CALL_RATE_LIMIT = 100;
+export const MCP_CALL_RATE_WINDOW_MS = 600_000;
+
+/** Largest accepted tool-call arguments payload (JSON). Bigger
+ * payloads are refused before any spawn/call — the model cannot push
+ * megabytes through a tool call. */
+export const MCP_MAX_ARGS_JSON_CHARS = 65_536;
+
+/** Lifecycle of one (user, server) pair. 'down' = never started (or
+ * closed); 'starting' = spawn/initialize in flight (single-flight);
+ * 'ready' = connected, tools cached; 'failed' = last start/list/call
+ * failed — no new attempt before retryAfterMs. */
+export type McpServerStatus = 'down' | 'starting' | 'ready' | 'failed';
+
+/** One tool as listed by an MCP server, after validation. The
+ * inputSchema is a JSON-schema object (type 'object'); a tool whose
+ * schema is malformed is skipped at registration, never fatal. */
+export interface McpListedTool {
+  name: string;
+  description?: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+}

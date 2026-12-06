@@ -54,6 +54,8 @@ import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
+import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
+import { getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
@@ -892,6 +894,15 @@ async function startServer() {
       env: process.env.NODE_ENV || 'development',
       timestamp: Date.now(),
     });
+  }));
+
+  // MCP server status (owner-only): per-server lifecycle + last error.
+  // No config or tokens are returned — only server ids, states, and
+  // value-free errors. Reading status starts nothing.
+  app.get('/api/mcp/status', toAsyncHandler(async (req, res) => {
+    if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Owner only.' });
+    const identity = await getGoogleIdentity(resolvePairingId(req)).catch(() => null);
+    res.json({ success: true, servers: getMcpStatusSnapshot(identity?.uid ?? null) });
   }));
 
   // D7: readiness probe (public since the server lock was removed
@@ -4436,6 +4447,7 @@ service cloud.firestore {
   registerMemoryRoutes(app);
   registerPerChatMemoryRoutes(app);
   registerHandoffRoutes(app);
+  registerMcpConfigRoutes(app);
 
   app.get('/api/chats', toAsyncHandler(async (req, res) => { res.json({ chats: await listChats(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.get('/api/chats/:id', toAsyncHandler(async (req, res) => {

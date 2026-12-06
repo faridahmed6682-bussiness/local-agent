@@ -93,13 +93,17 @@ try {
     assert.equal(def.name, 'GitHub');
     assert.equal(def.transport, 'stdio');
     assert.equal(def.command, 'node');
+    assert.equal(def.packageName, '@modelcontextprotocol/server-github');
+    assert.equal(def.entry, 'dist/index.js');
+    assert.deepEqual(def.env, [
+      { name: 'GITHUB_PERSONAL_ACCESS_TOKEN', credentialField: 'githubToken', required: true },
+    ], 'def env names the variable the server reads; the value is built per-user at spawn time');
     assert.equal(def.readOnly, false);
     assert.equal(def.requiresAuth, 'github-oauth');
     assert.equal(def.defaultEnabled, false);
     assert.equal(def.ownerOnly, true);
     assert.ok(typeof def.description === 'string' && def.description.length > 0, 'def needs a description');
-    assert.ok(Array.isArray(def.args) && def.args.length === 1, 'def args must be exactly [entryPoint]');
-    assert.deepEqual(def.env, {}, 'def env must be empty — env is built per-user at spawn time');
+    assert.ok(!def.entry.includes('npx'), 'def must never use npx');
   });
 
   await check('def entry point is the real server-github bin in node_modules (never npx)', () => {
@@ -107,7 +111,7 @@ try {
     assert.ok(entry.endsWith('node_modules/@modelcontextprotocol/server-github/dist/index.js'), `entry point path unexpected: ${entry}`);
     assert.ok(fsSync.existsSync(entry), `entry point does not exist: ${entry}`);
     assert.ok(githubMcp.githubMcpEntryPointExists(), 'githubMcpEntryPointExists() must be true');
-    assert.ok(!githubMcp.GITHUB_MCP_DEF.args[0].includes('npx'), 'def must never use npx');
+    assert.ok(!entry.includes('npx'), 'entry point must never use npx');
     const pkgPath = path.join(path.dirname(entry), '..', 'package.json');
     const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as { name?: string; bin?: Record<string, string> };
     assert.equal(pkg.name, '@modelcontextprotocol/server-github');
@@ -140,6 +144,24 @@ try {
     const env = githubMcp.buildGitHubMcpEnv(TEST_TOKEN);
     assert.deepEqual(env, { GITHUB_PERSONAL_ACCESS_TOKEN: TEST_TOKEN });
     assert.throws(() => githubMcp.buildGitHubMcpEnv(''), /without a token/);
+  });
+
+  // H3: repo allow-list — default-deny. A write to a listed repo is
+  // allowed, anything else (unlisted, unnamed, or create_repository,
+  // which names no existing repo) is refused. Reads are never gated.
+  await check('H3: repo allow-list is default-deny at call time', () => {
+    const allowed = ['owner/repo'];
+    assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', { owner: 'owner', repo: 'repo' }, allowed), true);
+    assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', { owner: 'Owner', repo: 'Repo' }, allowed), true, 'matching is case-insensitive');
+    assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', { owner: 'other', repo: 'repo' }, allowed), false);
+    assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', {}, allowed), false, 'a write with no target repo is refused');
+    assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', { owner: 'owner', repo: 'repo' }, []), false, 'an empty list denies every write');
+    assert.equal(githubMcp.isGitHubWriteAllowed('create_repository', { name: 'new-repo' }, allowed), false, 'create_repository can never be allow-listed');
+    assert.equal(githubMcp.isGitHubWriteAllowed('get_file_contents', { owner: 'anyone', repo: 'anything' }, []), true, 'read tools are never gated');
+    assert.equal(githubMcp.isGitHubWriteTool('push_files'), true);
+    assert.equal(githubMcp.isGitHubWriteTool('search_repositories'), false);
+    assert.deepEqual(githubMcp.parseGitHubAllowedReposEnv('Owner/Repo, other/x, bad entry, owner/repo'), ['owner/repo', 'other/x']);
+    assert.deepEqual(githubMcp.parseGitHubAllowedReposEnv(''), []);
   });
 
   await check('no token: resolver returns null and the gate reports not-connected without crashing', async () => {

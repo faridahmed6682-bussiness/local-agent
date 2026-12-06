@@ -147,9 +147,44 @@ export interface SupabaseMcpConfig {
   accessToken?: string;
   /** Supabase project ref (the short id in the project URL). */
   projectRef?: string;
+  /** H3: true = spawn with --read-only (the default). The upstream
+   * server hides its write tools from tools/list AND refuses write
+   * calls in read-only mode (verified in the installed package
+   * source, dist/chunk-*.cjs: readOnly hides write tools and
+   * execute_sql/create_branch/delete_notebook throw "in read-only
+   * mode"). False only when writes were explicitly enabled (per-user
+   * doc writeEnabled, or SUPABASE_MCP_ALLOW_WRITES=1). Absent also
+   * means read-only — a config built without the field can never
+   * spawn a writable server by accident. */
+  readOnly?: boolean;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
   source: 'user-config' | 'env' | 'none';
+}
+
+/** Write-capable Supabase tools: refused at call time (tools.ts)
+ * while readOnly is true, even if the server ever listed them. */
+export const SUPABASE_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([
+  'execute_sql',
+  'apply_migration',
+  'create_project',
+  'create_branch',
+  'delete_branch',
+  'merge_branch',
+  'reset_branch',
+  'rebase_branch',
+  'create_edge_function',
+  'update_edge_function',
+  'delete_edge_function',
+  'create_edge_function_secret',
+  'delete_notebook',
+  'run_notebook',
+  'create_storage_bucket',
+  'delete_storage_bucket',
+]);
+
+export function isSupabaseWriteTool(toolName: string): boolean {
+  return (SUPABASE_MCP_WRITE_TOOLS as readonly string[]).includes(toolName);
 }
 
 function cleanUid(uid: string | null | undefined): string | null {
@@ -179,6 +214,8 @@ export async function readSupabaseMcpConfig(
     enabled: doc.enabled,
     ...(token ? { accessToken: token } : {}),
     ...(projectRef ? { projectRef } : {}),
+    // H3: writes need an explicit per-user opt-in (doc writeEnabled).
+    readOnly: doc.writeEnabled !== true,
     source: 'user-config',
   };
 }
@@ -217,15 +254,19 @@ export async function writeSupabaseMcpConfig(
   });
 }
 
-/** Env defaults (Render env, owner-only use). No per-user doc needed. */
+/** Env defaults (Render env, owner-only use). No per-user doc needed.
+ * H3: read-only by default — SUPABASE_MCP_ALLOW_WRITES=1 is the only
+ * env path to a writable spawn. */
 export function readSupabaseEnvConfig(): SupabaseMcpConfig {
   const token = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
   const projectRef = (process.env.SUPABASE_PROJECT_REF || '').trim();
-  if (!token) return { enabled: false, source: 'none' };
+  const readOnly = (process.env.SUPABASE_MCP_ALLOW_WRITES || '').trim().toLowerCase() !== '1';
+  if (!token) return { enabled: false, readOnly, source: 'none' };
   return {
     enabled: true,
     accessToken: token,
     ...(projectRef ? { projectRef } : {}),
+    readOnly,
     source: 'env',
   };
 }
@@ -233,20 +274,36 @@ export function readSupabaseEnvConfig(): SupabaseMcpConfig {
 /** Resolve the effective config for one owner's turn: the per-user doc
  * governs when present (its `enabled: false` beats env defaults);
  * otherwise the env defaults apply. Returns null when the user has no
- * usable config at all — the server stays disabled. Never throws. */
+ * usable config at all — the server stays disabled. Never throws.
+ * H5: a null uid returns null — env credentials are never served
+ * without a verified identity. */
 export async function resolveSupabaseConfigForTurn(
   uid: string | null | undefined,
 ): Promise<SupabaseMcpConfig | null> {
+  if (!cleanUid(uid)) return null;
   const userConfig = await readSupabaseMcpConfig(uid);
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
     if (userConfig.accessToken) return userConfig;
     // Doc exists, enabled, but no credentials: fall through to env.
     const env = readSupabaseEnvConfig();
-    return env.accessToken ? env : { enabled: true, source: 'none' };
+    return env.accessToken ? env : { enabled: true, readOnly: userConfig.readOnly, source: 'none' };
   }
   const env = readSupabaseEnvConfig();
   return env.accessToken ? env : null;
+}
+
+/** True when this turn may run Supabase write tools: the resolved
+ * config is not read-only. Default false — writes need the explicit
+ * opt-in (per-user doc writeEnabled or SUPABASE_MCP_ALLOW_WRITES=1).
+ * Never throws; any failure reads as "writes off". */
+export async function isSupabaseWriteEnabledForTurn(uid: string | null | undefined): Promise<boolean> {
+  try {
+    const cfg = await resolveSupabaseConfigForTurn(uid);
+    return cfg !== null && cfg.enabled && cfg.readOnly === false;
+  } catch {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -290,13 +347,18 @@ export function supabaseMcpState(config: SupabaseMcpConfig | null): SupabaseMcpS
   return { status: 'ready', reason: 'Supabase MCP is configured.' };
 }
 
-/** Spawn argv: node <entry> [--project-ref <ref>]. Never npx, never a
- * runtime download, and never the token on argv. */
+/** Spawn argv: node <entry> [--project-ref <ref>] [--read-only].
+ * Never npx, never a runtime download, and never the token on argv.
+ * H3: --read-only is appended unless the resolved config explicitly
+ * says writes are on (readOnly === false). Absent readOnly also
+ * means read-only — a config built without the field can never
+ * spawn a writable server by accident. */
 export function buildSupabaseSpawnArgs(config: SupabaseMcpConfig): string[] {
   const entry = resolveSupabaseEntryPoint();
   if (!entry) return [];
   const args = [entry];
   if (config.projectRef) args.push('--project-ref', config.projectRef);
+  if (config.readOnly !== false) args.push('--read-only');
   return args;
 }
 

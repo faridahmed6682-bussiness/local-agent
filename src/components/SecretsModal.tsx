@@ -17,6 +17,7 @@ import {
 import { ApiProviderId, KeyConfig } from '../types/secrets';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { McpConfigSection } from './McpConfigSection';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import {
   PROVIDER_CATALOG,
@@ -1142,6 +1143,12 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               })
             )}
           </div>
+
+          {/* MCP servers — extra agent tools (GitHub, Supabase, Context7,
+              Sequential Thinking). Lives in the Keys tab because it is
+              per-account credential config under the same Google identity
+              as the key pool — Dashboard settings holds no credentials. */}
+          <McpConfigSection signedIn={signedIn} />
         </div>
 
         {/* Footer */}

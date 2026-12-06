@@ -47,27 +47,12 @@ import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { isOwnerRequest } from '../../auth.ts';
 import { isAdmin } from '../../agent/googleSignIn.ts';
+import { readMcpConfigDoc } from '../configRoutes.ts';
+import type { McpServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
-// Server definition (slice A contract shape; slice A owns the final type)
+// Server definition (slice A's canonical McpServerDef, server/mcp/types.ts)
 // ---------------------------------------------------------------------------
-
-/** Local stand-in for slice A's McpServerDef — same fields as the
- * contract. `env` is empty in the def: the real env is built per-user
- * at spawn time by buildGitHubMcpEnv() and never stored here. */
-export interface McpServerDef {
-  id: string;
-  name: string;
-  description: string;
-  transport: 'stdio';
-  command: string;
-  args: string[];
-  env: Record<string, string>;
-  readOnly: boolean;
-  requiresAuth: 'github-oauth';
-  defaultEnabled: boolean;
-  ownerOnly: boolean;
-}
 
 /** The @modelcontextprotocol/server-github stdio entry point, verified
  * against node_modules: package bin `mcp-server-github` →
@@ -150,13 +135,118 @@ export const GITHUB_MCP_DEF: McpServerDef = {
     'GitHub API via the Model Context Protocol: repositories, issues, pull requests, files and search, running as the connected GitHub account.',
   transport: 'stdio',
   command: 'node',
-  args: [githubMcpEntryPoint()],
-  env: {},
+  packageName: '@modelcontextprotocol/server-github',
+  entry: 'dist/index.js',
+  // The env spec names the variable the server reads; the VALUE is
+  // built per-user at spawn time by buildGitHubMcpEnv() from the
+  // stored OAuth token — never from the MCP config doc, never a
+  // static env PAT. The registry's resolveCredentials hook does that
+  // build; this spec is the contract the client core validates.
+  env: [{ name: 'GITHUB_PERSONAL_ACCESS_TOKEN', credentialField: 'githubToken', required: true }],
   readOnly: false,
   requiresAuth: 'github-oauth',
   defaultEnabled: false,
   ownerOnly: true,
 };
+
+// ---------------------------------------------------------------------------
+// Write surface + repo allow-list (H3)
+//
+// Default-deny: a GitHub write tool may run ONLY against a repo in the
+// allow-list. The list comes from the per-user config doc
+// (nexus_users/{uid}/mcp/github allowedRepos) plus the server env
+// GITHUB_MCP_ALLOWED_REPOS (comma-separated "owner/repo"). With no
+// list at all, EVERY write is refused — reads still work. The
+// allow-list is enforced at CALL time in server/mcp/tools.ts (a
+// registration-time list is never trusted alone).
+// ---------------------------------------------------------------------------
+
+/** Write-capable GitHub tools (server-github 2025.4.8, 26 tools
+ * total). Everything else (get_*, list_*, search_*) only reads. */
+export const GITHUB_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([
+  'add_issue_comment',
+  'create_branch',
+  'create_issue',
+  'create_or_update_file',
+  'create_pull_request',
+  'create_pull_request_review',
+  'create_repository',
+  'fork_repository',
+  'merge_pull_request',
+  'push_files',
+  'update_issue',
+  'update_pull_request_branch',
+]);
+
+/** Write tools that name an existing repo (owner + repo args). */
+export const GITHUB_MCP_WRITE_TOOLS_REQUIRING_REPO: readonly string[] = Object.freeze(
+  GITHUB_MCP_WRITE_TOOLS.filter((t) => t !== 'create_repository'),
+);
+
+export function isGitHubWriteTool(toolName: string): boolean {
+  return (GITHUB_MCP_WRITE_TOOLS as readonly string[]).includes(toolName);
+}
+
+/** Parse the env allow-list: comma-separated "owner/repo", trimmed,
+ * lower-cased (GitHub repo names are case-insensitive), deduped.
+ * Bad entries are dropped (logged by the caller when it matters) —
+ * the env var is operator input, and one bad entry must not kill
+ * the whole list. The per-user doc list is validated strictly at
+ * write time instead (configRoutes.normalizeGitHubAllowedRepos). */
+export function parseGitHubAllowedReposEnv(raw: string | undefined | null): string[] {
+  const out: string[] = [];
+  for (const part of (raw || '').split(',')) {
+    const clean = part.trim().toLowerCase();
+    if (!clean) continue;
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) continue;
+    if (!out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
+/** Effective repo allow-list for one user: per-user doc first, env
+ * second (union — either source can allow a repo). Null uid → []
+ * (never env creds or env lists without a verified identity).
+ * Never throws; any read failure reads as "no repos allowed". */
+export async function resolveGitHubAllowedRepos(uid: string | null | undefined): Promise<string[]> {
+  const clean = (uid || '').trim();
+  if (!clean) return [];
+  const out = parseGitHubAllowedReposEnv(process.env.GITHUB_MCP_ALLOWED_REPOS);
+  try {
+    const doc = await readMcpConfigDoc(clean, 'github');
+    for (const repo of doc?.allowedRepos ?? []) {
+      const lowered = repo.toLowerCase();
+      if (!out.includes(lowered)) out.push(lowered);
+    }
+  } catch {
+    // Doc unreadable → env list only (never fail open to "all").
+  }
+  return out;
+}
+
+/** Pure write decision: is this write tool call allowed against the
+ * allow-list? `args` is the model-supplied tool call (owner/repo
+ * fields, when the tool takes them). Rules:
+ * - a non-write tool is never gated here (returns true);
+ * - create_repository names no existing repo, so it can never be
+ *   allow-listed — always refused (create repos outside the agent);
+ * - a write tool without owner/repo args (or with a non-string
+ *   owner/repo) is refused — an unnamed target is not allow-listed;
+ * - otherwise the lower-cased "owner/repo" must be in the list. */
+export function isGitHubWriteAllowed(
+  toolName: string,
+  args: Record<string, unknown>,
+  allowedRepos: readonly string[],
+): boolean {
+  if (!isGitHubWriteTool(toolName)) return true;
+  if (toolName === 'create_repository') return false;
+  const owner = args.owner;
+  const repo = args.repo;
+  if (typeof owner !== 'string' || typeof repo !== 'string') return false;
+  const target = `${owner.trim().toLowerCase()}/${repo.trim().toLowerCase()}`;
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target)) return false;
+  return (allowedRepos as readonly string[]).includes(target);
+}
 
 // ---------------------------------------------------------------------------
 // Auth — per-user spawn env from the stored GitHub OAuth/PAT token

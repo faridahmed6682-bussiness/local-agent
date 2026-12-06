@@ -403,6 +403,38 @@ function tryDecrypt(enc: EncryptedValue, keys: Buffer[]): string | null {
   return null;
 }
 
+/** Encrypt one credential string for a store that keeps credentials
+ * outside the key pools (MCP config, server/mcp/configRoutes.ts).
+ * Returns ONE opaque serialized string (JSON of {iv, tag, data}) —
+ * never the plaintext, never a bare ciphertext fragment. Uses the
+ * same AES-256-GCM key as the pools (getPrimaryEncryptionKey), so a
+ * key-pool encryption-key rotation covers this store too. The caller
+ * stores the returned string verbatim and never logs it. */
+export async function encryptSecretString(value: string): Promise<string> {
+  const key = await getPrimaryEncryptionKey();
+  return JSON.stringify(encryptValue(key, value));
+}
+
+/** Decrypt a string produced by encryptSecretString. Returns null when
+ * the payload is malformed or no decryption key fits (e.g. the key was
+ * encrypted under a rotated-away key) — the caller treats that as
+ * "not configured" and asks the owner to re-enter the credential,
+ * never as a plaintext fallback. Only the MCP client core calls this,
+ * at spawn time; routes never decrypt. */
+export async function decryptSecretString(serialized: string): Promise<string | null> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(serialized);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const enc = parsed as Record<string, unknown>;
+  if (typeof enc.iv !== 'string' || typeof enc.tag !== 'string' || typeof enc.data !== 'string') return null;
+  const keys = await getDecryptionKeys();
+  return tryDecrypt({ iv: enc.iv, tag: enc.tag, data: enc.data }, keys);
+}
+
 /** Stable per-value id — the same value is the same key in every pool. */
 export function poolKeyIdForValue(value: string): string {
   return `key-${crypto.createHash('sha256').update((value || '').trim()).digest('hex').slice(0, 16)}`;

@@ -237,15 +237,28 @@ await check('scoping: disabled server gives zero tools to a signed-in user', asy
   assert.deepStrictEqual(seq.tools, []);
 });
 
-await check('scoping: default path (no override, no uid, no env) enables read-only servers', async () => {
+await check('scoping: default path (signed-in uid, no override, no env) enables read-only servers', async () => {
   // Firestore disabled above + no MCP_*_ENABLED env + no per-user doc →
   // the def default (true) applies, so a signed-in user gets the tools.
-  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true, uid: null });
+  // H5: the default needs a VERIFIED uid — a null uid (no identity)
+  // is disabled, never defaulted on.
+  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true, uid: 'test-user-uid' });
   assert.strictEqual(ctx7.available, true, 'context7 must default on');
   assert.deepStrictEqual(ctx7.tools, context7McpToolNames());
-  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true, uid: null });
+  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true, uid: 'test-user-uid' });
   assert.strictEqual(seq.available, true, 'sequential-thinking must default on');
   assert.deepStrictEqual(seq.tools, sequentialThinkingMcpToolNames());
+});
+
+await check('scoping: H5 — a signed-in turn with no uid gets no tools', async () => {
+  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true, uid: null });
+  assert.strictEqual(ctx7.available, false);
+  assert.strictEqual(ctx7.reason, 'disabled');
+  assert.deepStrictEqual(ctx7.tools, []);
+  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true, uid: null });
+  assert.strictEqual(seq.available, false);
+  assert.strictEqual(seq.reason, 'disabled');
+  assert.deepStrictEqual(seq.tools, []);
 });
 
 // --- registry membership (soft: sibling slices still landing) --------------

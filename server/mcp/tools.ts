@@ -1,0 +1,459 @@
+// MCP tools in the agent's tool registry — the ONE hook between the
+// MCP client core and the agent loops.
+//
+// Registration: getMcpTools(ctx) returns Gemini FunctionDeclarations
+// for the servers this turn may use, namespaced mcp_<server>_<tool>
+// (e.g. mcp_github_create_issue). The inputSchema is passed through
+// verbatim as parametersJsonSchema — the same shape @google/genai's
+// own mcpToGeminiTool builds — so no JSON-Schema conversion can drop
+// or distort a tool's parameters. The OpenAI-compatible loop gets the
+// same declarations converted by mcpToOpenAITools().
+//
+// Execution: executeMcpTool(name, args, ctx) is called from
+// executeToolWithLiveEvents (the single funnel for model tool calls
+// in both loops) when the name starts with 'mcp_'. It re-checks the
+// owner/enabled gates at CALL time — a registration-time list is
+// never trusted on its own.
+//
+// Owner-scoping (the site is PUBLIC):
+//   - uid comes ONLY from execCtx.googleSub — the verified turn
+//     identity threaded by the orchestrator (apiOrchestrator.ts:7702).
+//     Signed out (no uid) => zero MCP tools, no config, no tokens.
+//   - A turn with NO pairing cookie gets NO MCP tools at all — the
+//     legacy (null-pairing) identity slot is never consulted (C1:
+//     a cookie-less visitor would inherit whoever signed in last).
+//     Mirrors the test-key gate (server.ts). The owner pairs once and
+//     gets a pairing id; the legacy slot is not a valid MCP identity.
+//   - owner = isOwnerPairing(pairingId) (the browser holds an owner
+//     pairing) OR the verified identity's role is 'admin' (centralized
+//     isAdmin() in googleSignIn.ts — role is re-derived from the email
+//     on read, never trusted as stored).
+//   - write-capable servers (ownerOnly: github, supabase) are
+//     owner/admin-only; read-only servers (context7,
+//     sequential-thinking) are available to any signed-in user.
+//   - A failed server never breaks the turn: getMcpTools never
+//     throws and executeMcpTool returns { error } on any failure.
+//
+// getMcpTools / executeMcpTool never throw for a per-server failure;
+// they return [] / { error }. (A programming error — a null ctx — is
+// still refused with an empty/error value, never a crash.)
+import type { FunctionDeclaration } from '@google/genai';
+import { getGoogleIdentity, normalizePairingId, type GoogleIdentity } from '../agent/googleSignIn.ts';
+import { isOwnerPairing } from '../agent/pairingRegistry.ts';
+import { getMcpManager, type McpClientManager, type McpServerSnapshot } from './client.ts';
+import { isMcpServerEnabledForUser } from './config.ts';
+import { getServerDef, listServerDefs } from './registry.ts';
+import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
+import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
+import {
+  MCP_CALL_RATE_LIMIT,
+  MCP_CALL_RATE_WINDOW_MS,
+  MCP_MAX_ARGS_JSON_CHARS,
+  type McpListedTool,
+  type McpServerDef,
+} from './types.ts';
+
+/** The turn context MCP needs: the verified uid + the pairing slot.
+// Mirrors the fields ToolExecutionContext already carries — pass the
+// orchestrator's execCtx straight through. */
+export interface McpTurnContext {
+  googleSub?: string | null;
+  pairingId?: string | null;
+}
+
+/** Test seams. Production call sites pass no deps (defaults below). */
+export interface McpToolsDeps {
+  manager?: McpClientManager;
+  enabledForUser?: (uid: string, def: McpServerDef) => Promise<boolean>;
+  resolveIdentity?: (pairingId: string | null) => Promise<GoogleIdentity | null>;
+  isOwnerPairingFn?: (pairingId: string | null) => boolean;
+  /** H3 test seam: the caller's GitHub repo allow-list. Default:
+   * resolveGitHubAllowedRepos(uid) (per-user doc + env). */
+  githubAllowedRepos?: (uid: string) => Promise<readonly string[]>;
+  /** H3 test seam: whether this turn may run Supabase write tools.
+   * Default: isSupabaseWriteEnabledForTurn(uid). */
+  supabaseWriteEnabled?: (uid: string) => Promise<boolean>;
+}
+
+// ---------------------------------------------------------------------------
+// Per-caller rate limit + audit log (low e)
+//
+// One in-memory sliding window per (pairing, server): at most
+// MCP_CALL_RATE_LIMIT calls in MCP_CALL_RATE_WINDOW_MS. The budget
+// counts ATTEMPTS (including refused ones) so a looping model cannot
+// hammer the gate itself. Every executeMcpTool outcome is also
+// logged once, with the pairing id truncated to its first 8 chars —
+// a full pairing id is bearer-equivalent (whoever holds it rides
+// that browser's identity), so it must never land in a log. Args
+// are never logged (they can carry repo names, queries, file
+// contents). The map is process-lifetime and bounded by the
+// (pairing, server) pairs that actually call; entries are pruned
+// when their window expires.
+// ---------------------------------------------------------------------------
+
+const callTimestamps = new Map<string, number[]>();
+
+function rateLimitKey(pairingId: string, serverId: string): string {
+  return `${pairingId}::${serverId}`;
+}
+
+/** True when this call is within budget (and the attempt is
+ * recorded). False when the caller is over budget. */
+export function checkMcpCallRateLimit(pairingId: string, serverId: string, nowMs = Date.now()): boolean {
+  const key = rateLimitKey(pairingId, serverId);
+  const cutoff = nowMs - MCP_CALL_RATE_WINDOW_MS;
+  const kept = (callTimestamps.get(key) ?? []).filter((t) => t > cutoff);
+  if (kept.length >= MCP_CALL_RATE_LIMIT) {
+    callTimestamps.set(key, kept);
+    return false;
+  }
+  kept.push(nowMs);
+  callTimestamps.set(key, kept);
+  return true;
+}
+
+/** Test-only: drop all rate-limit state. Production never calls it. */
+export function resetMcpCallRateLimitsForTests(): void {
+  callTimestamps.clear();
+}
+
+/** One audit line per MCP tool call outcome: pairing (first 8 chars
+ * only), server, tool, ok/refused. Never args, never values. */
+function logMcpCall(pairingId: string, serverId: string, toolName: string, ok: boolean, note?: string): void {
+  const pairingShort = (pairingId || '').slice(0, 8) || '(none)';
+  console.log(`[mcp-audit] pairing=${pairingShort} server=${serverId} tool=${toolName} ok=${ok}${note ? ` ${note}` : ''}`);
+}
+
+export const MCP_TOOL_PREFIX = 'mcp_';
+
+/** Sanitize one name part for a Gemini/OpenAI function name: only
+ * [A-Za-z0-9_] survive ('sequential-thinking' -> 'sequential_thinking'). */
+export function sanitizeMcpNamePart(part: string): string {
+  return (part || '').replace(/[^A-Za-z0-9_]/g, '_');
+}
+
+/** Client-facing name of one MCP tool: mcp_<server>_<tool>. */
+export function mcpToolName(serverId: string, toolName: string): string {
+  return `${MCP_TOOL_PREFIX}${sanitizeMcpNamePart(serverId)}_${sanitizeMcpNamePart(toolName)}`;
+}
+
+/** Namespaced-name -> (server, tool) map, populated by getMcpTools.
+ * Keyed by namespaced name only (never by user) — the mapping does
+ * not depend on who is asking. */
+const namespacedTools = new Map<string, { serverId: string; toolName: string }>();
+
+function rememberNamespacedTool(namespaced: string, serverId: string, toolName: string): void {
+  namespacedTools.set(namespaced, { serverId, toolName });
+}
+
+/** Parse a client-facing MCP tool name. Fast path: the registration
+ * map; fallback: prefix-match against the known server ids (covers
+ * restarts and tools registered before this process started). */
+export function parseMcpToolName(name: string): { serverId: string; toolName: string } | null {
+  if (typeof name !== 'string' || !name.startsWith(MCP_TOOL_PREFIX)) return null;
+  const remembered = namespacedTools.get(name);
+  if (remembered) return remembered;
+  const rest = name.slice(MCP_TOOL_PREFIX.length);
+  for (const def of listServerDefs()) {
+    const prefix = `${sanitizeMcpNamePart(def.id)}_`;
+    if (rest.startsWith(prefix)) {
+      return { serverId: def.id, toolName: rest.slice(prefix.length) };
+    }
+  }
+  return null;
+}
+
+/** True when the name is an MCP tool call (registered or
+ * prefix-shaped). The executor treats an unparseable mcp_ name as an
+ * honest error, never as a core tool. */
+export function isMcpToolName(name: string): boolean {
+  return parseMcpToolName(name) !== null;
+}
+
+/** Which defs this turn may see: signed-out => none; non-owner =>
+ * read-only servers only; owner/admin => all. Pure function (no I/O)
+ * so the scoping rule is unit-testable on its own. */
+export function visibleServerDefsForTurn(
+  defs: McpServerDef[],
+  opts: { signedIn: boolean; isOwner: boolean },
+): McpServerDef[] {
+  if (!opts.signedIn) return [];
+  if (opts.isOwner) return [...defs];
+  return defs.filter((d) => !d.ownerOnly);
+}
+
+async function resolveTurnIdentity(
+  ctx: McpTurnContext,
+  deps?: McpToolsDeps,
+): Promise<GoogleIdentity | null> {
+  // Never consult the legacy (null-pairing) identity slot: a request
+  // with no pairing cookie must never inherit whoever signed in last
+  // (C1 legacy-slot hole — see the test-key gate, server.ts).
+  const pairingId = turnPairingId(ctx);
+  if (!pairingId) return null;
+  try {
+    if (deps?.resolveIdentity) return await deps.resolveIdentity(pairingId);
+    return await getGoogleIdentity(pairingId);
+  } catch {
+    return null;
+  }
+}
+
+/** The turn's pairing id, or null. A null pairing means the request
+ * carries no pairing cookie — the turn MUST NOT consult the legacy
+ * (null-pairing) identity slot (C1: a cookie-less visitor would
+ * inherit whoever signed in last). MCP tools require a real pairing;
+ * getMcpTools / executeMcpTool refuse a null pairing outright. */
+function turnPairingId(ctx: McpTurnContext): string | null {
+  return normalizePairingId(ctx?.pairingId ?? null);
+}
+
+/** Owner/admin test for this turn: an owner pairing, or a verified
+ * admin identity. Fail-closed: any lookup failure => not owner. A
+ * null pairing is NEVER the owner — the legacy slot is never
+ * consulted (C1). */
+export async function isMcpOwnerTurn(ctx: McpTurnContext, deps?: McpToolsDeps): Promise<boolean> {
+  const pairingId = turnPairingId(ctx);
+  if (!pairingId) return false;
+  try {
+    const ownerPairing = deps?.isOwnerPairingFn
+      ? deps.isOwnerPairingFn(pairingId)
+      : isOwnerPairing(pairingId);
+    if (ownerPairing) return true;
+  } catch {
+    // Fall through to the identity check.
+  }
+  const identity = await resolveTurnIdentity(ctx, deps);
+  return identity?.role === 'admin';
+}
+
+/** One listed MCP tool -> Gemini FunctionDeclaration. inputSchema
+ * passes through as parametersJsonSchema (the @google/genai
+ * mcpToGeminiTool shape); outputSchema, when present, as
+ * responseJsonSchema. */
+export function mcpListedToolToDeclaration(serverId: string, tool: McpListedTool): FunctionDeclaration {
+  const declaration: FunctionDeclaration = {
+    name: mcpToolName(serverId, tool.name),
+    ...(tool.description ? { description: tool.description } : {}),
+    parametersJsonSchema: tool.inputSchema,
+  };
+  if (tool.outputSchema) declaration.responseJsonSchema = tool.outputSchema;
+  return declaration;
+}
+
+/** The MCP tools this turn may call, as Gemini FunctionDeclarations.
+ * Lazy: each server starts on first use inside the manager; a
+ * down/disabled server contributes zero tools and the turn proceeds
+ * without it. Never throws. */
+export async function getMcpTools(
+  ctx: McpTurnContext,
+  deps?: McpToolsDeps,
+): Promise<FunctionDeclaration[]> {
+  try {
+    const uid = (ctx?.googleSub || '').trim();
+    if (!uid) return [];
+    // H1 (MCP audit): a turn with no pairing cookie gets NO MCP tools
+    // — the legacy (null-pairing) identity slot is never consulted, so
+    // a cookie-less visitor cannot inherit the owner's identity and
+    // tokens. Mirrors the test-key gate (server.ts).
+    const pairingId = turnPairingId(ctx);
+    if (!pairingId) return [];
+    const manager = deps?.manager ?? getMcpManager();
+    const isOwner = await isMcpOwnerTurn(ctx, deps);
+    const visible = visibleServerDefsForTurn(manager.listDefs(), { signedIn: true, isOwner });
+    const out: FunctionDeclaration[] = [];
+    const seen = new Set<string>();
+    for (const def of visible) {
+      let enabled: boolean;
+      try {
+        enabled = deps?.enabledForUser
+          ? await deps.enabledForUser(uid, def)
+          : await isMcpServerEnabledForUser(uid, def);
+      } catch {
+        enabled = def.defaultEnabled;
+      }
+      if (!enabled) continue;
+      let tools: McpListedTool[];
+      try {
+        tools = await manager.listTools(def, uid, pairingId);
+      } catch {
+        continue;
+      }
+      for (const tool of tools) {
+        const declaration = mcpListedToolToDeclaration(def.id, tool);
+        const name = declaration.name;
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        rememberNamespacedTool(name, def.id, tool.name);
+        out.push(declaration);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** Convert MCP declarations for the OpenAI-compatible loop: the
+ * parametersJsonSchema passes through as the OpenAI `parameters`
+ * object (no conversion — the schema is already JSON Schema). */
+export function mcpToOpenAITools(declarations: FunctionDeclaration[]): Array<Record<string, unknown>> {
+  return declarations
+    .filter((fn) => fn.name && fn.name.startsWith(MCP_TOOL_PREFIX))
+    .map((fn) => {
+      const params = fn.parametersJsonSchema;
+      const parameters = params && typeof params === 'object' && !Array.isArray(params)
+        ? (params as Record<string, unknown>)
+        : { type: 'object', properties: {} };
+      return {
+        type: 'function',
+        function: {
+          name: fn.name,
+          description: fn.description || '',
+          parameters,
+        },
+      };
+    });
+}
+
+/** Execute one MCP tool call from the agent loop. Re-checks the
+ * owner + enabled gates at call time (registration is never trusted
+ * alone) and returns { content } / { error } like any server tool.
+ * The tool name is model-supplied, so it is parsed — never trusted —
+ * and an unknown name is an honest error, never a core-tool call.
+ *
+ * H3 write gates (call-time, after the owner/enabled checks):
+ * - GitHub write tools run only against a repo in the allow-list
+ *   (per-user doc + GITHUB_MCP_ALLOWED_REPOS env; empty list =
+ *   every write refused). create_repository is always refused — it
+ *   names no existing repo, so it can never be allow-listed.
+ * - Supabase write tools run only when writes are explicitly
+ *   enabled for the turn (per-user doc writeEnabled or
+ *   SUPABASE_MCP_ALLOW_WRITES=1); otherwise the server is in
+ *   read-only mode and the call is refused here as well as by the
+ *   server itself (which hides write tools and throws in
+ *   read-only mode).
+ *
+ * Low (e): args larger than MCP_MAX_ARGS_JSON_CHARS are refused
+ * before any call, and each (pairing, server) has a call budget —
+ * over budget is an honest error, never a queue. Every outcome is
+ * audit-logged once (pairing first 8 chars, server, tool, ok —
+ * never args/values). */
+export async function executeMcpTool(
+  name: string,
+  args: unknown,
+  ctx: McpTurnContext,
+  deps?: McpToolsDeps,
+): Promise<Record<string, unknown>> {
+  const parsed = parseMcpToolName(name);
+  if (!parsed) return { error: `Unknown MCP tool "${name}".` };
+  const uid = (ctx?.googleSub || '').trim();
+  if (!uid) return { error: 'MCP tools need a signed-in user.' };
+  // H1 (MCP audit): no pairing cookie => no MCP call, even when the
+  // caller can name a tool — the legacy identity slot is never
+  // consulted for the owner check or for token resolution.
+  const pairingId = turnPairingId(ctx);
+  if (!pairingId) return { error: 'MCP tools need a signed-in browser session.' };
+  const manager = deps?.manager ?? getMcpManager();
+  const def = manager.getDef(parsed.serverId) ?? getServerDef(parsed.serverId);
+  if (!def) return { error: `Unknown MCP server "${parsed.serverId}".` };
+  if (def.ownerOnly && !(await isMcpOwnerTurn(ctx, deps))) {
+    logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=not-owner');
+    return { error: `MCP server "${def.id}" is owner-only.` };
+  }
+  let enabled: boolean;
+  try {
+    enabled = deps?.enabledForUser
+      ? await deps.enabledForUser(uid, def)
+      : await isMcpServerEnabledForUser(uid, def);
+  } catch {
+    enabled = def.defaultEnabled;
+  }
+  if (!enabled) {
+    logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=disabled');
+    return { error: `MCP server "${def.id}" is disabled for this user.` };
+  }
+  // Resolve the real (unsanitized) tool name: the registration map
+  // first; otherwise match the sanitized remainder against the
+  // server's listed tools (sanitization is lossy: 'a-b' and 'a_b'
+  // collide, so the live list is the authority).
+  let realToolName = parsed.toolName;
+  const remembered = namespacedTools.get(name);
+  if (!remembered) {
+    try {
+      const listed = await manager.listTools(def, uid, pairingId);
+      const match = listed.find((t) => sanitizeMcpNamePart(t.name) === parsed.toolName);
+      if (!match) return { error: `Unknown MCP tool "${name}".` };
+      realToolName = match.name;
+    } catch {
+      return { error: `MCP server "${def.id}" is unavailable.` };
+    }
+  }
+  const toolArgs: Record<string, unknown> =
+    args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  // Low (e): refuse an oversized args payload before any spawn/call.
+  let argsJson = '';
+  try {
+    argsJson = JSON.stringify(toolArgs);
+  } catch {
+    return { error: `MCP tool "${name}" arguments are not serializable.` };
+  }
+  if (argsJson.length > MCP_MAX_ARGS_JSON_CHARS) {
+    logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=args-too-large');
+    return { error: `MCP tool "${name}" arguments are too large (${argsJson.length} chars, max ${MCP_MAX_ARGS_JSON_CHARS}).` };
+  }
+  // Low (e): per-caller budget. Counts attempts, so a looping model
+  // cannot hammer the gate itself.
+  if (!checkMcpCallRateLimit(pairingId, parsed.serverId)) {
+    logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=rate-limited');
+    return { error: `MCP call budget exceeded for server "${def.id}" — try again later.` };
+  }
+  // H3: GitHub write gate — repo allow-list, default-deny.
+  if (parsed.serverId === 'github' && isGitHubWriteTool(realToolName)) {
+    let allowed: readonly string[];
+    try {
+      allowed = deps?.githubAllowedRepos
+        ? await deps.githubAllowedRepos(uid)
+        : await resolveGitHubAllowedRepos(uid);
+    } catch {
+      allowed = [];
+    }
+    if (!isGitHubWriteAllowed(realToolName, toolArgs, allowed)) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=repo-not-allowed');
+      if (realToolName === 'create_repository') {
+        return { error: 'MCP GitHub cannot create repositories — create them outside the agent.' };
+      }
+      return { error: `MCP GitHub write refused: the target repo is not in the allowed repos list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.` };
+    }
+  }
+  // H3: Supabase write gate — read-only by default.
+  if (parsed.serverId === 'supabase' && isSupabaseWriteTool(realToolName)) {
+    let writeEnabled = false;
+    try {
+      writeEnabled = deps?.supabaseWriteEnabled
+        ? await deps.supabaseWriteEnabled(uid)
+        : await isSupabaseWriteEnabledForTurn(uid);
+    } catch {
+      writeEnabled = false;
+    }
+    if (!writeEnabled) {
+      logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=supabase-read-only');
+      return { error: 'Supabase is in read-only mode — enable writes in Keys → MCP Servers (Supabase) or SUPABASE_MCP_ALLOW_WRITES=1 first.' };
+    }
+  }
+  const result = await manager.callTool(def, realToolName, toolArgs, uid, pairingId);
+  logMcpCall(pairingId, parsed.serverId, realToolName, result.ok);
+  if (!result.ok) return { error: result.error ?? `MCP tool "${name}" failed.` };
+  const out: Record<string, unknown> = { content: result.text ?? '' };
+  if (result.structuredContent) out.structuredContent = result.structuredContent;
+  return out;
+}
+
+/** Status snapshot for GET /api/mcp/status (owner-gated in server.ts). */
+export function getMcpStatusSnapshot(uid: string | null | undefined): McpServerSnapshot[] {
+  try {
+    return getMcpManager().statusSnapshot(uid);
+  } catch {
+    return [];
+  }
+}

@@ -1,0 +1,442 @@
+// MCP config routes + store (slice E) — GET/POST /api/mcp/config.
+//
+// Run: npx tsx server/agent/__tests__/test-mcp-config.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// No live services needed: Firestore is an in-memory fake (injected via
+// setMcpConfigDbForTests), identities are data/google-identity-<pairing>.json
+// files in a temp cwd (chdir BEFORE importing — the agent modules resolve
+// data paths at load), encryption uses KEY_POOL_ENCRYPTION_KEY from env,
+// and the routes run on a throwaway express app on an ephemeral port.
+// No real credentials, no network: the GitHub probe returns
+// { connected: false } for a pairing with no stored token and no
+// GITHUB_TOKEN env var, without calling GitHub.
+
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Firestore } from 'firebase-admin/firestore';
+
+const OWNER_PAIRING = 'a1'.repeat(16);
+const USER_PAIRING = 'b2'.repeat(16);
+const OWNER_UID = 'owner-uid-1';
+const USER_UID = 'user-uid-2';
+const SUPABASE_TOKEN = 'sbp_test_token_0123456789abcdef';
+const SUPABASE_REF = 'abcdefghijklmnopqrst';
+
+process.env.SERVER_AUTH_TOKEN = 'test-server-token-for-mcp';
+process.env.KEY_POOL_ENCRYPTION_KEY = 'ab'.repeat(32);
+process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+process.env.AGENT_FIRESTORE_UID = '';
+process.env.GITHUB_TOKEN = '';
+delete process.env.SUPABASE_ACCESS_TOKEN;
+delete process.env.SUPABASE_PROJECT_REF;
+delete process.env.MCP_GITHUB_ENABLED;
+delete process.env.MCP_SUPABASE_ENABLED;
+delete process.env.MCP_CONTEXT7_ENABLED;
+delete process.env.MCP_SEQUENTIAL_THINKING_ENABLED;
+
+const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-mcp-config-'));
+process.chdir(TMP_DIR);
+await fs.mkdir(path.join(TMP_DIR, 'data'), { recursive: true });
+
+// Stored Google identities, one per pairing slot — the route resolves
+// the acting uid from these files (never from the request body).
+await fs.writeFile(
+  path.join(TMP_DIR, 'data', `google-identity-${OWNER_PAIRING}.json`),
+  JSON.stringify({ uid: OWNER_UID, email: 'faridahmed6682@gmail.com', role: 'admin', verifiedAtMs: Date.now() }),
+  { mode: 0o600 },
+);
+await fs.writeFile(
+  path.join(TMP_DIR, 'data', `google-identity-${USER_PAIRING}.json`),
+  JSON.stringify({ uid: USER_UID, email: 'someone@example.com', role: 'user', verifiedAtMs: Date.now() }),
+  { mode: 0o600 },
+);
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory Firestore fake — only the calls configRoutes makes.
+// `failReads` makes every get() throw (M3: a Firestore read failure
+// must be distinguishable from "no config").
+const store = new Map<string, unknown>();
+let failReads = false;
+
+class FakeDoc {
+  constructor(private docPath: string) {}
+  collection(name: string): FakeCollection {
+    return new FakeCollection(`${this.docPath}/${name}`);
+  }
+  async get(): Promise<{ exists: boolean; data: () => unknown }> {
+    if (failReads) throw new Error('fake Firestore read failure');
+    const value = store.get(this.docPath);
+    return { exists: value !== undefined, data: () => value };
+  }
+  async set(data: unknown): Promise<void> {
+    store.set(this.docPath, data);
+  }
+}
+
+class FakeCollection {
+  constructor(private collPath: string) {}
+  doc(id: string): FakeDoc {
+    return new FakeDoc(`${this.collPath}/${id}`);
+  }
+}
+
+const fakeDb = {
+  collection: (name: string): FakeCollection => new FakeCollection(name),
+};
+
+// ---------------------------------------------------------------------------
+// Imports (after chdir + env) + throwaway express app
+// ---------------------------------------------------------------------------
+const expressMod = await import('express');
+const express = expressMod.default;
+const {
+  registerMcpConfigRoutes,
+  setMcpConfigDbForTests,
+  readMcpConfigDoc,
+  readMcpConfigDocStrict,
+  writeMcpConfigDoc,
+  readMcpCredentialsForSpawn,
+  mcpServerEnabledForSpawn,
+} = await import('../../mcp/configRoutes.ts');
+const { decryptSecretString } = await import('../userKeyPools.ts');
+const { isMcpServerEnabledForUser } = await import('../../mcp/config.ts');
+const { getServerDef } = await import('../../mcp/registry.ts');
+
+setMcpConfigDbForTests(fakeDb as unknown as Firestore);
+
+const app = express();
+app.use(express.json());
+registerMcpConfigRoutes(app);
+const server = app.listen(0, '127.0.0.1');
+await new Promise<void>((resolve) => { server.on('listening', resolve); });
+const address = server.address();
+if (!address || typeof address === 'string') throw new Error('test server did not listen');
+const BASE = `http://127.0.0.1:${String(address.port)}`;
+
+async function api(
+  method: 'GET' | 'POST',
+  pairing: string | null,
+  body?: Record<string, unknown>,
+): Promise<{ status: number; json: unknown; text: string }> {
+  const res = await fetch(`${BASE}/api/mcp/config`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(pairing ? { Cookie: `nexus_pair_id=${pairing}` } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  let json: unknown = null;
+  try {
+    json = JSON.parse(text) as unknown;
+  } catch {
+    json = null;
+  }
+  return { status: res.status, json, text };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function serversOf(json: unknown): Array<Record<string, unknown>> {
+  assert.ok(isRecord(json) && Array.isArray(json.servers), 'expected { servers: [...] }');
+  return json.servers as Array<Record<string, unknown>>;
+}
+
+function serverById(json: unknown, id: string): Record<string, unknown> {
+  const found = serversOf(json).find((s) => s.id === id);
+  assert.ok(found, `expected server ${id} in list`);
+  return found as Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Signed-out callers get 401 on both routes.
+// ---------------------------------------------------------------------------
+await check('signed-out: GET 401s, POST 401s', async () => {
+  const get = await api('GET', null);
+  assert.strictEqual(get.status, 401);
+  const post = await api('POST', null, { serverId: 'context7', enabled: true });
+  assert.strictEqual(post.status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Owner GET on a fresh store: all four servers, read-only on by
+//    default, owner-only off, nothing configured.
+// ---------------------------------------------------------------------------
+await check('owner GET fresh: 4 servers, read-only on / owner-only off', async () => {
+  const res = await api('GET', OWNER_PAIRING);
+  assert.strictEqual(res.status, 200);
+  const servers = serversOf(res.json);
+  assert.deepStrictEqual(servers.map((s) => s.id), ['github', 'supabase', 'context7', 'sequential-thinking']);
+  assert.strictEqual(serverById(res.json, 'context7').enabled, true);
+  assert.strictEqual(serverById(res.json, 'sequential-thinking').enabled, true);
+  assert.strictEqual(serverById(res.json, 'github').enabled, false);
+  assert.strictEqual(serverById(res.json, 'supabase').enabled, false);
+  assert.strictEqual(serverById(res.json, 'github').needsCredentials, true);
+  assert.strictEqual(serverById(res.json, 'supabase').needsCredentials, true);
+  assert.strictEqual(serverById(res.json, 'context7').needsCredentials, false);
+  for (const s of servers) assert.strictEqual(s.credentialsSet, false);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Owner POST stores Supabase credentials encrypted; a spoofed uid in
+//    the body is ignored — the doc lands under the token uid only.
+// ---------------------------------------------------------------------------
+await check('owner POST supabase: stored encrypted, body uid ignored', async () => {
+  const res = await api('POST', OWNER_PAIRING, {
+    serverId: 'supabase',
+    enabled: true,
+    uid: 'attacker-uid',
+    credentials: { accessToken: SUPABASE_TOKEN, projectRef: SUPABASE_REF },
+  });
+  assert.strictEqual(res.status, 200, `POST failed: ${res.text}`);
+  assert.ok(!res.text.includes(SUPABASE_TOKEN), 'POST response must not contain the token');
+  assert.ok(!res.text.includes(SUPABASE_REF), 'POST response must not contain the project ref');
+  const ownerDoc = store.get(`nexus_users/${OWNER_UID}/mcp/supabase`) as Record<string, unknown> | undefined;
+  assert.ok(ownerDoc, 'expected a doc under the token uid');
+  assert.strictEqual(ownerDoc.ownerUid, OWNER_UID);
+  assert.strictEqual(ownerDoc.enabled, true);
+  assert.ok(isRecord(ownerDoc.credentials), 'expected encrypted credentials on the doc');
+  const storedToken = ownerDoc.credentials.accessToken;
+  assert.strictEqual(typeof storedToken, 'string');
+  assert.notStrictEqual(storedToken, SUPABASE_TOKEN, 'stored value must be ciphertext, not plaintext');
+  assert.strictEqual(await decryptSecretString(storedToken as string), SUPABASE_TOKEN, 'ciphertext must round-trip');
+  const storedRef = ownerDoc.credentials.projectRef;
+  assert.strictEqual(typeof storedRef, 'string');
+  assert.notStrictEqual(storedRef, SUPABASE_REF);
+  assert.strictEqual(await decryptSecretString(storedRef as string), SUPABASE_REF);
+  assert.strictEqual(store.has(`nexus_users/attacker-uid/mcp/supabase`), false, 'no doc may be created under a body-supplied uid');
+});
+
+// ---------------------------------------------------------------------------
+// 4. Owner GET after save: credentialsSet true, and no credential value
+//    anywhere in the payload — only set/not-set booleans.
+// ---------------------------------------------------------------------------
+await check('owner GET after save: credentialsSet, never a value', async () => {
+  const res = await api('GET', OWNER_PAIRING);
+  assert.strictEqual(res.status, 200);
+  const supabase = serverById(res.json, 'supabase');
+  assert.strictEqual(supabase.credentialsSet, true);
+  assert.strictEqual(supabase.needsCredentials, false);
+  assert.strictEqual(supabase.enabled, true);
+  assert.ok(!res.text.includes(SUPABASE_TOKEN), 'GET payload must not contain the token');
+  assert.ok(!res.text.includes(SUPABASE_REF), 'GET payload must not contain the project ref');
+});
+
+// ---------------------------------------------------------------------------
+// 5. GitHub takes no credentials; unknown servers and bad shapes 400.
+// ---------------------------------------------------------------------------
+await check('POST validation: github credentials 400, unknown server 400', async () => {
+  const gh = await api('POST', OWNER_PAIRING, { serverId: 'github', credentials: { token: 'ghp_x' } });
+  assert.strictEqual(gh.status, 400);
+  const unknown = await api('POST', OWNER_PAIRING, { serverId: 'nope', enabled: true });
+  assert.strictEqual(unknown.status, 400);
+  const empty = await api('POST', OWNER_PAIRING, { serverId: 'supabase' });
+  assert.strictEqual(empty.status, 400);
+  assert.strictEqual(store.has(`nexus_users/${OWNER_UID}/mcp/github`), false, 'a rejected GitHub write must not create a doc');
+});
+
+// ---------------------------------------------------------------------------
+// 6. A disabled server reports as disabled; an enabled-only update
+//    keeps stored credentials (merge, not replace).
+// ---------------------------------------------------------------------------
+await check('disable context7 + supabase toggle keeps credentials', async () => {
+  const off = await api('POST', OWNER_PAIRING, { serverId: 'context7', enabled: false });
+  assert.strictEqual(off.status, 200);
+  const get = await api('GET', OWNER_PAIRING);
+  assert.strictEqual(serverById(get.json, 'context7').enabled, false, 'a disabled server must report as disabled');
+  const supaOff = await api('POST', OWNER_PAIRING, { serverId: 'supabase', enabled: false });
+  assert.strictEqual(supaOff.status, 200);
+  const get2 = await api('GET', OWNER_PAIRING);
+  assert.strictEqual(serverById(get2.json, 'supabase').enabled, false);
+  assert.strictEqual(serverById(get2.json, 'supabase').credentialsSet, true, 'toggling enabled must not drop stored credentials');
+});
+
+// ---------------------------------------------------------------------------
+// 7. Spawn-time helpers: stored credentials decrypt for the client core,
+//    and the disabled toggle is visible there too.
+// ---------------------------------------------------------------------------
+await check('spawn helpers: decrypted creds + disabled toggle', async () => {
+  const creds = await readMcpCredentialsForSpawn(OWNER_UID, 'supabase');
+  assert.deepStrictEqual(creds, { accessToken: SUPABASE_TOKEN, projectRef: SUPABASE_REF });
+  assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'context7'), false);
+  assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'sequential-thinking'), true);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Non-owner: GET sees only the read-only servers; POST always 403s
+//    and writes nothing under their uid.
+// ---------------------------------------------------------------------------
+await check('non-owner: read-only list only, writes 403', async () => {
+  const get = await api('GET', USER_PAIRING);
+  assert.strictEqual(get.status, 200);
+  assert.deepStrictEqual(serversOf(get.json).map((s) => s.id), ['context7', 'sequential-thinking']);
+  for (const s of serversOf(get.json)) {
+    assert.strictEqual(s.ownerOnly, false);
+    assert.strictEqual(s.credentialsSet, false);
+  }
+  const post = await api('POST', USER_PAIRING, { serverId: 'supabase', enabled: true, credentials: { accessToken: 'x', projectRef: 'y' } });
+  assert.strictEqual(post.status, 403);
+  const postReadOnly = await api('POST', USER_PAIRING, { serverId: 'context7', enabled: false });
+  assert.strictEqual(postReadOnly.status, 403, 'a non-owner may not write even a read-only server');
+  assert.strictEqual(store.has(`nexus_users/${USER_UID}/mcp/supabase`), false);
+  assert.strictEqual(store.has(`nexus_users/${USER_UID}/mcp/context7`), false);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Env defaults: with the stored doc removed, env Supabase creds
+//    count as configured and switch the server on by default.
+// ---------------------------------------------------------------------------
+await check('env defaults: SUPABASE_* counts as configured', async () => {
+  store.delete(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  process.env.SUPABASE_ACCESS_TOKEN = 'env-fake-token-abc';
+  process.env.SUPABASE_PROJECT_REF = 'envref1234567890abcd';
+  const get = await api('GET', OWNER_PAIRING);
+  const supabase = serverById(get.json, 'supabase');
+  assert.strictEqual(supabase.credentialsSet, true, 'env token must count as configured');
+  assert.strictEqual(supabase.enabled, true, 'env token must switch supabase on by default');
+  assert.ok(!get.text.includes('env-fake-token-abc'), 'env token must never leak into the payload');
+  delete process.env.SUPABASE_ACCESS_TOKEN;
+  delete process.env.SUPABASE_PROJECT_REF;
+});
+
+// ---------------------------------------------------------------------------
+// 10. Source level: the routes are mounted in server.ts and live in
+//     the new module — and no route returns a credentials object.
+// ---------------------------------------------------------------------------
+await check('wiring: mounted in server.ts, routes in configRoutes.ts', () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..');
+  const serverSrc = readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
+  const routesSrc = readFileSync(path.join(repoRoot, 'server', 'mcp', 'configRoutes.ts'), 'utf8');
+  assert.ok(serverSrc.includes("registerMcpConfigRoutes(app);"), 'server.ts must mount the MCP config routes');
+  assert.ok(serverSrc.includes("from './server/mcp/configRoutes.ts'"), 'server.ts must import the MCP config module');
+  assert.ok(routesSrc.includes("app.get('/api/mcp/config'"), 'GET /api/mcp/config must exist');
+  assert.ok(routesSrc.includes("app.post('/api/mcp/config'"), 'POST /api/mcp/config must exist');
+  assert.ok(routesSrc.includes('res.json({ servers })'), 'GET must answer with the safe { servers } view only');
+  assert.ok(!routesSrc.includes('credentials: doc'), 'no route may spread stored credentials into a response');
+});
+
+// ---------------------------------------------------------------------------
+// 11. H5: the spawn-time helpers refuse a null uid INSIDE themselves —
+//     env credentials/defaults are never served without an identity.
+// ---------------------------------------------------------------------------
+await check('H5: helpers refuse a null uid even with env vars set', async () => {
+  process.env.SUPABASE_ACCESS_TOKEN = 'sbp_envtoken1234567890';
+  process.env.SUPABASE_PROJECT_REF = 'envref1234567890abcd';
+  process.env.MCP_CONTEXT7_ENABLED = 'true';
+  try {
+    assert.strictEqual(await readMcpCredentialsForSpawn(null, 'supabase'), null);
+    assert.strictEqual(await mcpServerEnabledForSpawn(null, 'supabase'), false);
+    assert.strictEqual(await mcpServerEnabledForSpawn(null, 'context7'), false);
+    assert.strictEqual(await readMcpConfigDoc(null, 'supabase'), null);
+    // With a uid the env values are still served (no behaviour change).
+    assert.strictEqual((await readMcpCredentialsForSpawn(OWNER_UID, 'supabase'))?.accessToken, 'sbp_envtoken1234567890');
+    // sequential-thinking has no stored doc, so the env default (on
+    // for read-only servers) applies. (context7 was disabled for the
+    // owner in check 6, so it reads as disabled here — correct.)
+    assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'sequential-thinking'), true);
+  } finally {
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+    delete process.env.SUPABASE_PROJECT_REF;
+    delete process.env.MCP_CONTEXT7_ENABLED;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. M3: a config-read FAILURE is not "no config" — owner-only
+//     servers fail closed (disabled), read-only servers fall back to
+//     their env default. The strict read throws; the lenient read
+//     still returns null (no throw) for its other callers.
+// ---------------------------------------------------------------------------
+await check('M3: read failure fails closed for owner-only, open for read-only', async () => {
+  failReads = true;
+  try {
+    assert.strictEqual(await readMcpConfigDoc(OWNER_UID, 'github'), null, 'lenient read must not throw');
+    await assert.rejects(readMcpConfigDocStrict(OWNER_UID, 'github'), /fake Firestore read failure/);
+    const githubDef = getServerDef('github');
+    const context7Def = getServerDef('context7');
+    assert.ok(githubDef && context7Def);
+    assert.strictEqual(await isMcpServerEnabledForUser(OWNER_UID, githubDef), false, 'owner-only must fail closed');
+    assert.strictEqual(await isMcpServerEnabledForUser(OWNER_UID, context7Def), true, 'read-only falls back to env default');
+  } finally {
+    failReads = false;
+  }
+  // After the blip, reads work again: the stored toggle governs
+  // (context7 was disabled in check 6), and a server with no stored
+  // doc falls back to its env default (on for read-only servers).
+  assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'context7'), false);
+  assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'sequential-thinking'), true);
+});
+
+// ---------------------------------------------------------------------------
+// 13. H3 route: GitHub allowedRepos + Supabase writeEnabled are
+//     saved, validated, and visible on GET; each belongs to one
+//     server only.
+// ---------------------------------------------------------------------------
+await check('H3 route: allowedRepos + writeEnabled save + validate', async () => {
+  const gh = await api('POST', OWNER_PAIRING, { serverId: 'github', allowedRepos: ['Owner/Repo', 'other/X'] });
+  assert.strictEqual(gh.status, 200, `POST github allowedRepos failed: ${gh.text}`);
+  const get = await api('GET', OWNER_PAIRING);
+  assert.deepStrictEqual(serverById(get.json, 'github').allowedRepos, ['owner/repo', 'other/x'], 'allow-list is stored lower-cased');
+  const bad = await api('POST', OWNER_PAIRING, { serverId: 'github', allowedRepos: ['not-a-repo'] });
+  assert.strictEqual(bad.status, 400);
+  const wrongServer = await api('POST', OWNER_PAIRING, { serverId: 'supabase', allowedRepos: ['owner/repo'] });
+  assert.strictEqual(wrongServer.status, 400);
+  const wrongServer2 = await api('POST', OWNER_PAIRING, { serverId: 'github', writeEnabled: true });
+  assert.strictEqual(wrongServer2.status, 400);
+  const supa = await api('POST', OWNER_PAIRING, { serverId: 'supabase', writeEnabled: true });
+  assert.strictEqual(supa.status, 200, `POST supabase writeEnabled failed: ${supa.text}`);
+  const get2 = await api('GET', OWNER_PAIRING);
+  assert.strictEqual(serverById(get2.json, 'supabase').writeEnabled, true);
+  // Clearing the list re-denies writes.
+  const clear = await api('POST', OWNER_PAIRING, { serverId: 'github', allowedRepos: [] });
+  assert.strictEqual(clear.status, 200);
+  const get3 = await api('GET', OWNER_PAIRING);
+  assert.deepStrictEqual(serverById(get3.json, 'github').allowedRepos, []);
+});
+
+// ---------------------------------------------------------------------------
+// 14. Low (f): an empty/non-string credential field is an honest
+//     error at the store, never a silent skip.
+// ---------------------------------------------------------------------------
+await check('low-f: empty credential value throws instead of silently skipping', async () => {
+  await assert.rejects(
+    writeMcpConfigDoc(OWNER_UID, 'supabase', { enabled: true, credentials: { accessToken: '   ' } }),
+    /non-empty string/,
+  );
+  await assert.rejects(
+    writeMcpConfigDoc(OWNER_UID, 'supabase', { enabled: true, credentials: { accessToken: 123 as unknown as string } }),
+    /non-empty string/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Verdict
+// ---------------------------------------------------------------------------
+server.close();
+setMcpConfigDbForTests(null);
+if (failures.length > 0) {
+  console.error(`\nmcp-config: ${String(checks - failures.length)}/${String(checks)} checks passed`);
+  for (const f of failures) console.error(`  FAIL: ${f}`);
+  process.exit(1);
+} else {
+  console.log(`\nmcp-config: ${String(checks)}/${String(checks)} checks passed`);
+}

@@ -1,0 +1,577 @@
+// MCP client core — slice A (feat/mcp-core).
+//
+// Run: npx tsx server/agent/__tests__/test-mcp-client.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// No real credentials, no network: the only real process spawned is
+// the bundled sequential-thinking server (no auth, no network); every
+// other server is an in-process stub over InMemoryTransport, and
+// Firestore is an in-memory fake injected into the config layer.
+// Covers: real stdio connect + tool listing + namespacing, malformed
+// tool rejection, failure isolation (a dead server never breaks the
+// turn or the other servers), owner-scoping (signed-out => zero
+// tools; non-owner => read-only servers only; owner => all enabled
+// servers), and the encrypted config round-trip the spawn path reads.
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import {
+  McpClientManager,
+  getMcpManager,
+  setMcpManagerForTests,
+  validateListedTool,
+  getMcpTools,
+  executeMcpTool,
+  isMcpToolName,
+  isMcpOwnerTurn,
+  parseMcpToolName,
+  mcpToolName,
+  visibleServerDefsForTurn,
+  mcpListedToolToDeclaration,
+  mcpToOpenAITools,
+  checkMcpCallRateLimit,
+  resetMcpCallRateLimitsForTests,
+  listServerDefs,
+  getServerDef,
+  resolveServerEntry,
+  resolveMcpCredential,
+  isMcpServerEnabledForUser,
+  type McpServerDef,
+} from '../../mcp/index.ts';
+import {
+  setMcpConfigDbForTests,
+  readMcpConfigDoc,
+  writeMcpConfigDoc,
+  readMcpCredentialsForSpawn,
+  mcpServerEnabledForSpawn,
+} from '../../mcp/configRoutes.ts';
+
+// Fake encryption key (obviously not real) — read at call time by the
+// key-pool helpers, so set it before any encrypt/decrypt call.
+process.env.KEY_POOL_ENCRYPTION_KEY = 'ab'.repeat(32);
+process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+process.env.AGENT_FIRESTORE_UID = '';
+delete process.env.SUPABASE_ACCESS_TOKEN;
+delete process.env.SUPABASE_PROJECT_REF;
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+const OWNER_CTX = { googleSub: 'owner-uid-1', pairingId: 'a1'.repeat(16) };
+const USER_CTX = { googleSub: 'user-uid-2', pairingId: 'b2'.repeat(16) };
+const SIGNED_OUT_CTX = { googleSub: null, pairingId: null };
+
+const ownerDeps = {
+  enabledForUser: async () => true,
+  resolveIdentity: async () => ({ uid: 'owner-uid-1', email: 'faridahmed6682@gmail.com', role: 'admin' as const, verifiedAtMs: Date.now() }),
+  isOwnerPairingFn: () => true,
+};
+const userDeps = {
+  enabledForUser: async () => true,
+  resolveIdentity: async () => ({ uid: 'user-uid-2', email: 'someone@example.com', role: 'user' as const, verifiedAtMs: Date.now() }),
+  isOwnerPairingFn: () => false,
+};
+
+// ---------------------------------------------------------------------------
+// In-memory stub MCP servers (one per def id) for deterministic tests.
+// ---------------------------------------------------------------------------
+
+const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> = {  github: [{ name: 'create_issue', description: 'Create an issue.' }],
+  supabase: [{ name: 'execute_sql', description: 'Run SQL.' }],
+  context7: [{ name: 'resolve_library_id', description: 'Resolve a library id.' }],
+  // Real name of the bundled server's tool (verified by listing it).
+  'sequential-thinking': [{ name: 'sequentialthinking', description: 'Think step by step.' }],
+};
+
+/** The stub servers, kept so a test can kill one mid-turn (M2). */
+const stubServers = new Map<string, Server>();
+
+/** Test defs: the registry defs with the per-server credential hooks
+ * stripped (no real GitHub token / Supabase config in tests) and no
+ * required env specs, so the stub transports can start. Scoping
+ * (id / readOnly / ownerOnly) is unchanged. */
+function testDefs(): McpServerDef[] {
+  return listServerDefs().map((d) => ({ ...d, resolveCredentials: undefined, env: [] }));
+}
+
+function makeStubServerTransport(serverId: string): Transport {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const server = new Server({ name: `stub-${serverId}`, version: '1.0.0' }, { capabilities: { tools: {} } });
+  stubServers.set(serverId, server);
+  const tools = STUB_TOOLS[serverId] ?? [];
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: { type: 'object' as const, properties: { input: { type: 'string' } } },
+    })),
+  }));
+  server.setRequestHandler(CallToolRequestSchema, async (req) => ({
+    content: [{ type: 'text', text: `stub-${serverId}:${req.params.name}:${JSON.stringify(req.params.arguments ?? {})}` }],
+  }));
+  void server.connect(serverSide);
+  return clientSide;
+}
+
+function stubManager(): McpClientManager {
+  return new McpClientManager({
+    defs: testDefs(),
+    transportFactory: (def) => makeStubServerTransport(def.id),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 0. Boot: importing + constructing the manager spawns nothing.
+// ---------------------------------------------------------------------------
+
+await check('boot: no MCP work at import/construct — all servers down', () => {
+  const snap = getMcpManager().statusSnapshot('owner-uid-1');
+  assert.strictEqual(snap.length, 4);
+  for (const s of snap) {
+    assert.strictEqual(s.status, 'down', `${s.serverId} must start down`);
+    assert.strictEqual(s.toolCount, 0);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 1. Namespacing + schema validation (pure functions).
+// ---------------------------------------------------------------------------
+
+await check('entry points: all four def entries resolve from node_modules', () => {
+  for (const def of listServerDefs()) {
+    const entry = resolveServerEntry(def);
+    assert.ok(entry, `${def.id} entry must resolve`);
+    assert.ok(entry.endsWith(def.entry), entry ?? '');
+  }
+  assert.strictEqual(resolveServerEntry({ ...getServerDef('github')!, packageName: '@modelcontextprotocol/no-such-package' }), null);
+});
+
+await check('namespacing: mcp_<server>_<tool> with sanitized parts', () => {
+  assert.strictEqual(mcpToolName('github', 'create_issue'), 'mcp_github_create_issue');
+  assert.strictEqual(mcpToolName('sequential-thinking', 'sequentialthinking'), 'mcp_sequential_thinking_sequentialthinking');
+  assert.deepStrictEqual(parseMcpToolName('mcp_github_create_issue'), { serverId: 'github', toolName: 'create_issue' });
+  assert.deepStrictEqual(parseMcpToolName('mcp_sequential_thinking_sequentialthinking'), { serverId: 'sequential-thinking', toolName: 'sequentialthinking' });
+  assert.strictEqual(parseMcpToolName('view_file'), null);
+  assert.strictEqual(parseMcpToolName('mcp_unknown_x'), null);
+  assert.strictEqual(isMcpToolName('mcp_supabase_execute_sql'), true);
+  assert.strictEqual(isMcpToolName('github_push'), false);
+});
+
+await check('schema validation: malformed tools are skipped, never fatal', () => {
+  assert.ok(validateListedTool({ name: 'ok', description: 'd', inputSchema: { type: 'object', properties: { a: { type: 'string' } } } }));
+  assert.ok(validateListedTool({ name: 'no-schema' }));
+  assert.strictEqual(validateListedTool({ name: 'bad', inputSchema: 'nope' }), null);
+  assert.strictEqual(validateListedTool({ name: 'bad', inputSchema: { type: 'object', properties: 'nope' } }), null);
+  assert.strictEqual(validateListedTool({ name: 'bad', inputSchema: { type: 'array' } }), null);
+  assert.strictEqual(validateListedTool({ inputSchema: { type: 'object' } }), null);
+  assert.strictEqual(validateListedTool(null), null);
+  const decl = mcpListedToolToDeclaration('github', {
+    name: 'create_issue',
+    description: 'Create an issue.',
+    inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+  });
+  assert.strictEqual(decl.name, 'mcp_github_create_issue');
+  assert.deepStrictEqual(decl.parametersJsonSchema, { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] });
+  const openAi = mcpToOpenAITools([decl]);
+  assert.strictEqual(openAi.length, 1);
+  assert.strictEqual((openAi[0].function as Record<string, unknown>).name, 'mcp_github_create_issue');
+});
+
+await check('owner scoping (pure): signed-out none, non-owner read-only, owner all', () => {
+  const defs = listServerDefs();
+  assert.deepStrictEqual(visibleServerDefsForTurn(defs, { signedIn: false, isOwner: false }), []);
+  assert.deepStrictEqual(
+    visibleServerDefsForTurn(defs, { signedIn: true, isOwner: false }).map((d) => d.id).sort(),
+    ['context7', 'sequential-thinking'],
+  );
+  assert.strictEqual(visibleServerDefsForTurn(defs, { signedIn: true, isOwner: true }).length, 4);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Stub servers: listing, namespaced registration, calls, scoping.
+// ---------------------------------------------------------------------------
+
+const stub = stubManager();
+try {
+  await check('stub: signed-out gets zero MCP tools', async () => {
+    const tools = await getMcpTools(SIGNED_OUT_CTX, { ...userDeps, manager: stub });
+    assert.deepStrictEqual(tools, []);
+  });
+
+  // H1 (MCP audit, CRITICAL): a turn with no pairing cookie gets NO
+  // MCP tools — even when an admin identity exists in the legacy
+  // (null-pairing) slot. The throwing resolver proves the legacy slot
+  // is never consulted: any read of it would throw, and the tools
+  // list would be non-empty (non-owner path) instead of [].
+  await check('H1: null pairing gets zero tools even with an admin identity available', async () => {
+    const neverIdentity = {
+      ...ownerDeps,
+      resolveIdentity: async () => {
+        throw new Error('legacy slot consulted');
+      },
+    };
+    const tools = await getMcpTools({ googleSub: 'owner-uid-1', pairingId: null }, { ...neverIdentity, manager: stub });
+    assert.deepStrictEqual(tools, []);
+    assert.strictEqual(await isMcpOwnerTurn({ googleSub: 'owner-uid-1', pairingId: null }, ownerDeps), false);
+  });
+
+  await check('H1: null pairing call is refused', async () => {
+    const res = await executeMcpTool('mcp_github_create_issue', {}, { googleSub: 'owner-uid-1', pairingId: null }, { ...ownerDeps, manager: stub });
+    assert.ok(String(res.error ?? '').includes('browser session'), JSON.stringify(res));
+  });
+
+  await check('stub: non-owner gets read-only servers only', async () => {
+    const tools = await getMcpTools(USER_CTX, { ...userDeps, manager: stub });
+    const names = tools.map((t) => t.name).sort();
+    assert.deepStrictEqual(names, ['mcp_context7_resolve_library_id', 'mcp_sequential_thinking_sequentialthinking']);
+  });
+
+  await check('stub: owner gets all enabled servers', async () => {
+    const tools = await getMcpTools(OWNER_CTX, { ...ownerDeps, manager: stub });
+    const names = tools.map((t) => t.name).sort();
+    assert.deepStrictEqual(names, [
+      'mcp_context7_resolve_library_id',
+      'mcp_github_create_issue',
+      'mcp_sequential_thinking_sequentialthinking',
+      'mcp_supabase_execute_sql',
+    ]);
+  });
+
+  await check('stub: owner call round-trips through the namespaced tool', async () => {
+    // H3: create_issue is a GitHub write tool, so the call needs a
+    // repo in the allow-list (deps override here; production reads
+    // the per-user doc + GITHUB_MCP_ALLOWED_REPOS env).
+    const res = await executeMcpTool('mcp_github_create_issue', { owner: 'owner', repo: 'repo', input: 'hi' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      githubAllowedRepos: async () => ['owner/repo'],
+    });
+    assert.ok(!res.error, `expected success, got ${JSON.stringify(res)}`);
+    assert.ok(String(res.content).startsWith('stub-github:create_issue:'), String(res.content));
+  });
+
+  // H3 (MCP audit): GitHub writes are default-deny — a write to a
+  // repo outside the allow-list (or with no repo args at all) is
+  // refused at call time, and create_repository can never be
+  // allow-listed.
+  await check('H3: github write refused outside the allow-list', async () => {
+    const deny = await executeMcpTool('mcp_github_create_issue', { owner: 'other', repo: 'repo' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      githubAllowedRepos: async () => ['owner/repo'],
+    });
+    assert.ok(String(deny.error ?? '').includes('not in the allowed repos list'), JSON.stringify(deny));
+    const noArgs = await executeMcpTool('mcp_github_create_issue', { input: 'hi' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      githubAllowedRepos: async () => ['owner/repo'],
+    });
+    assert.ok(String(noArgs.error ?? '').includes('not in the allowed repos list'), JSON.stringify(noArgs));
+    const emptyList = await executeMcpTool('mcp_github_create_issue', { owner: 'owner', repo: 'repo' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      githubAllowedRepos: async () => [],
+    });
+    assert.ok(String(emptyList.error ?? '').includes('not in the allowed repos list'), JSON.stringify(emptyList));
+  });
+
+  // H3: Supabase writes are read-only by default — execute_sql is
+  // refused until writes are explicitly enabled for the turn.
+  await check('H3: supabase write refused in read-only mode, allowed when enabled', async () => {
+    const denied = await executeMcpTool('mcp_supabase_execute_sql', { query: 'select 1' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      supabaseWriteEnabled: async () => false,
+    });
+    assert.ok(String(denied.error ?? '').includes('read-only mode'), JSON.stringify(denied));
+    const allowed = await executeMcpTool('mcp_supabase_execute_sql', { query: 'select 1' }, OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      supabaseWriteEnabled: async () => true,
+    });
+    assert.ok(!allowed.error, `expected success, got ${JSON.stringify(allowed)}`);
+    assert.ok(String(allowed.content).startsWith('stub-supabase:execute_sql:'), String(allowed.content));
+  });
+
+  // Low (e): an oversized args payload is refused before any call,
+  // and the per-caller budget refuses the 101st call in a window.
+  await check('low-e: oversized args refused; rate budget enforced', async () => {
+    resetMcpCallRateLimitsForTests();
+    const big = await executeMcpTool('mcp_context7_resolve_library_id', { input: 'x'.repeat(70_000) }, USER_CTX, { ...userDeps, manager: stub });
+    assert.ok(String(big.error ?? '').includes('too large'), JSON.stringify(big));
+    resetMcpCallRateLimitsForTests();
+    let last: Record<string, unknown> = {};
+    for (let i = 0; i < 101; i += 1) {
+      last = await executeMcpTool('mcp_context7_resolve_library_id', { input: 'hi' }, USER_CTX, { ...userDeps, manager: stub });
+    }
+    assert.ok(String(last.error ?? '').includes('budget exceeded'), JSON.stringify(last));
+    resetMcpCallRateLimitsForTests();
+  });
+
+  // M2 (MCP audit): a server that dies mid-turn is marked down on the
+  // failed call instead of staying 'ready' so every later call pays
+  // another full timeout.
+  await check('M2: a server that dies mid-turn is marked down on call failure', async () => {
+    const def = getServerDef('github');
+    assert.ok(def);
+    const listed = await stub.listTools(def, 'owner-uid-1', OWNER_CTX.pairingId);
+    assert.ok(listed.length >= 1);
+    const server = stubServers.get('github');
+    assert.ok(server, 'stub github server must exist');
+    await server.close();
+    const res = await executeMcpTool('mcp_github_create_issue', { input: 'hi' }, OWNER_CTX, { ...ownerDeps, manager: stub });
+    assert.ok(res.error, JSON.stringify(res));
+    const snap = stub.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'github');
+    assert.strictEqual(snap?.status, 'failed');
+    assert.ok(snap?.lastError);
+  });
+
+  await check('stub: non-owner call to a write server is refused at call time', async () => {
+    const res = await executeMcpTool('mcp_github_create_issue', {}, USER_CTX, { ...userDeps, manager: stub });
+    assert.ok(String(res.error ?? '').includes('owner-only'), JSON.stringify(res));
+  });
+
+  await check('stub: signed-out call is refused', async () => {
+    const res = await executeMcpTool('mcp_context7_resolve_library_id', {}, SIGNED_OUT_CTX, { ...userDeps, manager: stub });
+    assert.ok(String(res.error ?? '').includes('signed-in'), JSON.stringify(res));
+  });
+
+  await check('stub: unknown mcp_ name is an honest error, not a core-tool call', async () => {
+    const res = await executeMcpTool('mcp_github_no_such_tool', {}, OWNER_CTX, { ...ownerDeps, manager: stub });
+    assert.ok(res.error, JSON.stringify(res));
+  });
+
+  await check('stub: disabled server contributes zero tools', async () => {
+    const tools = await getMcpTools(OWNER_CTX, {
+      ...ownerDeps,
+      manager: stub,
+      enabledForUser: async (_uid, def) => def.id !== 'github',
+    });
+    assert.ok(!tools.some((t) => (t.name ?? '').startsWith('mcp_github_')));
+    assert.ok(tools.some((t) => (t.name ?? '').startsWith('mcp_supabase_')));
+  });
+
+  // Low (b): a server idle past the TTL is closed + evicted on the
+  // next entry point — no keep-alive timer, just the lazy sweep.
+  await check('low-b: idle runtime is evicted after the TTL', async () => {
+    let nowMs = Date.now();
+    const timed = new McpClientManager({
+      defs: testDefs(),
+      transportFactory: (def) => makeStubServerTransport(def.id),
+      now: () => nowMs,
+    });
+    try {
+      const def = getServerDef('context7');
+      assert.ok(def);
+      const listed = await timed.listTools(def, 'owner-uid-1', OWNER_CTX.pairingId);
+      assert.ok(listed.length >= 1);
+      assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'context7')?.status, 'ready');
+      nowMs += 600_000 + 1_000;
+      // statusSnapshot runs the eviction sweep: the idle runtime is
+      // closed and reads as 'down' again.
+      assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'context7')?.status, 'down');
+    } finally {
+      await timed.closeAll();
+    }
+  });
+} finally {
+  await stub.closeAll();
+}
+
+// ---------------------------------------------------------------------------
+// 3. Failure isolation: a dead server never breaks the turn.
+// ---------------------------------------------------------------------------
+
+const deadScript = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'wba-mcp-dead-')), 'dead.mjs');
+await fs.writeFile(deadScript, 'process.exit(1);\n');
+const seqDef = getServerDef('sequential-thinking');
+assert.ok(seqDef, 'sequential-thinking def must exist');
+const mixed = new McpClientManager({
+  defs: testDefs(),
+  transportFactory: (def, env, entry, extraArgs) => {
+    if (def.id === 'context7') {
+      // Dead server: exits immediately, before any MCP handshake.
+      return new StdioClientTransport({ command: 'node', args: [deadScript], env, stderr: 'pipe' });
+    }
+    return new StdioClientTransport({ command: 'node', args: [entry, ...(def.args ?? []), ...extraArgs], env, stderr: 'pipe' });
+  },
+});
+try {
+  await check('failure isolation: dead server lists zero tools, stays down with a reason', async () => {
+    const def = getServerDef('context7');
+    assert.ok(def);
+    const tools = await mixed.listTools(def, 'user-uid-2', null);
+    assert.deepStrictEqual(tools, []);
+    const snap = mixed.statusSnapshot('user-uid-2').find((s) => s.serverId === 'context7');
+    assert.strictEqual(snap?.status, 'failed');
+    assert.ok(snap?.lastError, 'a reason must be recorded');
+  });
+
+  await check('failure isolation: dead server call returns an honest error', async () => {
+    const def = getServerDef('context7');
+    assert.ok(def);
+    const res = await mixed.callTool(def, 'resolve_library_id', {}, 'user-uid-2', null);
+    assert.strictEqual(res.ok, false);
+    assert.ok(res.error, 'an error message is required');
+  });
+
+  await check('failure isolation: the good server still works in the same turn', async () => {
+    const tools = await getMcpTools(USER_CTX, {
+      ...userDeps,
+      manager: mixed,
+      enabledForUser: async (_uid, def) => def.id === 'sequential-thinking' || def.id === 'context7',
+    });
+    const names = tools.map((t) => t.name);
+    assert.ok(names.includes('mcp_sequential_thinking_sequentialthinking'), JSON.stringify(names));
+    assert.ok(!names.some((n) => (n ?? '').startsWith('mcp_context7_')), JSON.stringify(names));
+  });
+} finally {
+  await mixed.closeAll();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real stdio: the bundled sequential-thinking server (no auth, no net).
+// ---------------------------------------------------------------------------
+
+const real = new McpClientManager({ defs: [seqDef] });
+try {
+  await check('real stdio: sequential-thinking connects and lists tools', async () => {
+    const tools = await real.listTools(seqDef, 'user-uid-2', null);
+    assert.ok(tools.length >= 1, 'expected at least one tool');
+    assert.ok(tools.some((t) => t.name === 'sequentialthinking'), JSON.stringify(tools.map((t) => t.name)));
+    const snap = real.statusSnapshot('user-uid-2').find((s) => s.serverId === 'sequential-thinking');
+    assert.strictEqual(snap?.status, 'ready');
+  });
+
+  await check('real stdio: getMcpTools registers the namespaced tool (non-owner)', async () => {
+    const tools = await getMcpTools(USER_CTX, {
+      ...userDeps,
+      manager: real,
+      enabledForUser: async (_uid, def) => def.id === 'sequential-thinking',
+    });
+    assert.deepStrictEqual(tools.map((t) => t.name), ['mcp_sequential_thinking_sequentialthinking']);
+  });
+
+  await check('real stdio: the thinking tool answers a real call', async () => {
+    const res = await executeMcpTool(
+      'mcp_sequential_thinking_sequentialthinking',
+      { thought: 'test thought', nextThoughtNeeded: false, thoughtNumber: 1, totalThoughts: 1 },
+      USER_CTX,
+      { ...userDeps, manager: real, enabledForUser: async (_uid, def) => def.id === 'sequential-thinking' },
+    );
+    assert.ok(!res.error, `expected success, got ${JSON.stringify(res)}`);
+    assert.ok(typeof res.content === 'string' && res.content.length > 0, JSON.stringify(res));
+  });
+} finally {
+  await real.closeAll();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Config round-trip the spawn path reads (in-memory Firestore fake).
+// ---------------------------------------------------------------------------
+
+const fakeStore = new Map<string, unknown>();
+class FakeDoc {
+  constructor(private docPath: string) {}
+  collection(name: string): FakeCollection {
+    return new FakeCollection(`${this.docPath}/${name}`);
+  }
+  async get(): Promise<{ exists: boolean; data: () => unknown }> {
+    const v = fakeStore.get(this.docPath);
+    return { exists: v !== undefined, data: () => v };
+  }
+  async set(data: unknown): Promise<void> {
+    fakeStore.set(this.docPath, data);
+  }
+}
+class FakeCollection {
+  constructor(private colPath: string) {}
+  doc(id: string): FakeDoc {
+    return new FakeDoc(`${this.colPath}/${id}`);
+  }
+}
+const fakeDb = {
+  collection(name: string): FakeCollection {
+    return new FakeCollection(name);
+  },
+} as never;
+setMcpConfigDbForTests(fakeDb as never);
+
+await check('config: encrypted round-trip — stored doc holds no plaintext', async () => {
+  const token = 'sbp_testtoken1234567890';
+  await writeMcpConfigDoc('owner-uid-1', 'supabase', { enabled: true, credentials: { accessToken: token, projectRef: 'abcdefghijklmnopqrst' } });
+  const doc = await readMcpConfigDoc('owner-uid-1', 'supabase');
+  assert.ok(doc);
+  assert.strictEqual(doc.enabled, true);
+  const raw = JSON.stringify(fakeStore.get('nexus_users/owner-uid-1/mcp/supabase'));
+  assert.ok(!raw.includes(token), 'plaintext token must never be stored');
+  const creds = await readMcpCredentialsForSpawn('owner-uid-1', 'supabase');
+  assert.strictEqual(creds?.accessToken, token);
+  assert.strictEqual(creds?.projectRef, 'abcdefghijklmnopqrst');
+});
+
+await check('config: enabled defaults — context7 on, supabase off without a token', async () => {
+  assert.strictEqual(await mcpServerEnabledForSpawn('user-uid-2', 'context7'), true);
+  assert.strictEqual(await mcpServerEnabledForSpawn('user-uid-2', 'supabase'), false);
+  assert.strictEqual(await mcpServerEnabledForSpawn('user-uid-2', 'github'), false);
+});
+
+await check('config: another user’s doc is never returned', async () => {
+  assert.strictEqual(await readMcpConfigDoc('user-uid-2', 'supabase'), null);
+  assert.strictEqual(await readMcpCredentialsForSpawn('user-uid-2', 'supabase'), null);
+});
+
+// H5 (MCP audit): env credentials are never served without a uid,
+// even when the env vars are set — the client-core wrappers refuse a
+// null uid themselves, and the slice-E helpers underneath now refuse
+// it too (fail closed at the helper level).
+await check('H5: env credentials are never returned without a uid', async () => {
+  process.env.SUPABASE_ACCESS_TOKEN = 'sbp_envtoken1234567890';
+  process.env.MCP_CONTEXT7_ENABLED = 'true';
+  try {
+    assert.strictEqual(await resolveMcpCredential(null, 'supabase', 'accessToken'), null);
+    assert.strictEqual(await isMcpServerEnabledForUser(null, getServerDef('context7')!), false);
+    assert.strictEqual(await readMcpCredentialsForSpawn(null, 'supabase'), null);
+    assert.strictEqual(await mcpServerEnabledForSpawn(null, 'context7'), false);
+  } finally {
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+    delete process.env.MCP_CONTEXT7_ENABLED;
+  }
+});
+setMcpConfigDbForTests(null);
+
+// ---------------------------------------------------------------------------
+// 6. SDK sanity: the Client import the core uses is the real SDK.
+// ---------------------------------------------------------------------------
+
+await check('sdk: Client constructs (import surface verified at runtime)', () => {
+  const client = new Client({ name: 'nexus-mcp-test', version: '1.0.0' }, { capabilities: {} });
+  assert.ok(client);
+  void getDefaultEnvironment();
+});
+
+setMcpManagerForTests(null);
+
+console.log(`\ntest-mcp-client: ${checks} checks, ${failures.length} failures`);
+if (failures.length > 0) {
+  for (const f of failures) console.log(`FAIL: ${f}`);
+  process.exit(1);
+}
+console.log('test-mcp-client: PASS');
+process.exit(0);

@@ -3,6 +3,7 @@ import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, type ToolExecutionContext } from "./geminiService.ts";
+import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
@@ -2461,12 +2462,17 @@ export async function executeToolWithLiveEvents(
   // read file contents in any loop. Preserve it as { content } so
   // truncateToolOutput (which JSON-stringifies the record) carries the
   // text through to the model message.
-  const rawToolResult: unknown = await executeServerTool(
-    callName,
-    argsObj,
-    (action) => { sendEvent({ type: "action", action }); },
-    execCtx
-  );
+  // MCP tools (mcp_<server>_<tool>) run through the MCP client, not
+  // executeServerTool — this is the single dispatch point for both
+  // agent loops (OpenAI-compatible + Gemini).
+  const rawToolResult: unknown = isMcpToolName(callName)
+    ? await executeMcpTool(callName, argsObj, execCtx)
+    : await executeServerTool(
+      callName,
+      argsObj,
+      (action) => { sendEvent({ type: "action", action }); },
+      execCtx
+    );
   let toolResult: Record<string, unknown> = isRecord(rawToolResult)
     ? rawToolResult
     : typeof rawToolResult === 'string'
@@ -4799,14 +4805,20 @@ export async function streamOpenAICompatible(
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
+  // MCP tools for this turn (lazy start inside getMcpTools; [] when
+  // signed out / none enabled / all down — never throws).
+  const mcpToolsForTurn = allowTools ? await getMcpTools(execCtx) : [];
   const openAiTools = allowTools
-    ? toOpenAITools(selectTurnTools(serverTools, {
-      pairingId: execCtx.pairingId ?? null,
-      mode,
-      prompt: rawUserPrompt,
-      browserWork: Boolean(systemOptions.browserWork),
-      isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
-    }))
+    ? [
+      ...toOpenAITools(selectTurnTools(serverTools, {
+        pairingId: execCtx.pairingId ?? null,
+        mode,
+        prompt: rawUserPrompt,
+        browserWork: Boolean(systemOptions.browserWork),
+        isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
+      })),
+      ...mcpToOpenAITools(mcpToolsForTurn),
+    ]
     : [];
   let targetModel = model;
   let toolsEnabled = allowTools;
@@ -6396,6 +6408,9 @@ export async function runGeminiAgentLoop(
     browserWork: Boolean(systemOptions.browserWork),
     isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
   });
+  // MCP tools for this turn (lazy start; [] when signed out / none
+  // enabled / all down — never throws).
+  const mcpToolsForTurn = allowTools ? await getMcpTools(execCtx) : [];
   const chat = client.chats.create({
     model: targetModel,
     config: {
@@ -6404,7 +6419,7 @@ export async function runGeminiAgentLoop(
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       // STEP 4 (P0): offer only the 102 core tools, never all 120
       // serverTools — same set the OpenAI-compatible loop sends.
-      ...(allowTools ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
+      ...(allowTools ? { tools: [{ functionDeclarations: [...coreToolsForTurn, ...mcpToolsForTurn] }] } : {}),
     },
     history
   });
