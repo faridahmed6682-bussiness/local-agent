@@ -4489,10 +4489,18 @@ service cloud.firestore {
     // comes from the body, and the uid is never logged). Queueing
     // itself never fails on an identity-read problem.
     if (!jobGoogleSub) {
-      try {
-        jobGoogleSub = (await getGoogleIdentity(resolvePairingId(req)))?.uid ?? null;
-      } catch {
-        jobGoogleSub = null;
+      // Integration guard (2026-12-06): snapshot only when this request
+      // carries a pairing id. getGoogleIdentity(null) reads the legacy
+      // slot, and stamping that uid would let a cookie-less job spend
+      // the owner's pool — bypassing the F2b turn guard. A cookie-less
+      // job keeps googleSub null and resolves signed-out at run time.
+      const queuePairingId = resolvePairingId(req);
+      if (queuePairingId) {
+        try {
+          jobGoogleSub = (await getGoogleIdentity(queuePairingId))?.uid ?? null;
+        } catch {
+          jobGoogleSub = null;
+        }
       }
     }
     const job = await createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub);
