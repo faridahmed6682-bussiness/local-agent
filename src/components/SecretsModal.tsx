@@ -270,6 +270,14 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const [useCustomModelInput, setUseCustomModelInput] = useState(false);
   const [customModelId, setCustomModelId] = useState('');
   const [newBaseUrl, setNewBaseUrl] = useState('https://models.inference.ai.azure.com');
+  // LOCAL-ONLY (website-builder-agent-local repo): the Termux llama-server
+  // base URL the user pasted once. Stored per signed-in Google account via
+  // POST /api/models/local-preferences; the agent reads it every turn.
+  const [localBaseUrl, setLocalBaseUrl] = useState('http://127.0.0.1:8080/v1');
+  const [localTestResult, setLocalTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [isTestingLocal, setIsTestingLocal] = useState(false);
+  const [isSavingLocal, setIsSavingLocal] = useState(false);
+  const [localSaved, setLocalSaved] = useState(false);
   const [liveModelsByProvider, setLiveModelsByProvider] = useState<Record<string, ModelPreset[] | undefined>>({});
   const [isFetchingModels, setIsFetchingModels] = useState(false);
   // R3 N7: a failed "Refresh Live Models" fetch must say so — the
@@ -460,8 +468,23 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (isOpen) {
       loadKeys();
       setTestResult(null);
+      setLocalTestResult(null);
+      setLocalSaved(false);
       setImportDismissed(false);
       setImportDone(false);
+      // LOCAL-ONLY: prefill the Termux base URL from the saved preference.
+      void (async () => {
+        try {
+          const res = await fetch('/api/models/local-preferences');
+          const data = await parseJsonSafe(res);
+          if (res.ok && data && typeof data === 'object') {
+            const saved = (data as { localBaseUrl?: unknown }).localBaseUrl;
+            if (typeof saved === 'string' && saved.trim()) setLocalBaseUrl(saved);
+          }
+        } catch {
+          // Keep the default; the user can still paste the address.
+        }
+      })();
     }
     // loadKeys is re-created every render; the modal reloads on open and
     // on sign-in/out while open (googleAuth.user below), not on every render.
@@ -623,6 +646,66 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     }
   };
 
+  // LOCAL-ONLY: Test the Termux llama-server at the pasted base URL.
+  const handleTestLocal = async () => {
+    if (!localBaseUrl.trim() || isTestingLocal) return;
+    setIsTestingLocal(true);
+    setLocalTestResult(null);
+    try {
+      const res = await fetch('/api/local-model/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ localBaseUrl: localBaseUrl.trim() }),
+      });
+      const data = await parseJsonSafe(res);
+      if (!data) {
+        setLocalTestResult({ success: false, message: SERVER_WAKING_MESSAGE });
+        return;
+      }
+      const body = data as { ok?: unknown; modelId?: unknown; error?: unknown };
+      const ok = res.ok && body?.ok === true;
+      setLocalTestResult({
+        success: ok,
+        message: ok
+          ? `Connected (${typeof body?.modelId === 'string' ? body.modelId : 'local model'})!`
+          : (typeof body?.error === 'string' ? body.error : 'Could not reach the local model'),
+      });
+    } catch (err: unknown) {
+      const message = errorMessage(err);
+      setLocalTestResult({ success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
+    } finally {
+      setIsTestingLocal(false);
+    }
+  };
+
+  // LOCAL-ONLY: Save the Termux base URL to the user's preferences.
+  const handleSaveLocal = async () => {
+    if (!localBaseUrl.trim() || isSavingLocal) return;
+    setIsSavingLocal(true);
+    setLocalTestResult(null);
+    try {
+      const res = await fetch('/api/models/local-preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ localBaseUrl: localBaseUrl.trim() }),
+      });
+      const data = await parseJsonSafe(res);
+      if (res.ok) {
+        const saved = data && typeof data === 'object' ? (data as { localBaseUrl?: unknown }).localBaseUrl : undefined;
+        if (typeof saved === 'string' && saved.trim()) setLocalBaseUrl(saved);
+        setLocalSaved(true);
+        setLocalTestResult({ success: true, message: 'Saved — the agent will use this Termux API from the next turn.' });
+      } else {
+        const msg = data && typeof data === 'object' ? (data as { error?: unknown }).error : undefined;
+        setLocalTestResult({ success: false, message: typeof msg === 'string' ? msg : 'Could not save the address.' });
+      }
+    } catch (err: unknown) {
+      setLocalTestResult({ success: false, message: errorMessage(err) });
+    } finally {
+      setIsSavingLocal(false);
+    }
+  };
+
   const handleTestKey = async (k: KeyConfig) => {
     setIsTesting(k.id);
     setTestResult(null);
@@ -723,6 +806,60 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               </div>
             </div>
           )}
+
+          {/* LOCAL-ONLY: Termux llama-server address (website-builder-agent-local repo) */}
+          <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="font-bold text-white text-[11px] uppercase tracking-wider flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                <span>লোকাল মডেল — Termux API ঠিকানা</span>
+              </h4>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                Local Only
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Termux-এ llama-server চালু রাখলেই এজেন্ট এই মডেল দিয়ে কাজ করবে — অন্য কোনো ক্লাউড API লাগে না।
+            </p>
+            <div>
+              <label className="text-[10px] text-slate-400 mb-1 block">Termux API Base URL:</label>
+              <input
+                type="text"
+                value={localBaseUrl}
+                onChange={(e) => { setLocalBaseUrl(e.target.value); setLocalSaved(false); }}
+                placeholder="http://127.0.0.1:8080/v1"
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            {localTestResult && (
+              <div className={`p-2 rounded-lg border text-[11px] flex items-center gap-1.5 ${localTestResult.success ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+                {localTestResult.success ? <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" /> : <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />}
+                <span className="break-all">{localTestResult.message}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleTestLocal()}
+                disabled={!localBaseUrl.trim() || isTestingLocal}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                {isTestingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />}
+                <span>Test Local API</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveLocal()}
+                disabled={!localBaseUrl.trim() || isSavingLocal}
+                className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{localSaved ? 'Saved' : 'Save Address'}</span>
+              </button>
+            </div>
+          </div>
 
           {/* Add Key + Model Selection Form */}
           <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-xl space-y-3">
