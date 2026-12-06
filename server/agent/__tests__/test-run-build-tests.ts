@@ -246,11 +246,28 @@ await check('no package.json -> honest success', async () => {
   assert.equal(r.success, true);
   assert.ok(String(r.message).includes('No package.json'), `must say there is no package.json: ${String(r.message)}`);
 });
-await check('no node_modules -> honest failure naming install_applet_dependencies', async () => {
+await check('F2 BEHAVIOUR CHANGE (documented, not a weakening): no node_modules -> auto-installs, then the test script runs and passes', async () => {
+  // Before F2 this check asserted the honest failure naming
+  // install_applet_dependencies. That failure was the live bug: a
+  // resumed session (files restored, node_modules ephemeral by
+  // design) hard-failed run_tests/run_build until the model
+  // remembered to install first. runProjectScript now installs the
+  // project's dependencies itself (ensureDepsInstalled: same
+  // --ignore-scripts install as install_applet_dependencies, same
+  // owner gate) and only a FAILED install still fails honestly —
+  // see test-shop-install-before-build.ts for that case. So a
+  // no-node_modules project with a runnable script must now succeed
+  // via auto-install, and the message must say so.
   await makeProject('session_no_nm', { scripts: { test: 'node ./run-tests.mjs' } }, { 'run-tests.mjs': PASS_SCRIPT });
   const r = await tool('run_tests', { sessionId: 'session_no_nm' });
-  assert.equal(r.success, false, JSON.stringify(r));
-  assert.ok(String(r.message).includes('install_applet_dependencies'), `must name install_applet_dependencies: ${String(r.message)}`);
+  assert.equal(r.error, undefined, JSON.stringify(r));
+  assert.equal(r.success, true, JSON.stringify(r));
+  assert.equal(r.passed, 3, JSON.stringify(r));
+  assert.ok(String(r.message).includes('auto-installed'), `message must say deps were auto-installed: ${String(r.message)}`);
+  // A zero-dep `npm install` writes package-lock.json but creates NO
+  // node_modules (there is nothing to put in it) — the lockfile is
+  // the proof the install ran, not the dir.
+  assert.ok(fs.existsSync(path.join(tmp, 'projects', 'session_no_nm', 'package-lock.json')), 'auto-install must have written package-lock.json');
 });
 await check('passing test script -> success with tail output', async () => {
   const dir = await makeProject('session_pass', { scripts: { test: 'node ./run-tests.mjs' } }, { 'run-tests.mjs': PASS_SCRIPT });

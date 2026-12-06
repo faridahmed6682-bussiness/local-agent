@@ -945,13 +945,13 @@ const lintAppletTool: FunctionDeclaration = {
 
 const runTestsTool: FunctionDeclaration = {
   name: "run_tests",
-  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Reports honestly when the project has no test script or no tests. Skip for Sandpack React/Vite session projects without local node_modules (use compile_applet and lint_applet instead).",
+  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. If the project's dependencies are not installed yet, they are installed automatically first (the same --ignore-scripts install as install_applet_dependencies); a failed install is reported honestly. Reports honestly when the project has no test script or no tests.",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
 const runBuildTool: FunctionDeclaration = {
   name: "run_build",
-  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. Reports honestly when the project has no build script. Skip for Sandpack React/Vite session projects without local node_modules (use compile_applet and lint_applet instead).",
+  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. If the project's dependencies are not installed yet, they are installed automatically first (the same --ignore-scripts install as install_applet_dependencies); a failed install is reported honestly. Reports honestly when the project has no build script.",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
@@ -5405,8 +5405,11 @@ async function verifySandpackReactProject(
  *   the HEAD (TOOL_RESULT_MAX_CHARS), so a head-only output would hide
  *   the failure.
  * - exitCode -1 means the command never started (no script is NOT an
- *   error: it returns success:true; no node_modules is a failure naming
- *   install_applet_dependencies — the tool never auto-installs). */
+ *   error: it returns success:true; missing node_modules triggers ONE
+ *   automatic install first (F2: ensureDepsInstalled — the same
+ *   --ignore-scripts + --prefix install as install_applet_dependencies,
+ *   under the same owner gate), and only a failed install fails,
+ *   honestly, naming the install error). */
 export const RUN_TESTS_TIMEOUT_MS = 120_000;
 export const RUN_BUILD_TIMEOUT_MS = 180_000;
 export const RUN_SCRIPT_TAIL_LINES = 40;
@@ -5754,7 +5757,14 @@ async function packageLockMatchesPackageJson(pkgPath: string, lockPath: string):
   const lockPackages = isRecord(lock.packages) ? lock.packages : null;
   if (lockPackages) {
     const root = lockPackages[''];
-    if (!isRecord(root)) return false;
+    if (!isRecord(root)) {
+      // F2: a zero-dep lockfile has no '' root entry (npm writes
+      // `"packages": {}` for it) — it matches iff package.json also
+      // declares no deps. A project WITH deps must never match a
+      // rootless lockfile: without the root entry its dep set cannot
+      // be verified.
+      return Object.keys(pkgDeps).length === 0;
+    }
     const lockDeps: Record<string, unknown> = {};
     for (const section of ['dependencies', 'devDependencies']) {
       const rec = root[section];
@@ -6161,6 +6171,152 @@ export function reactScaffoldGateMessage(action: 'build' | 'test' | 'install' | 
   return `Cannot ${action} — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and ${again}`;
 }
 
+/** Result of ensureDepsInstalled: the install_applet_dependencies tool
+ * shape — `{ success: true, ... }` on a landed (or skipped) install,
+ * `{ success: false, error }` on a failed one. Callers that run a
+ * script surface the error honestly in their own result shape. */
+export type EnsureDepsInstalledResult =
+  | { success: true; skipped?: boolean; message: string; stdout?: string }
+  | { success: false; error: string; stderr?: string };
+
+/** F2 (2026-12-06) — shared dependency installer. Extracted from the
+ * install_applet_dependencies tool case so the tool and the run path
+ * can never drift apart again (the M6 skip reads the declared dep
+ * list once, and handles the zero-dep case — see below — instead of
+ * the old read-inside-the-if shape; everything else is verbatim).
+ * BEHAVIOUR CHANGE (documented, not a weakening): runProjectScript
+ * now calls this when a run finds no usable node_modules, instead of
+ * failing with "run install_applet_dependencies first" — a resumed session (files
+ * restored, node_modules ephemeral by design) used to hard-fail
+ * run_build/run_tests until the model remembered to install first.
+ * The install itself is unchanged: M6 skip when node_modules +
+ * lockfile + every declared dep are already present, --ignore-scripts
+ * + --prefix confinement (no lifecycle scripts run as the server
+ * user), post-install verification that every declared dep landed
+ * under this dir's node_modules, --legacy-peer-deps retry only on a
+ * peer-dependency conflict, and tsc/project-check cache invalidation
+ * after a verified install. A failed install still fails honestly —
+ * the "honest failure" property moves one step later, to after an
+ * install was actually attempted. `ownedDir` is the session project
+ * dir (for cache invalidation when installDir is a subdirectory of
+ * it, e.g. a cloned repo); it defaults to installDir. Exported for
+ * tests. */
+export async function ensureDepsInstalled(
+  installDir: string,
+  sessionId: string,
+  ownedDir?: string,
+): Promise<EnsureDepsInstalledResult> {
+  const sessionDir = ownedDir ?? installDir;
+  // M6: skip a full reinstall when node_modules is already there
+  // and package-lock.json matches package.json — a repeated call
+  // used to pay a full dependency resolution + download every time.
+  // Audit #4: the lockfile match alone does not prove the packages
+  // are actually on disk — a partial/corrupt node_modules (a
+  // deleted dep folder, an interrupted install) satisfied the old
+  // skip and could never be repaired through this tool. Every
+  // declared direct dependency/devDependency must resolve to a
+  // directory under node_modules before skipping; any missing dep
+  // runs the real install.
+  const nodeModulesPresent = await fs.stat(path.join(installDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+  // Declared direct deps (dependencies + devDependencies). Read once:
+  // the M6 skip below needs the list, and the zero-dep case needs to
+  // know the list is empty (not unreadable).
+  let declaredNames: string[] | null = null;
+  try {
+    const pkgForDeps: unknown = JSON.parse(await fs.readFile(path.join(installDir, 'package.json'), 'utf-8')) as unknown;
+    if (isRecord(pkgForDeps)) {
+      declaredNames = [];
+      for (const section of ['dependencies', 'devDependencies']) {
+        const rec = pkgForDeps[section];
+        if (isRecord(rec)) declaredNames.push(...Object.keys(rec));
+      }
+    }
+  } catch { declaredNames = null; }
+  let declaredDepsPresent = false;
+  if (declaredNames !== null && declaredNames.length === 0) {
+    // F2: a project with no declared deps has nothing to be on disk
+    // — `npm install` for it writes package-lock.json but creates
+    // NO node_modules, so requiring node_modules here would pay a
+    // redundant install on every call and M6 could never skip.
+    declaredDepsPresent = true;
+  } else if (declaredNames !== null && nodeModulesPresent) {
+    declaredDepsPresent = await Promise.all(declaredNames.map((n) =>
+      fs.stat(path.join(installDir, 'node_modules', ...n.split('/'))).then((s) => s.isDirectory()).catch(() => false),
+    )).then((flags) => flags.every(Boolean));
+  }
+  // With deps, "on disk" means node_modules is present; with zero
+  // declared deps there is nothing to be on disk, so the lockfile
+  // match below is the whole proof.
+  const depsOnDisk = nodeModulesPresent || (declaredNames !== null && declaredNames.length === 0);
+  if (depsOnDisk && declaredDepsPresent && (await packageLockMatchesPackageJson(path.join(installDir, 'package.json'), path.join(installDir, 'package-lock.json')))) {
+    return { success: true, skipped: true, message: `Dependencies already installed in ${installDir} (node_modules present and package-lock.json matches package.json) — skipping npm install.` };
+  }
+  // BVF scaffold guarantee (§3 step 1, shared with §1 step 3):
+  // this runs bare `npm install` and escapes to the repo root
+  // identically when there is no package.json — ensure the install
+  // dir owns one first (same shared helper as
+  // install_applet_package). --prefix pins npm to the install dir
+  // even if the write races/fails.
+  await ensureScaffoldForInstall(installDir, sessionId);
+  // Post-install verification (BVF §3 step 1): exit 0 alone is not
+  // success — every declared dependency must be present under this
+  // dir's node_modules, or the install did not land here.
+  const verifyDepsInstall = async (): Promise<string | null> => {
+    // Same dep set as the M6 skip above (dependencies +
+    // devDependencies): peerDependencies are NOT auto-installed by
+    // npm under --legacy-peer-deps, so they must not fail this check.
+    const declaredAfter = [...(await readDeclaredPackageNames(installDir, ['dependencies', 'devDependencies']))];
+    const depsChecks = await verifyInstalledPackages(installDir, declaredAfter);
+    const depsMissing = depsChecks.filter((c) => !c.present);
+    return depsMissing.length > 0
+      ? `npm install reported success but ${depsMissing.map((m) => m.name).join(', ')} is not present in ${installDir}/node_modules — the install did not land in this session project. Check that ${installDir}/package.json exists and re-run install_applet_dependencies.`
+      : null;
+  };
+  const invalidateAfterInstall = (): void => {
+    // BVF compile (plan §3 step 3a): a successful install changed
+    // node_modules under installDir, so drop the cached check
+    // verdicts for it (and the session dir, when installDir is a
+    // subdirectory of it) — otherwise the next compile/lint
+    // replays the pre-install result.
+    invalidateProjectCheckCache(installDir);
+    invalidateTscRunCache(installDir);
+    if (installDir !== sessionDir) {
+      invalidateProjectCheckCache(sessionDir);
+      invalidateTscRunCache(sessionDir);
+    }
+  };
+  try {
+    const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+    const depsError = await verifyDepsInstall();
+    if (depsError) return { success: false, error: depsError };
+    invalidateAfterInstall();
+    return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
+  } catch (firstErr: unknown) {
+    // M6: the second full install with --legacy-peer-deps only
+    // helps for an actual peer-dependency conflict — retry only
+    // when the first failure's output names one; anything else
+    // fails fast instead of paying a second 120 s install.
+    const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
+    const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
+    const firstOutput = `${firstStdout}\n${firstStderr}\n${firstMessage}`;
+    if (!/ERESOLVE|Could not resolve dependency|peer dep/i.test(firstOutput)) {
+      return { success: false, error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
+    }
+    try {
+      const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+      const depsError = await verifyDepsInstall();
+      if (depsError) return { success: false, error: depsError };
+      invalidateAfterInstall();
+      return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
+    } catch (legacyErr: unknown) {
+      const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+      const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : undefined;
+      return { success: false, error: `npm install failed: ${message}`, stderr };
+    }
+  }
+}
+
 /** Run the session project's test/build script. Exported for tests and
  * for verifyBuiltSite (apiOrchestrator.ts). Returns `{ error }` for
  * owner / session refusals (same shape as run_command), otherwise a
@@ -6194,22 +6350,56 @@ export async function runProjectScript(
     }
     return { success: false, message: `Cannot run ${kind} — package.json could not be read: ${err instanceof Error ? err.message : String(err)}`, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
   }
-  const runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+  // F2: a missing node_modules must not hard-fail the run — install
+  // first (shared ensureDepsInstalled, same owner gate as this
+  // function — the install inherits the owner control, no new
+  // privilege). `autoInstalled` is reported in the final message so
+  // the orchestrator can tell an install happened before the run.
+  let autoInstalled = false;
+  const installDepsOrFail = async (): Promise<{ error: string } | null> => {
+    const installed = await ensureDepsInstalled(projectDir, execCtx?.sessionId ?? 'session');
+    if (!installed.success) {
+      return { error: `Cannot run ${kind} — automatic install of this session project's dependencies failed: ${installed.error}` };
+    }
+    if (!installed.skipped) autoInstalled = true;
+    return null;
+  };
+  let runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
   if ('noScript' in runner) {
     return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
   }
   if ('noRunner' in runner) {
-    return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+    // F2: a missing local runner binary (vitest/jest/vite) usually
+    // means the deps were never installed — the resolver fails
+    // BEFORE the node_modules check below, so install once here and
+    // re-resolve. A --watch script never takes this branch: its
+    // message names --watch, not a missing install, so it still
+    // fails honestly below. A binary still missing after a
+    // successful install also fails honestly with the re-resolved
+    // message (it names install_applet_dependencies for the user).
+    if (runner.message.includes('is not installed in this session project')) {
+      const installFailure = await installDepsOrFail();
+      if (installFailure) {
+        return { success: false, message: installFailure.error, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+      }
+      runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+      if ('noScript' in runner) {
+        return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
+      }
+    }
+    if ('noRunner' in runner) {
+      return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+    }
   }
   const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
   if (!hasLocalNodeModules) {
-    return {
-      success: false,
-      message: `Cannot run ${kind} — this session project has no node_modules. Run install_applet_dependencies first to install the project's dependencies, then re-run run_${kind === 'test' ? 'tests' : 'build'}.`,
-      output: '',
-      exitCode: -1,
-      durationMs: Date.now() - startedAt,
-    };
+    // F2 (the :6015 site): the project has a runnable script but no
+    // node_modules — auto-install once, then run. Only a failed
+    // install fails, honestly, naming the install error.
+    const installFailure = await installDepsOrFail();
+    if (installFailure) {
+      return { success: false, message: installFailure.error, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+    }
   }
   const timeoutMs = opts?.timeoutMs ?? (kind === 'test' ? RUN_TESTS_TIMEOUT_MS : RUN_BUILD_TIMEOUT_MS);
   const commandLabel = `${runner.command} ${runner.argv.join(' ')}`.trim();
@@ -6246,9 +6436,13 @@ export async function runProjectScript(
     ? ` (${counts.passed !== undefined ? `${String(counts.passed)} passed` : ''}${counts.passed !== undefined && counts.failed !== undefined ? ', ' : ''}${counts.failed !== undefined ? `${String(counts.failed)} failed` : ''})`
     : '';
   const timeoutNote = timedOut ? ` — timed out after ${String(timeoutMs)}ms` : '';
+  // F2: say so when the run only happened because deps were
+  // auto-installed first — the orchestrator (and the user) must be
+  // able to tell an install happened before the run.
+  const autoInstalledNote = autoInstalled ? ' (dependencies auto-installed before the run)' : '';
   return {
     success,
-    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}`,
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}${autoInstalledNote}`,
     output: tailProjectScriptOutput(combined.trim()),
     exitCode,
     durationMs,
@@ -7483,105 +7677,11 @@ export async function executeServerTool(
         } catch {
           return { error: `install_applet_dependencies: directory '${rawDir}' does not exist.` };
         }
-        // M6: skip a full reinstall when node_modules is already there
-        // and package-lock.json matches package.json — a repeated call
-        // used to pay a full dependency resolution + download every time.
-        // Audit #4: the lockfile match alone does not prove the packages
-        // are actually on disk — a partial/corrupt node_modules (a
-        // deleted dep folder, an interrupted install) satisfied the old
-        // skip and could never be repaired through this tool. Every
-        // declared direct dependency/devDependency must resolve to a
-        // directory under node_modules before skipping; any missing dep
-        // runs the real install.
-        const nodeModulesPresent = await fs.stat(path.join(installDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
-        let declaredDepsPresent = false;
-        if (nodeModulesPresent) {
-          try {
-            const pkgForDeps: unknown = JSON.parse(await fs.readFile(path.join(installDir, 'package.json'), 'utf-8')) as unknown;
-            if (isRecord(pkgForDeps)) {
-              const names: string[] = [];
-              for (const section of ['dependencies', 'devDependencies']) {
-                const rec = pkgForDeps[section];
-                if (isRecord(rec)) names.push(...Object.keys(rec));
-              }
-              declaredDepsPresent = await Promise.all(names.map((n) =>
-                fs.stat(path.join(installDir, 'node_modules', ...n.split('/'))).then((s) => s.isDirectory()).catch(() => false),
-              )).then((flags) => flags.every(Boolean));
-            }
-          } catch { declaredDepsPresent = false; }
-        }
-        if (nodeModulesPresent && declaredDepsPresent && (await packageLockMatchesPackageJson(path.join(installDir, 'package.json'), path.join(installDir, 'package-lock.json')))) {
-          return { success: true, skipped: true, message: `Dependencies already installed in ${installDir} (node_modules present and package-lock.json matches package.json) — skipping npm install.` };
-        }
-        // BVF scaffold guarantee (§3 step 1, shared with §1 step 3):
-        // this runs bare `npm install` and escapes to the repo root
-        // identically when there is no package.json — ensure the install
-        // dir owns one first (same shared helper as
-        // install_applet_package). --prefix pins npm to the install dir
-        // even if the write races/fails.
-        await ensureScaffoldForInstall(installDir, execCtx?.sessionId ?? 'session');
-        // Post-install verification (BVF §3 step 1): exit 0 alone is not
-        // success — every declared dependency must be present under this
-        // dir's node_modules, or the install did not land here.
-        const verifyDepsInstall = async (): Promise<string | null> => {
-          // Same dep set as the M6 skip above (dependencies +
-          // devDependencies): peerDependencies are NOT auto-installed by
-          // npm under --legacy-peer-deps, so they must not fail this check.
-          const declaredAfter = [...(await readDeclaredPackageNames(installDir, ['dependencies', 'devDependencies']))];
-          const depsChecks = await verifyInstalledPackages(installDir, declaredAfter);
-          const depsMissing = depsChecks.filter((c) => !c.present);
-          return depsMissing.length > 0
-            ? `npm install reported success but ${depsMissing.map((m) => m.name).join(', ')} is not present in ${installDir}/node_modules — the install did not land in this session project. Check that ${installDir}/package.json exists and re-run install_applet_dependencies.`
-            : null;
-        };
-        try {
-          const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
-          const depsError = await verifyDepsInstall();
-          if (depsError) return { error: depsError };
-          // BVF compile (plan §3 step 3a): a successful install changed
-          // node_modules under installDir, so drop the cached check
-          // verdicts for it (and the session dir, when installDir is a
-          // subdirectory of it) — otherwise the next compile/lint
-          // replays the pre-install result.
-          invalidateProjectCheckCache(installDir);
-          invalidateTscRunCache(installDir);
-          if (installDir !== owned.dir) {
-            invalidateProjectCheckCache(owned.dir);
-            invalidateTscRunCache(owned.dir);
-          }
-          return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
-        } catch (firstErr: unknown) {
-          // M6: the second full install with --legacy-peer-deps only
-          // helps for an actual peer-dependency conflict — retry only
-          // when the first failure's output names one; anything else
-          // fails fast instead of paying a second 120 s install.
-          const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
-          const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
-          const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
-          const firstOutput = `${firstStdout}\n${firstStderr}\n${firstMessage}`;
-          if (!/ERESOLVE|Could not resolve dependency|peer dep/i.test(firstOutput)) {
-            return { error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
-          }
-          try {
-            const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
-            const depsError = await verifyDepsInstall();
-            if (depsError) return { error: depsError };
-            // BVF compile (plan §3 step 3a): same invalidation as the
-            // first-attempt success above — the install changed
-            // node_modules, so the cached verdicts must go.
-            invalidateProjectCheckCache(installDir);
-            invalidateTscRunCache(installDir);
-            if (installDir !== owned.dir) {
-              invalidateProjectCheckCache(owned.dir);
-              invalidateTscRunCache(owned.dir);
-            }
-            return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
-          } catch (legacyErr: unknown) {
-            const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
-            const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : undefined;
-            return { error: `npm install failed: ${message}`, stderr };
-          }
-        }
+        // F2: the install itself lives in ensureDepsInstalled (shared
+        // with runProjectScript's auto-install, so the tool and the
+        // run path can never drift apart) — this case keeps only
+        // the ownership / confinement / existence gates above.
+        return await ensureDepsInstalled(installDir, execCtx?.sessionId ?? 'session', owned.dir);
       }
 
       case 'compile_applet': {
