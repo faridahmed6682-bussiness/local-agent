@@ -27,12 +27,12 @@
 //   - The gate (`hasAnyRouterKey`) ALREADY isolates per provider: it
 //     returns true when any provider has a key, remembers a per-provider
 //     read failure, and throws KEY_POOL_READ_FAILED only when no provider
-//     yielded a key. Its read count is bounded (4 attempts per failing
+//     yielded a key. Its read count is bounded (3 attempts per failing
 //     provider, short-circuit on the first healthy one).
 //   - `readPoolKeysForCall` / `listRouterKeys` throw KEY_POOL_READ_FAILED
 //     per provider (the unwrapped throw site the fix must contain).
 //   - `routeChatCompletion` on TOTAL outage already fails honestly with
-//     KEY_POOL_READ_FAILED at the gate, without re-reading (12 reads).
+//     KEY_POOL_READ_FAILED at the gate, without re-reading (9 reads).
 //   - `routeChatCompletion` with NO keys at all fails with the distinct
 //     NO_PROVIDER_KEYS code.
 // SPEC-ONLY checks (marked `specCheck`) cover the turn-level isolation
@@ -270,8 +270,8 @@ async function main(): Promise<void> {
       setFailures('gemini');
       fakeDb.resetCounts();
       await assert.rejects(readPoolKeysForCall(UID, 'gemini'), (err: unknown) => isKeyPoolReadFailed(err));
-      // 1 initial read + 3 retries, then the coded error.
-      assert.equal(fakeDb.readCounts.get('gemini'), 4, `gemini must be retried 4x, got ${String(fakeDb.readCounts.get('gemini'))}`);
+      // 1 initial read + 2 retries (3 attempts total), then the coded error.
+      assert.equal(fakeDb.readCounts.get('gemini'), 3, `gemini must be read 3x (3 attempts total), got ${String(fakeDb.readCounts.get('gemini'))}`);
       const groqRows = await readPoolKeysForCall(UID, 'groq');
       assert.equal(groqRows.length, 1, 'healthy groq pool must still read');
       assert.equal(fakeDb.readCounts.get('groq'), 1);
@@ -282,9 +282,9 @@ async function main(): Promise<void> {
       setFailures('gemini');
       fakeDb.resetCounts();
       assert.equal(await hasAnyRouterKey('legacy', 'legacy', UID), true);
-      // Gemini retried 4x, groq read once and short-circuits — openrouter
+      // Gemini read 3x (3 attempts total), groq read once and short-circuits — openrouter
       // is never touched.
-      assert.equal(fakeDb.readCounts.get('gemini'), 4);
+      assert.equal(fakeDb.readCounts.get('gemini'), 3);
       assert.equal(fakeDb.readCounts.get('groq'), 1);
       assert.equal(fakeDb.readCounts.get('openrouter') ?? 0, 0);
       setFailures();
@@ -306,11 +306,11 @@ async function main(): Promise<void> {
       setFailures('gemini', 'groq', 'openrouter');
       fakeDb.resetCounts();
       await assert.rejects(hasAnyRouterKey('legacy', 'legacy', UID), (err: unknown) => isKeyPoolReadFailed(err));
-      // 3 providers x (1 + 3 retries) = 12 reads, no more.
-      assert.equal(fakeDb.readCounts.get('gemini'), 4);
-      assert.equal(fakeDb.readCounts.get('groq'), 4);
-      assert.equal(fakeDb.readCounts.get('openrouter'), 4);
-      assert.equal(fakeDb.totalReads(), 12);
+      // 3 providers x 3 attempts = 9 reads, no more.
+      assert.equal(fakeDb.readCounts.get('gemini'), 3);
+      assert.equal(fakeDb.readCounts.get('groq'), 3);
+      assert.equal(fakeDb.readCounts.get('openrouter'), 3);
+      assert.equal(fakeDb.totalReads(), 9);
       setFailures();
     });
 
@@ -330,9 +330,9 @@ async function main(): Promise<void> {
         routeChatCompletion({ model: GROQ_MODEL, messages: [{ role: 'user', content: 'hi' }], ownerKey: 'legacy', googleSub: UID }),
         (err: unknown) => codeOf(err) === KEY_POOL_READ_FAILED_CODE,
       );
-      // The gate throws after 12 reads; the chain builder never runs,
+      // The gate throws after 9 reads; the chain builder never runs,
       // so the turn adds no further pool reads.
-      assert.equal(fakeDb.totalReads(), 12, `expected 12 pool reads on total outage, got ${String(fakeDb.totalReads())}`);
+      assert.equal(fakeDb.totalReads(), 9, `expected 9 pool reads on total outage, got ${String(fakeDb.totalReads())}`);
       setFailures();
     });
 
@@ -378,8 +378,8 @@ async function main(): Promise<void> {
         assert.ok(fetchCalls[0].url.includes('api.groq.com'), `provider call must go to groq, got ${fetchCalls[0].url}`);
         assert.ok(!fetchCalls[0].url.includes('generativelanguage.googleapis.com'), 'the failing gemini provider must never be called');
         assert.ok(fetchCalls[0].authorization.startsWith('Bearer gsk_'), 'the groq call must carry a groq pool key (prefix only)');
-        // Gate (gemini 4 + groq 1) + chain build (gemini 4 + groq 1 +
-        // openrouter 1) + per-model list (groq 1) = 12 reads; the fix
+        // Gate (gemini 3 + groq 1) + chain build (gemini 3 + groq 1 +
+        // openrouter 1, cached) + per-model list (groq 0, cached) = 9 reads; the fix
         // must not re-read every provider's pool doc per model.
         assert.ok(fakeDb.totalReads() <= 16, `turn must stay bounded on pool reads, got ${String(fakeDb.totalReads())}`);
         return 'pass';
