@@ -84,6 +84,15 @@ export function normalizePlanFile(raw: string, sessionId?: string | null): strin
   }
   if (isProtectedWorkspaceFile(f)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
+  // PAR-M1 (same rule as parallelBuild.normalizePlanFile — the duplicate
+  // copy this function is): any other relative path with a directory
+  // component is a real file (components/Navbar.tsx, lib/utils.ts, ...) —
+  // the old code dropped it, so a plan naming nested files lost them
+  // before any coder or the tasks.md list ever saw them.
+  // sessionFileTarget places it under projects/<session>/; the executor
+  // ownership guard still enforces foreign paths. Bare names keep the
+  // site-asset allowlist below, so a stray word never becomes a file.
+  if (f.includes('/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
     if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
@@ -93,8 +102,12 @@ export function normalizePlanFile(raw: string, sessionId?: string | null): strin
 
 /** Every file path the plan names (normalised, deduped, in plan order). */
 export function extractPlanFiles(planText: string, sessionId?: string | null): string[] {
-  const found: string[] = [];
+  const found: [number, string][] = [];
   const seen = new Set<string>();
+  const collect = (idx: number, raw: string): void => {
+    const f = normalizePlanFile(raw, sessionId);
+    if (f && !seen.has(f)) { seen.add(f); found.push([idx, f]); }
+  };
   // With a session, bare scaffold names (package.json / tsconfig.json /
   // vite.config.ts) and bare index.html are session-targeted files too —
   // match them alongside the projects//src/-prefixed paths so tasks.md
@@ -106,10 +119,28 @@ export function extractPlanFiles(planText: string, sessionId?: string | null): s
     : /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(planText || ''))) {
-    const f = normalizePlanFile(m[1], sessionId);
-    if (f && !seen.has(f)) { seen.add(f); found.push(f); }
+    collect(m.index, m[1]);
   }
-  return found;
+  // PAR-M1 (same nested-path acceptance as the normaliser above, and as
+  // parallelBuild.minePlanFiles): a relative path with a directory
+  // component that is neither projects/- nor src/-prefixed
+  // (components/Navbar.tsx, lib/utils.ts) is a real file — the old
+  // prefixed-only regex never matched it, so it was dropped from the
+  // file list even though normalizePlanFile now accepts it. The
+  // preceding-char guard keeps this from matching the TAIL of a longer
+  // path (components/Card.tsx inside projects/sess/src/components/
+  // Card.tsx is the same file, not a second one — the prefixed pass
+  // already caught the full path) or of a dotted name (config.ts
+  // inside vite.config.ts).
+  const nestedRe = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:html|css|js|ts|tsx|json))\b/g;
+  while ((m = nestedRe.exec(planText || ''))) {
+    const prev = m.index > 0 ? (planText || '')[m.index - 1] : '';
+    if (prev === '/' || prev === '.' || /[A-Za-z0-9_-]/.test(prev)) continue;
+    collect(m.index, m[1]);
+  }
+  // The two passes run separately, so merge in plan order (a nested path
+  // named early in the plan must not sort after a bare name named later).
+  return found.sort((a, b) => a[0] - b[0]).map(([, f]) => f);
 }
 
 export interface PlanSanity {
