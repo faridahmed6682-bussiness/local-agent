@@ -37,6 +37,11 @@ import {
   saveTurnCheckpoint,
   markSessionResumeStarted,
   markSessionResumeFinished,
+  checkpointAgeMs,
+  formatCheckpointAgeMs,
+  isCheckpointStaleForResume,
+  markStaleInterruptedCheckpoint,
+  RESUME_STALENESS_MS,
   syncTurnCheckpointData,
   recordTurnFailedApi,
   recordTurnFailedFile,
@@ -10213,7 +10218,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
  * skipped here because `startJobWorker()` re-queues and drives them.
  */
 export async function resumeInterruptedChatTurns(): Promise<number> {
-  const interrupted = await listInterruptedTurnCheckpoints().catch(() => []);
+  // Enumerate ALL running checkpoints (no bound here): the staleness
+  // decision is made per-checkpoint below via isCheckpointStaleForResume,
+  // so stale ones are MARKED interrupted (retired on disk, still
+  // explicitly resumable) instead of silently skipped at every boot.
+  // The lister's maxAgeMs default (MAX_BOOT_RESUME_AGE_MS) still bounds
+  // its other callers, and the effective boot bound stays
+  // RESUME_STALENESS_MS, enforced in the loop below.
+  const interrupted = await listInterruptedTurnCheckpoints(Number.MAX_SAFE_INTEGER).catch(() => []);
   if (!interrupted.length) return 0;
 
   const jobs = await listJobs().catch(() => []);
@@ -10225,6 +10237,24 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
   for (const cp of interrupted) {
     if (cp.jobId && activeJobIds.has(cp.jobId)) continue;
     if (getActiveTurnForSession(cp.sessionId)) continue;
+    // Boot-resume staleness bound (2026-12-06): never re-drive a
+    // checkpoint older than RESUME_STALENESS_MS headlessly. Mark it
+    // interrupted instead — it stays on disk for explicit user resume.
+    // Job-owned and already-active turns above are untouched: they are
+    // not auto-resumed by this path in the first place.
+    if (isCheckpointStaleForResume(cp)) {
+      const ageText = formatCheckpointAgeMs(checkpointAgeMs(cp));
+      const boundText = formatCheckpointAgeMs(RESUME_STALENESS_MS);
+      console.log(
+        `[turnState] Skipping stale interrupted turn ${cp.turnId} for session ${cp.sessionId} ` +
+        `(last updated ${ageText} ago, older than the ${boundText} boot-resume bound) — ` +
+        `marking it interrupted, not auto-resuming.`,
+      );
+      await markStaleInterruptedCheckpoint(cp).catch((err) => {
+        console.error(`[turnState] Failed to mark stale interrupted turn ${cp.turnId} as interrupted:`, err);
+      });
+      continue;
+    }
     resumed++;
     const headlessRes: OrchestratedChatResponse = {
       setHeader() {},

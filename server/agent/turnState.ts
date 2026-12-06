@@ -314,21 +314,88 @@ export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTu
   }
 }
 
-/** Maximum age of a checkpoint the automatic boot resume will
- * re-drive (Fix 4 / F5a staleness bound, 2026-12-06). A turn
- * interrupted overnight — server restart / Render redeploy while the
- * user sleeps — must still resume in the morning, so the bound is a
- * full day, not an hour. But a checkpoint older than a day is stale
- * context: the prompt, the key pools and the pairing may all have
- * moved on, and headless re-driving it risks repeating the clone
- * incident's Shaadi resume (boot resume re-drove a days-old
- * 'running' checkpoint for the wrong session). The identity TTL
- * (30 days, GOOGLE_IDENTITY_TTL_MS) is a different, much looser
- * bound — this one is about the TURN being fresh enough to resume
- * unattended. Callers that list checkpoints for a manual,
- * user-initiated resume may pass a larger maxAgeMs; the boot path
- * uses this default. */
-export const MAX_BOOT_RESUME_AGE_MS = 24 * 60 * 60 * 1000;
+/**
+ * Boot-resume staleness bound (2026-12-06): `resumeInterruptedChatTurns`
+ * re-drives persisted `'running'` checkpoints headlessly at boot.
+ * Without a bound, a restart re-runs arbitrarily old interrupted turns —
+ * unrequested autonomous work spending the user's keys (most likely
+ * mechanism behind the 2026-12-06 ~04:17 resume of the old Shaadi
+ * Mubarak checkpoint, session_72167ec6b6594a53b0847fa2069c5a69).
+ * Only checkpoints updated within this window are auto-resumed; older
+ * ones are marked interrupted (status `'error'`, see
+ * `markStaleInterruptedCheckpoint`) and left on disk for explicit
+ * user resume. Overridable via NEXUS_RESUME_STALENESS_MS (milliseconds).
+ *
+ * A turn interrupted overnight — server restart / Render redeploy while
+ * the user sleeps — must still resume in the morning, so the bound is a
+ * full day, not an hour. The identity TTL (30 days,
+ * GOOGLE_IDENTITY_TTL_MS) is a different, much looser bound — this one
+ * is about the TURN being fresh enough to resume unattended.
+ */
+export const RESUME_STALENESS_MS: number = (() => {
+  const fromEnv = Number(process.env.NEXUS_RESUME_STALENESS_MS);
+  return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : 24 * 60 * 60 * 1000;
+})();
+
+/** Alias kept for the key-path Fix 4 callers/tests: the boot-resume
+ * bound is RESUME_STALENESS_MS — one value, single source of truth. */
+export const MAX_BOOT_RESUME_AGE_MS = RESUME_STALENESS_MS;
+
+/** Age of a checkpoint in ms, measured from its last update (`updatedAt`, falling back to `startedAt`). */
+export function checkpointAgeMs(
+  record: Pick<PersistedTurnRecord, 'updatedAt' | 'startedAt'>,
+  now = Date.now(),
+): number {
+  const last = typeof record.updatedAt === 'number' && record.updatedAt > 0
+    ? record.updatedAt
+    : record.startedAt;
+  return now - last;
+}
+
+/** Human-readable age, e.g. `25.0h` or `3.2d`, for boot logs and the stale note. */
+export function formatCheckpointAgeMs(ageMs: number): string {
+  if (ageMs >= 2 * 24 * 60 * 60 * 1000) return `${(ageMs / (24 * 60 * 60 * 1000)).toFixed(1)}d`;
+  return `${(ageMs / (60 * 60 * 1000)).toFixed(1)}h`;
+}
+
+/** True when a checkpoint is older than the boot-resume bound and must NOT be auto-resumed.
+ * A non-finite age (both timestamps missing/non-numeric) reads as stale — fail closed,
+ * matching the lister's own fail-closed handling below (re-audit follow-up B2). */
+export function isCheckpointStaleForResume(
+  record: Pick<PersistedTurnRecord, 'updatedAt' | 'startedAt'>,
+  now = Date.now(),
+): boolean {
+  const age = checkpointAgeMs(record, now);
+  return !Number.isFinite(age) || age > RESUME_STALENESS_MS;
+}
+
+/**
+ * Mark a stale interrupted checkpoint as interrupted-with-error so no
+ * later boot re-drives it headlessly. The record stays on disk with its
+ * prompt, files and snapshot intact, and status `'error'` is still
+ * accepted by the explicit-resume path (`handleOrchestratedChat` treats
+ * `'error'` checkpoints as resumable), so the user can still resume it
+ * explicitly with "Continue".
+ */
+export async function markStaleInterruptedCheckpoint(
+  record: PersistedTurnRecord,
+  now = Date.now(),
+): Promise<void> {
+  const ageMs = checkpointAgeMs(record, now);
+  const ageText = formatCheckpointAgeMs(ageMs);
+  const boundText = formatCheckpointAgeMs(RESUME_STALENESS_MS);
+  const note =
+    `Skipped as stale at boot: this interrupted turn was last updated ${ageText} ago, ` +
+    `older than the ${boundText} boot-resume bound, so it was not auto-resumed. ` +
+    `Resume it explicitly (e.g. "Continue") to pick it up again.`;
+  await saveTurnCheckpoint({
+    ...record,
+    status: 'error',
+    finalError: note,
+    finishedAt: now,
+    activityLogs: [...(record.activityLogs ?? []), note],
+  });
+}
 
 export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT_RESUME_AGE_MS): Promise<PersistedTurnRecord[]> {
   const dir = getCheckpointsDir();
