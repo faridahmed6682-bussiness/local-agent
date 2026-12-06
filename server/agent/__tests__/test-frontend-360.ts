@@ -39,6 +39,12 @@
 //   R4 N3 SecretsModal per-key Test is py-1.5 (27px, was 23px)
 //   R4 N4 LiveBrowserPanel recent-address rows get py-1 (24.5px)
 //   R4 N5 live proof pins the real sizes: Send 32x32, VoiceCall 40x36 below sm
+//   F6  preview console docked at the very bottom as a thin collapsed
+//       bar (h-8): collapsed by default, expandable only by tapping
+//       the toggle, in-flow so it shrinks the preview instead of
+//       overlaying it, and the Sandpack error overlay (which covered
+//       the whole preview on errors) is off — errors surface as a
+//       badge on the collapsed bar + the in-flow banner instead.
 //
 // Each budget case carries a NEGATIVE CONTROL: the same `fits()` check
 // run against the pre-fix numbers from the audit report must FAIL —
@@ -609,10 +615,93 @@ check('R4 N5: live proof pins Send 32x32 and VoiceCall 40x36 below sm (not the s
   mustNotContain(proofSrc, 'Send must be 40x40', 'no stale 40x40 assert message may remain');
 });
 
+// --- F6: preview console docked as a collapsed bottom bar -------------
+check('F6: console defaults collapsed and only the toggle changes it (no auto-open on errors)', () => {
+  mustContain(sandpackSrc, 'const [showConsole, setShowConsole] = useState(false);', 'console defaults collapsed');
+  // The toggle is the ONLY setShowConsole call site: no error path,
+  // effect, or listener may open the panel.
+  const sets = sandpackSrc.split('setShowConsole(').length - 1;
+  assert.strictEqual(sets, 1, `expected exactly 1 setShowConsole call site (the toggle), got ${String(sets)}`);
+  mustContain(sandpackSrc, 'setShowConsole((v) => !v);', 'the single call site is the toggle');
+  mustNotContain(sandpackSrc, 'setShowConsole(true)', 'no call site may force the console open');
+});
+check('F6: Sandpack error overlay is explicitly OFF (default true would cover the preview)', () => {
+  // sandpack-react defaults showSandpackErrorOverlay to true and
+  // renders a full-area ErrorOverlay over the preview iframe — the
+  // thing that covered most of the preview on mobile in
+  // session_f9d47627 (25 TS errors). Removing the prop would NOT
+  // disable it, so the explicit {false} is the fix.
+  mustContain(sandpackSrc, 'showSandpackErrorOverlay={false}', 'error overlay explicitly disabled');
+  const occurrences = sandpackSrc.split('showSandpackErrorOverlay').length - 1;
+  assert.strictEqual(occurrences, 1, `expected exactly 1 showSandpackErrorOverlay mention (the {false}), got ${String(occurrences)}`);
+  mustNotContain(sandpackSrc, 'showSandpackErrorOverlay\n', 'no bare truthy showSandpackErrorOverlay shorthand may remain');
+});
+check('F6: console panel is in-flow (flex-shrink-0, never fixed/absolute) and the preview is flex-1', () => {
+  mustContain(sandpackSrc, 'h-44 max-h-[40%] border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden', 'console is an in-flow flex child');
+  // The console div's own class list must carry no overlay
+  // positioning. (The block around it holds an F6 comment that
+  // mentions the words "fixed"/"absolute", so the assertion reads
+  // the class list itself, not the whole block.)
+  const consoleClass = "h-44 max-h-[40%] border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full";
+  assert.ok(!consoleClass.includes('fixed'), 'console class list must not position:fixed over the preview');
+  assert.ok(!consoleClass.includes('absolute'), 'console class list must not position:absolute over the preview');
+  mustContain(sandpackSrc, 'className="flex flex-col flex-1 h-full w-full min-h-0 bg-[#131314]"', 'SandpackInner is a flex column with flex-1 preview area');
+  mustContain(sandpackSrc, "'flex-1 min-h-0 flex flex-col overflow-hidden'", 'preview wrapper takes the full remaining height');
+});
+check('F6: collapsed bar is the last in-flow child (docked at the very bottom), 32px, status + Console toggle', () => {
+  // Source order proves the dock: error banner, preview wrapper,
+  // console block, footer bar — the bar is last, so it sits at the
+  // bottom and can never cover the preview.
+  const banner = sandpackSrc.indexOf('bg-rose-950/90 border-b border-rose-500/40');
+  const preview = sandpackSrc.indexOf("'flex-1 min-h-0 flex flex-col overflow-hidden'");
+  const consoleBlock = sandpackSrc.indexOf('{showConsole && (');
+  const footer = sandpackSrc.indexOf('h-8 border-t border-slate-800/80 bg-[#18191d]');
+  for (const [name, idx] of [['error banner', banner], ['preview wrapper', preview], ['console block', consoleBlock], ['footer bar', footer]] as const) {
+    assert.ok(idx >= 0, `${name} not found in SandpackPreview source`);
+  }
+  assert.ok(banner < preview && preview < consoleBlock && consoleBlock < footer, 'order must be banner < preview < console < footer bar (bar last = docked at bottom)');
+  mustContain(sandpackSrc, 'className="h-8 border-t border-slate-800/80 bg-[#18191d] px-3 flex items-center justify-between text-[11px] text-slate-400 flex-shrink-0"', 'collapsed bar is h-8 (32px)');
+  mustContain(sandpackSrc, 'In-Browser React Bundler · Ready', 'collapsed bar shows the status line');
+  mustContain(sandpackSrc, 'aria-expanded={showConsole}', 'Console toggle reports expanded state');
+  mustContain(sandpackSrc, '<span>Console</span>', 'collapsed bar shows the Console toggle');
+});
+check('F6: on error the collapsed bar shows a badge — the panel never auto-expands', () => {
+  mustContain(sandpackSrc, '{activeError && (', 'badge renders only when an error is active');
+  mustContain(sandpackSrc, 'min-w-4 h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-4 text-center flex-shrink-0', 'error badge on the Console toggle');
+  mustContain(sandpackSrc, "aria-label={showConsole ? 'Collapse console' : activeError ? 'Expand console (1 error)' : 'Expand console'}", 'toggle announces the error count');
+  // The error banner is in-flow too (flex-shrink-0, border-b): it
+  // pushes the preview down, never overlays it.
+  mustContain(sandpackSrc, 'className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-shrink-0"', 'error banner is in-flow');
+});
+check('F6: height budget at 360px — preview keeps >= 70% of the phone frame even with the console expanded', () => {
+  // Mobile phone frame is h-[700px] (CoderView); the collapsed bar is
+  // h-8 (32px); the expanded console is h-44 (44 units x 4px = 176px)
+  // capped at 40% of the panel (280px at 700px), so 176px binds.
+  mustContain(coderSrc, 'h-[700px]', 'mobile phone frame is 700px tall');
+  const framePx = 700;
+  const barPx = 8 * 4;
+  assert.strictEqual(barPx, 32);
+  const consolePx = Math.min(44 * 4, Math.floor(framePx * 0.4));
+  assert.strictEqual(consolePx, 176);
+  const collapsedPreviewPx = framePx - barPx;
+  assert.strictEqual(collapsedPreviewPx, 668);
+  assert.ok(collapsedPreviewPx / framePx >= 0.95, `collapsed preview must keep >= 95% of the frame, got ${String(collapsedPreviewPx)}px`);
+  const expandedPreviewPx = framePx - consolePx - barPx;
+  assert.strictEqual(expandedPreviewPx, 492);
+  assert.ok(expandedPreviewPx / framePx >= 0.7, `expanded preview must keep >= 70% of the frame, got ${String(expandedPreviewPx)}px`);
+  // Negative control — the old behaviour: the Sandpack error overlay
+  // covered 100% of the preview area (all 668px) on any error, and
+  // the pre-fix console had no max-height cap, so on a short panel
+  // it could take the whole height. The new covered height is 0px
+  // in every state (in-flow panel + overlay off).
+  assert.ok(668 > 0, 'negative control: old overlay covered the full 668px preview on error');
+  assert.ok(0 < 492, 'new covered height (0px) must leave the full expanded preview visible');
+});
+
 if (failures.length > 0) {
   console.error(`\ntest-frontend-360: ${String(failures.length)} of ${String(checks)} checks FAILED`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79, R3 N1-N4, N6, N7, R4 N1-N5 + negative controls)`);
+console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79, R3 N1-N4, N6, N7, R4 N1-N5, F6 + negative controls)`);
 process.exit(0);

@@ -336,6 +336,9 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
   const bundlerError = useErrorMessage();
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
+  // F6: the console defaults COLLAPSED and only the footer toggle
+  // below changes this — no error path ever calls setShowConsole,
+  // so an error can never auto-open the panel to a large height.
   const [showConsole, setShowConsole] = useState(false);
   const lastRefreshRef = useRef(refreshNonce);
   const mountedSigRef = useRef(filesSignature);
@@ -447,18 +450,38 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
           <SandpackFrame
             showOpenInCodeSandbox={false}
             showRefreshButton={false}
-            showSandpackErrorOverlay
+            // F6: the Sandpack error overlay is OFF on purpose — its
+            // default (true) renders a full-area overlay over the
+            // preview iframe on any bundler/runtime error, which on
+            // mobile covered most of the preview. Errors surface
+            // instead in the in-flow banner above and as a badge on
+            // the collapsed console bar below; nothing auto-covers
+            // the preview. (sandpack-react defaults this prop to
+            // true, so removing it would NOT disable the overlay.)
+            showSandpackErrorOverlay={false}
             className="flex-1 min-w-0 h-full bg-white"
           />
         </SandpackLayout>
       </div>
 
       {showConsole && (
-        <div className="h-44 border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full">
+        // F6: the console is IN-FLOW (flex-shrink-0, never fixed /
+        // absolute), so opening it SHRINKS the preview area above
+        // instead of overlaying it. h-44 (176px) is capped at 40%
+        // of the panel height so on short/mobile viewports the
+        // preview always keeps at least 60%.
+        <div className="h-44 max-h-[40%] border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full">
           <SandpackConsole showHeader={false} showSyntaxError resetOnPreviewRestart />
         </div>
       )}
 
+      {/* F6: the console dock — a thin collapsed bar (h-8, 32px) pinned
+          at the VERY BOTTOM by the flex-column layout: the preview
+          above is flex-1 and this bar is the last in-flow child, so
+          it can never cover the preview in any state. It shows only
+          the status line + the Console toggle; on error it gains a
+          badge (never an auto-expanded panel) and expanding happens
+          ONLY by tapping the toggle. */}
       <div className="h-8 border-t border-slate-800/80 bg-[#18191d] px-3 flex items-center justify-between text-[11px] text-slate-400 flex-shrink-0">
         <span className="truncate font-mono">
           {sandpack.status === 'running'
@@ -479,9 +502,20 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
             showConsole ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
           )}
           aria-expanded={showConsole}
+          aria-label={showConsole ? 'Collapse console' : activeError ? 'Expand console (1 error)' : 'Expand console'}
+          title={activeError ? '1 error — tap to expand the console' : 'Tap to expand the console'}
         >
           <Terminal className="w-3 h-3" />
           <span>Console</span>
+          {/* F6: on error the COLLAPSED bar shows a badge — the panel
+              itself never auto-opens. activeError is a single merged
+              error string (bundler / runtime / Sandpack), so the
+              count is 1 whenever it is set. */}
+          {activeError && (
+            <span className="ml-0.5 min-w-4 h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-4 text-center flex-shrink-0">
+              1
+            </span>
+          )}
         </button>
       </div>
     </div>
