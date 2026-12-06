@@ -63,7 +63,7 @@ class FakeMcp {
   respond: Map<string, Record<string, unknown> | Error | Array<Record<string, unknown> | Error>> = new Map();
 
   executor: NonNullable<RepoWorkPublishDeps['executeMcp']> = async (name, args) => {
-    this.calls.push({ name, args });
+    this.calls.push({ name, args: args as Record<string, unknown> });
     let canned = this.respond.get(name);
     if (Array.isArray(canned)) canned = canned.shift();
     if (canned instanceof Error) throw canned;
