@@ -188,10 +188,14 @@ async function main(): Promise<void> {
         'legacy',
       );
       assert.equal(result.claimedCount, 2);
-      const claimed = result.claimed as Array<{ apiKey: string; addedBy?: string | null; googleUid?: string | null }>;
-      assert.ok(claimed.every((k) => k.googleUid === UID_A || k.addedBy === 'pairing-b'));
+      // The claim stamp lives on `googleSub` — the canonical key-record
+      // field (see LegacyKeyStamp in userKeyPools.ts and every
+      // isStoreKeyVisibleToOwner / loadSecrets consumer). `googleUid`
+      // never exists on a key record, so asserting on it always fails.
+      const claimed = result.claimed as Array<{ apiKey: string; addedBy?: string | null; googleSub?: string | null }>;
+      assert.ok(claimed.every((k) => k.googleSub === UID_A || k.addedBy === 'pairing-b'));
       const bKey = claimed.find((k) => k.apiKey.includes('legacy-b'));
-      assert.equal(bKey?.googleUid, undefined);
+      assert.equal(bKey?.googleSub, undefined);
     });
 
     await check('legacy claiming: a bucket already claimed by A is claimed by exactly one account', () => {
@@ -207,7 +211,7 @@ async function main(): Promise<void> {
       // B claiming the same (now A-stamped) bucket claims nothing.
       const second = pools.claimLegacyKeysForGoogleSub(first.claimed, UID_B, 'legacy');
       assert.equal(second.claimedCount, 0);
-      assert.ok(second.claimed.every((k) => (k as { googleUid?: string | null }).googleUid === UID_A));
+      assert.ok(second.claimed.every((k) => (k as { googleSub?: string | null }).googleSub === UID_A));
     });
   } finally {
     pools.setUserKeyPoolsCloudHandleForTests(null);
