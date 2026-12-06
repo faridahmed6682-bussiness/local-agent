@@ -7027,12 +7027,6 @@ export async function executeServerTool(
         // derive what the project is missing (below).
         const owned = await ownedSessionProjectDir(execCtx);
         if ('error' in owned) return { error: owned.error };
-        // BVF §1 step 4: hard gate — a React session with no package.json
-        // has no scaffold to install into (npm would escape to the repo
-        // root); fail loudly instead of reporting a success that landed
-        // nowhere. Non-React sessions pass through unchanged.
-        const missingScaffold = await missingReactScaffold(owned.dir);
-        if (missingScaffold) return { error: reactScaffoldGateMessage('install') };
         let derivedInstall = false;
         if (packages.length === 0) {
           // 2026-12-06: the cheap model emits install calls with no
@@ -7165,6 +7159,15 @@ export async function executeServerTool(
         // otherwise). Belt-and-braces: --prefix pins npm to the session
         // dir even if the write races/fails.
         await ensureScaffoldForInstall(owned.dir, execCtx?.sessionId ?? 'session');
+        // BVF §1 step 4 (integration): the hard gate runs AFTER the
+        // scaffold guarantee, not before it — this case itself creates
+        // the package.json (above), so gating first would reject the
+        // very call that creates it. Only a session whose scaffold is
+        // STILL missing after generation fails loudly here (the plan's
+        // "generator already ran and files still don't exist" backstop).
+        // Non-React sessions pass through unchanged.
+        const missingScaffold = await missingReactScaffold(owned.dir);
+        if (missingScaffold) return { error: reactScaffoldGateMessage('install') };
         const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', owned.dir, ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {

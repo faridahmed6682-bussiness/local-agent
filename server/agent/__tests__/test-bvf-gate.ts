@@ -191,21 +191,31 @@ await check('vite.config.ts present -> missing list omits it', async () => {
 
 // ---------------------------------------------------------------- B. entries
 console.log('B — install_applet_package / compile_applet entry gates:');
-await check('install on React session, no package.json -> canonical error, npm never runs', async () => {
+await check('install on React session, no package.json -> scaffold generated, install succeeds', async () => {
+  // Integration (BVF): the install case itself creates the package.json
+  // (scaffold guarantee), so the §1 step 4 gate runs AFTER generation,
+  // not before it — gating first rejected the very call that creates the
+  // scaffold. A React session with no package.json now installs
+  // successfully; the gate remains as the post-generation backstop (it
+  // fires only if the scaffold is STILL missing after generation).
   const dir = await makeSession('session_gate_install', { 'src/App.tsx': APP_TSX });
-  const r = await tool('install_applet_package', { PackageNames: ['lucide-react'] }, { sessionId: 'session_gate_install' });
-  assert.equal(r.error, MSG_INSTALL, `must be the canonical install text, got: ${JSON.stringify(r)}`);
-  await assert.rejects(fsp.stat(path.join(dir, 'node_modules')), 'npm must not have run in the session dir');
+  const r = await tool('install_applet_package', { PackageNames: ['is-odd'] }, { sessionId: 'session_gate_install' });
+  assert.equal(r.success, true, `install must succeed after scaffold generation, got: ${JSON.stringify(r)}`);
+  await fsp.stat(path.join(dir, 'package.json'));
+  await fsp.stat(path.join(dir, 'node_modules', 'is-odd'));
 });
 await check('install on non-React session passes the gate (not the gate error)', async () => {
-  await makeSession('session_gate_install_plain', { 'index.html': '<h1>hi</h1>' });
-  // Invalid name (space): fails validation AFTER the gate, proving the
-  // gate let the call through — without running real npm. (A leading-dash
-  // name is NOT used here: the validator currently accepts it — the
-  // audit's flag-injection HIGH, slice B's scope — and npm swallows it.)
-  const r = await tool('install_applet_package', { PackageNames: ['not a package'] }, { sessionId: 'session_gate_install_plain' });
+  const dir = await makeSession('session_gate_install_plain', { 'index.html': '<h1>hi</h1>' });
+  // Invalid name (leading dash — rejected by the D-slice validator after
+  // the flag-injection fix): fails validation AFTER the gate, proving the
+  // gate let the call through — without running real npm. ('not a package'
+  // is NOT used here: D's normaliser splits it into three valid names
+  // and really installs them.)
+  const r = await tool('install_applet_package', { PackageNames: ['--bad-flag'] }, { sessionId: 'session_gate_install_plain' });
   assert.ok(typeof r.error === 'string' && r.error.includes('Invalid package name'), `must pass the gate to validation, got: ${JSON.stringify(r)}`);
   assert.ok(r.error !== MSG_INSTALL, `must not be the gate error: ${JSON.stringify(r)}`);
+  await assert.rejects(fsp.stat(path.join(dir, 'package.json')), 'no scaffold must be created for invalid input');
+  await assert.rejects(fsp.stat(path.join(dir, 'node_modules')), 'npm must not have run in the session dir');
 });
 await check('compile on React session, no package.json -> canonical message, no TS dump', async () => {
   await makeSession('session_gate_compile', { 'src/App.tsx': APP_TSX });
@@ -230,19 +240,36 @@ const LIVE_PARTS = [
   '1. Scaffold & Core Types — files: package.json, vite.config.ts, tsconfig.json, index.html, src/index.css, src/main.tsx, src/types/index.ts, src/data/mockData.ts',
   '2. Shop Components — files: src/App.tsx, src/components/Header.tsx, src/components/Footer.tsx',
 ].join('\n');
-await check('live PARTS entry: parse drops bare scaffold, finder still surfaces it', () => {
+await check('live PARTS entry: parse keeps bare scaffold (normaliser fix), finder empty', () => {
+  // Integration (BVF): the §1 normaliser fix means the parse no longer
+  // drops bare scaffold names — they are assigned to part 1 in
+  // session-target form, so the finder correctly finds nothing
+  // unassigned. The finder's safety-net role is covered below by passing
+  // parts that omit the scaffold files (simulating a parse that dropped
+  // them).
   const parts = splitPlanIntoParts(LIVE_PARTS, 4, 'session_de30');
   assert.ok(parts && parts.length >= 2, `expected >= 2 parts, got ${JSON.stringify(parts)}`);
   const allFiles = (parts as Array<{ files: string[] }>).flatMap((p) => p.files);
-  assert.ok(!allFiles.includes('package.json'), 'parse must drop bare package.json on this branch (the silent path)');
-  assert.ok(!allFiles.includes('vite.config.ts'), 'parse must drop bare vite.config.ts on this branch');
-  assert.ok(!allFiles.includes('tsconfig.json'), 'parse must drop bare tsconfig.json on this branch');
-  const unassigned = findUnassignedScaffoldFiles(LIVE_PARTS, parts as Array<{ title: string; files: string[] }>, 'session_de30');
-  assert.deepEqual(unassigned, [
-    'projects/session_de30/package.json',
-    'projects/session_de30/vite.config.ts',
-    'projects/session_de30/tsconfig.json',
-  ]);
+  assert.ok(allFiles.includes('projects/session_de30/package.json'), `parse must keep bare package.json, got: ${JSON.stringify(allFiles)}`);
+  assert.ok(allFiles.includes('projects/session_de30/vite.config.ts'), `parse must keep bare vite.config.ts, got: ${JSON.stringify(allFiles)}`);
+  assert.ok(allFiles.includes('projects/session_de30/tsconfig.json'), `parse must keep bare tsconfig.json, got: ${JSON.stringify(allFiles)}`);
+  assert.deepEqual(findUnassignedScaffoldFiles(LIVE_PARTS, parts as Array<{ title: string; files: string[] }>, 'session_de30'), []);
+});
+await check('finder safety net: parts omitting the scaffold -> finder surfaces it', () => {
+  const partsWithoutScaffold = [
+    { title: 'Shop Components', files: ['src/App.tsx', 'src/components/Header.tsx', 'src/components/Footer.tsx'] },
+  ];
+  assert.deepEqual(
+    findUnassignedScaffoldFiles(LIVE_PARTS, partsWithoutScaffold, 'session_de30'),
+    [
+      'projects/session_de30/package.json',
+      'projects/session_de30/vite.config.ts',
+      'projects/session_de30/tsconfig.json',
+      'projects/session_de30/index.html',
+      'projects/session_de30/src/main.tsx',
+      'projects/session_de30/src/index.css',
+    ],
+  );
 });
 await check('scaffold assigned to a part -> finder returns empty', () => {
   const parts = [
@@ -260,10 +287,18 @@ await check('src/vite.config.ts is not the root scaffold (no false positive)', (
     '1. Config — files: src/vite.config.ts',
     '2. Pages — files: src/App.tsx',
   ].join('\n');
+  // Integration (BVF): with the phantom-miner fix (step 2), 'config.ts'
+  // inside vite.config.ts is no longer mined as a second file, so this
+  // plan names exactly ONE real file and cannot be split — split returns
+  // null. (On the pre-fix branch the phantom 'config.ts' made the
+  // fallback yield 2 parts, which is what this check used to observe.)
   const parts = splitPlanIntoParts(text, 4, 'session_de30');
-  assert.ok(parts && parts.length >= 2, JSON.stringify(parts));
+  assert.equal(parts, null, `only one real file — must not split, got: ${JSON.stringify(parts)}`);
+  // The no-false-positive assertion itself: the finder, given parts that
+  // own only src/App.tsx, must not claim src/vite.config.ts is the
+  // unassigned root scaffold.
   assert.deepEqual(
-    findUnassignedScaffoldFiles(text, parts as Array<{ title: string; files: string[] }>, 'session_de30'),
+    findUnassignedScaffoldFiles(text, [{ title: 'Pages', files: ['projects/session_de30/src/App.tsx'] }], 'session_de30'),
     [],
   );
 });
