@@ -690,12 +690,14 @@ check('F6: height budget at 360px — preview keeps >= 70% of the phone frame ev
   assert.strictEqual(expandedPreviewPx, 492);
   assert.ok(expandedPreviewPx / framePx >= 0.7, `expanded preview must keep >= 70% of the frame, got ${String(expandedPreviewPx)}px`);
   // Negative control — the old behaviour: the Sandpack error overlay
-  // covered 100% of the preview area (all 668px) on any error, and
-  // the pre-fix console had no max-height cap, so on a short panel
-  // it could take the whole height. The new covered height is 0px
-  // in every state (in-flow panel + overlay off).
-  assert.ok(668 > 0, 'negative control: old overlay covered the full 668px preview on error');
-  assert.ok(0 < 492, 'new covered height (0px) must leave the full expanded preview visible');
+  // covered 100% of the preview area on any error, and the pre-fix
+  // console had no max-height cap, so on a short panel it could take
+  // the whole height. The new covered height is 0px in every state:
+  // the overlay is disabled (asserted above) and the console is an
+  // in-flow flex child capped at 40% (asserted above) — so the
+  // preview keeps a positive height in both console states.
+  assert.ok(collapsedPreviewPx > 0, 'collapsed preview keeps a positive height');
+  assert.ok(expandedPreviewPx > 0, 'expanded preview keeps a positive height (covered height is 0px)');
 });
 
 if (failures.length > 0) {
