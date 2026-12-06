@@ -8,7 +8,7 @@
 // out of the whole turn even when another provider's keys are healthy.
 // The gate's careful design is undone one screen later. (The gate + chain
 // builder also re-read each provider's pool doc, so a total outage costs
-// up to ~12 Firestore reads with backoff before the honest error.)
+// up to ~9 Firestore reads with backoff before the honest error.)
 //
 // SPEC (what the F11 fix must deliver — the isolation implementation is
 // being written in parallel on its own branch):
@@ -20,7 +20,7 @@
 //      NO_PROVIDER_KEYS failure).
 //   3. The gate + chain builder do not re-read every provider's pool doc
 //      excessively on total outage — pool-doc reads stay bounded
-//      (3 providers x (1 initial + 3 retries) = 12 at the gate).
+//      (3 providers x (1 initial + 2 retries) = 9 at the gate).
 //
 // WHAT THIS FILE PROVES AT CHECKPOINT e761740 (no F11 fix in this
 // worktree):
@@ -399,7 +399,7 @@ async function main(): Promise<void> {
         // Gate (gemini 3 + groq 1) + chain build (gemini 3 + groq 1 +
         // openrouter 1, cached) + per-model list (groq 0, cached) = 9 reads; the fix
         // must not re-read every provider's pool doc per model.
-        assert.ok(fakeDb.totalReads() <= 16, `turn must stay bounded on pool reads, got ${String(fakeDb.totalReads())}`);
+        assert.equal(fakeDb.totalReads(), 9, `expected 9 pool reads on the partial-failure turn (gate 4 + chain 5 + per-model 0), got ${String(fakeDb.totalReads())}`);
         return 'pass';
       } finally {
         globalThis.fetch = originalFetch;

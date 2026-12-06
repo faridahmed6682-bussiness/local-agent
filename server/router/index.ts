@@ -524,8 +524,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // the 3-argument gate call text — so the gate still reads each
   // provider's doc once itself (a failed provider costs one extra
   // retry round when the chain builder re-reads it; total-outage reads
-  // stay 12 = 3 providers x 4 readPool attempts, the retry policy in
-  // userKeyPools.ts, outside this fix's files).
+  // stay 9 = 3 providers x 3 readPool attempts (initial + 2 retries),
+  // the retry policy in userKeyPools.ts, outside this fix's files).
   const poolCache = createPoolReadCache(req.googleSub);
   // poolReadFailed remembers a provider whose pool doc could not be
   // read this turn. A single provider's failure must NOT kill a turn

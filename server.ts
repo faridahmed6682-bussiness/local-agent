@@ -2328,12 +2328,14 @@ async function startServer() {
   async function googleSubForRequest(req: Request): Promise<string | null> {
     // F2d (C1, 2026-12-06): a caller with NO pairing cookie must never
     // inherit the identity stored in the legacy (null-pairing) slot.
-    // getGoogleIdentity(null) reads googleIdentities/legacy, so a
-    // cookie-less caller used to receive the owner's uid on every
-    // Keys/Secrets route below — listing the owner's masked pool keys
-    // and writing keys into the owner's Firestore pool. Return null
-    // WITHOUT calling getGoogleIdentity: no Firestore pool read/write
-    // happens for a null pairing. (Residual, pre-existing and left
+    // getGoogleIdentity(null) is structurally null since Fix 5
+    // (2026-12-06) — the legacy slot is read only by
+    // readLegacyIdentity on the migration path — so a cookie-less
+    // caller can no longer inherit the owner's uid on the
+    // Keys/Secrets routes below. Return null WITHOUT calling
+    // getGoogleIdentity anyway: no Firestore pool read/write
+    // happens for a null pairing, and the early return keeps that
+    // guarantee even if the helper changes. (Residual, pre-existing and left
     // as-is: with a null uid the write routes still land in the local
     // JSON stores — data/router-keys.json / .secrets.json, stamped
     // 'legacy' — the public-site behaviour that follows the 2026-12-05
@@ -4593,10 +4595,12 @@ service cloud.firestore {
     // itself never fails on an identity-read problem.
     if (!jobGoogleSub) {
       // Integration guard (2026-12-06): snapshot only when this request
-      // carries a pairing id. getGoogleIdentity(null) reads the legacy
-      // slot, and stamping that uid would let a cookie-less job spend
-      // the owner's pool — bypassing the F2b turn guard. A cookie-less
-      // job keeps googleSub null and resolves signed-out at run time.
+      // carries a pairing id. getGoogleIdentity(null) is structurally
+      // null since Fix 5 (2026-12-06) — the legacy slot is read only
+      // by readLegacyIdentity on the migration path — so no legacy uid
+      // can be stamped here; the pairing-id guard stays as defence in
+      // depth. A cookie-less job keeps googleSub null and resolves
+      // signed-out at run time.
       const queuePairingId = resolvePairingId(req);
       if (queuePairingId) {
         try {

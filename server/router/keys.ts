@@ -246,7 +246,7 @@ async function persistedOverlay(
 /** F11 (2026-12-06): per-turn cache for Firestore pool reads.
  * Without it the chain builder and the per-model key loop in
  * routeChatCompletion each re-read every provider's pool doc — on a
- * partial outage each re-read costs another full retry round (up to 4
+ * partial outage each re-read costs another full retry round (up to 3
  * Firestore reads) for the failed provider, and on a healthy turn the
  * chain re-reads a provider's doc once per model. A turn creates ONE
  * cache via createPoolReadCache (after the gate — the gate call itself
