@@ -2326,8 +2326,22 @@ async function startServer() {
   // would be a hole). (The `googleSub` name is historical — the value
   // is the Firebase uid now, never a Google `sub`.)
   async function googleSubForRequest(req: Request): Promise<string | null> {
+    // F2d (C1, 2026-12-06): a caller with NO pairing cookie must never
+    // inherit the identity stored in the legacy (null-pairing) slot.
+    // getGoogleIdentity(null) reads googleIdentities/legacy, so a
+    // cookie-less caller used to receive the owner's uid on every
+    // Keys/Secrets route below — listing the owner's masked pool keys
+    // and writing keys into the owner's Firestore pool. Return null
+    // WITHOUT calling getGoogleIdentity: no Firestore pool read/write
+    // happens for a null pairing. (Residual, pre-existing and left
+    // as-is: with a null uid the write routes still land in the local
+    // JSON stores — data/router-keys.json / .secrets.json, stamped
+    // 'legacy' — the public-site behaviour that follows the 2026-12-05
+    // lock removal; only the Firestore pool is closed off here.)
+    const pairingId = resolvePairingId(req);
+    if (pairingId == null) return null;
     try {
-      const identity = await getGoogleIdentity(resolvePairingId(req));
+      const identity = await getGoogleIdentity(pairingId);
       return identity ? identity.uid : null;
     } catch (err: unknown) {
       // HIGH #1: a failed Firestore identity read is NOT "signed out" —
