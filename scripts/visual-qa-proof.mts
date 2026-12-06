@@ -242,7 +242,20 @@ try {
       if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
     }
     await fs.rm(path.resolve(process.cwd(), 'projects', sessionE2E), { recursive: true, force: true }).catch(() => {});
-    await fs.rm(path.resolve(process.cwd(), 'data', 'chats', `${sessionE2E}.json`), { force: true }).catch(() => {});
+    // CHAT CLEANUP (T28 hang audit): the turn persists its chat as
+    // data/chats/<session>-<hash>.json plus <session>-<hash>.memory.json
+    // — NOT data/chats/<session>.json, so the old single-file rm missed
+    // them and history accumulated across runs (same session id). Once
+    // the per-chat summary lag hit 5 turns, the end-of-turn summariser
+    // fired on every run — state-dependent flakiness. Remove every chat
+    // file for this session, plus its turn checkpoint, so each proof
+    // run starts from a clean session.
+    const chatsDir = path.resolve(process.cwd(), 'data', 'chats');
+    const chatFiles = await fs.readdir(chatsDir).catch(() => [] as string[]);
+    for (const f of chatFiles.filter((name) => name.startsWith(sessionE2E))) {
+      await fs.rm(path.join(chatsDir, f), { force: true }).catch(() => {});
+    }
+    await fs.rm(path.resolve(process.cwd(), 'data', 'turn-checkpoints', `${sessionE2E}.json`), { force: true }).catch(() => {});
     await fs.rm(path.resolve(process.cwd(), 'data', 'versions', sessionE2E), { recursive: true, force: true }).catch(() => {});
     if (lessonsBefore !== null) {
       await fs.writeFile(path.resolve(process.cwd(), 'data/lessons.md'), lessonsBefore, 'utf-8').catch(() => {});
@@ -262,7 +275,13 @@ try {
 
   function runTurn(sessionId: string, text: string): Promise<Array<Record<string, unknown>>> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
+      // HANG AUDIT (T28): the turn legitimately takes ~30s quiet and
+      // ~66s+ under VM load (aislop gate spawns twice, model rounds,
+      // end-of-turn summary refresh) — the old 120s bound fired on
+      // loaded runs and looked like a hang, though no await in the turn
+      // is unbounded (model fetches abort at 120s, gates at 30s,
+      // summariser at 30s). 300s keeps a real bound with load headroom.
+      const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 300s`)); }, 300_000);
       const { res, events } = makeSseSink(() => { clearTimeout(timer); resolve(events); });
       handleOrchestratedChat(
         // bypassCache: the build cache is keyed by normalised prompt, and
@@ -326,6 +345,25 @@ try {
       if (url.includes('/models')) {
         return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
+      // VISION-COUNT GUARD (T28 hang audit): this branch used to count
+      // EVERY Gemini OpenAI-compatible call as a vision call — but the
+      // turn's end-of-turn per-chat summary refresh (noteWork ->
+      // refreshSummary -> chatOnce on cheapChain, server/router) also
+      // reaches this endpoint as a TEXT-ONLY call. Once the session's
+      // summary lag hits 5 turns it fires (proven: an instrumented run
+      // showed a 3rd Gemini call after the reviewer call, the count went
+      // to 3, and the stored chat summary became the ISSUES text). Only
+      // an IMAGE-bearing request is a vision call — visualQACheck sends
+      // the screenshot as an image_url part; text-only calls get a
+      // neutral summary reply and are never counted, so the == 2
+      // assertion below measures actual visual QA, not the summariser.
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
+      if (!bodyText.includes('image_url')) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: 'Summary: the tiny landing page was built, visually checked, and the reported issue was fixed.' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 100, completion_tokens: 25, total_tokens: 125 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
       visionE2E.n++;
       // First visual QA (after the first build) finds an issue; the
       // re-check after the repair passes.
@@ -340,9 +378,24 @@ try {
     if (url.startsWith('http://127.0.0.1:')) {
       const pathname = new URL(url).pathname;
       if (pathname.startsWith('/projects/')) {
-        const file = await fs.readFile(path.resolve(process.cwd(), `.${pathname}`), 'utf-8').catch(() => null);
+        const file = await fs.readFile(path.resolve(process.cwd(), `.${pathname}`)).catch(() => null);
         if (file === null) return new Response('not found', { status: 404 });
-        return new Response(file, { status: 200, headers: { 'Content-Type': 'text/html' } });
+        // Serve realistic static-serving content-types, mirroring
+        // scripts/reviewer-gate-proof.mts. The turn's write path
+        // (deployHtmlFile) injects PWA links (./icon.svg,
+        // manifest.webmanifest) into the page, and checkPreviewPage's
+        // H18 content-type check fails verify on a deployed icon.svg
+        // served as text/html — before visual QA ever runs. With the
+        // old text/html-for-everything stub the turn burned all its
+        // repair rounds on that stub artifact and recorded 0 vision
+        // calls, even though the visual-QA path itself is fine.
+        const ct = pathname.endsWith('.js') ? 'text/javascript'
+          : pathname.endsWith('.css') ? 'text/css'
+          : pathname.endsWith('.svg') ? 'image/svg+xml'
+          : pathname.endsWith('.png') ? 'image/png'
+          : pathname.endsWith('.webmanifest') ? 'application/manifest+json'
+          : 'text/html';
+        return new Response(file, { status: 200, headers: { 'Content-Type': ct } });
       }
       // Site chrome (e.g. /icon.svg, injected by deployHtmlFile's PWA
       // meta) is served from public/ in production — mirror that here
