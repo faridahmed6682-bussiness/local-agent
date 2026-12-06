@@ -817,7 +817,7 @@ export async function readPreferences(uid: string | null | undefined): Promise<U
 
 export async function writePreferences(
   uid: string | null | undefined,
-  prefs: { defaultModel?: string; chainOverrides?: Record<string, string> },
+  prefs: { defaultModel?: string; chainOverrides?: Record<string, string>; localBaseUrl?: string; localModel?: string },
 ): Promise<void> {
   const clean = cleanUid(uid);
   if (!clean) throw new Error('A signed-in Google account is required to save preferences.');
@@ -829,6 +829,8 @@ export async function writePreferences(
     updatedAtMs: Date.now(),
     ...(prefs.defaultModel !== undefined ? { defaultModel: prefs.defaultModel } : {}),
     ...(prefs.chainOverrides !== undefined ? { chainOverrides: prefs.chainOverrides } : {}),
+    ...(prefs.localBaseUrl !== undefined ? { localBaseUrl: prefs.localBaseUrl } : {}),
+    ...(prefs.localModel !== undefined ? { localModel: prefs.localModel } : {}),
   }, { merge: true });
 }
 
