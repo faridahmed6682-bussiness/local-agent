@@ -7,12 +7,16 @@
 // (setCloudHandleForTests); jobs + turn checkpoints land in a tmp cwd.
 //
 // Pins:
-//   - A resumed turn re-resolves its identity FRESH at turn start: the
-//     checkpoint carries no googleSub (PersistedTurnRecord has no such
-//     field, and a checkpoint round-tripped through disk has none), and
-//     resolveTurnGoogleSub re-reads the pairing slot on every call —
-//     if the stored identity under that pairing changed after the turn
-//     checkpointed, the resume uses the NEW uid, never a frozen one.
+//   - A resumed turn carries the CHECKPOINTED VERIFIED uid (F5a): the
+//     turn start stamps the uid it resolved onto the checkpoint record
+//     (activeTurn.record.googleSub), and the resume passes that stamped
+//     uid back via checkpointedGoogleSub — preferred over the pairing
+//     slot — so a re-sign-in that minted a NEW pairing cannot strand
+//     the resume under the old slot. The stamped uid is the turn-start
+//     verified uid (server-side, never client input), not a frozen
+//     ownerKey. When no uid was checkpointed, the slot is re-read fresh
+//     at turn start, and resolveTurnGoogleSub re-reads the pairing slot
+//     on every call (fresh store read, never cached).
 //   - A job turn uses the queue-time verified googleSub over the frozen
 //     pairingId: runJobTurn passes job.googleSub into the turn, and
 //     resolveTurnGoogleSub prefers it over the pairing slot — even when
@@ -138,7 +142,7 @@ function identityDocPath(pairingId: string): string {
 }
 
 function identityDoc(uid: string, email: string) {
-  return { uid, email, role: 'admin' as const, verifiedAtMs: 1700000000000 };
+  return { uid, email, role: 'admin' as const, verifiedAtMs: Date.now() };
 }
 
 function makeCheckpoint(sessionId: string, ownerKey: string): PersistedTurnRecord {
@@ -193,31 +197,37 @@ async function main(): Promise<void> {
       assert.equal(fake.state.getCalls, 2, 'each resolve is a fresh store read, not a cached/frozen value');
     });
 
-    await check('resume: a checkpoint round-tripped through disk carries no googleSub', async () => {
+    await check('resume: a checkpoint built without a stamped uid round-trips with none (the stamp is added only by the turn start)', async () => {
       await saveTurnCheckpoint(makeCheckpoint('session_resume_a', PAIRING_A));
       const listed = await listInterruptedTurnCheckpoints();
       const found = listed.find((r) => r.sessionId === 'session_resume_a');
       assert.ok(found, 'the saved checkpoint must be listed as interrupted');
       assert.equal(found.ownerKey, PAIRING_A);
       assert.equal('googleSub' in (found as unknown as Record<string, unknown>), false);
-      assert.equal(JSON.stringify(found).includes('googleSub'), false, 'no frozen uid anywhere in the persisted record');
+      assert.equal(JSON.stringify(found).includes('googleSub'), false, 'no uid is invented by the checkpoint writer — only the turn start stamps one');
     });
 
-    await check('source: resume passes the checkpoint pairingId (no googleSub) and identity resolves before any turn work', async () => {
+    await check('source: resume passes the checkpointed verified uid (googleSub) and identity resolves before any turn work', async () => {
       const turnStateText = await fs.readFile(path.join(testDir, '..', 'turnState.ts'), 'utf-8');
       const recordAt = turnStateText.indexOf('export interface PersistedTurnRecord {');
       assert.ok(recordAt !== -1, 'PersistedTurnRecord must exist');
       const recordText = turnStateText.slice(recordAt, turnStateText.indexOf('export interface SseResponseLike {', recordAt));
-      assert.equal(recordText.includes('googleSub'), false, 'the checkpoint record type carries no googleSub field to freeze');
+      assert.equal(recordText.includes('googleSub'), false, 'the checkpoint record type declares no googleSub field — the uid rides as a stamped extra property, not a frozen slot');
 
       const orchText = await fs.readFile(path.join(testDir, '..', 'apiOrchestrator.ts'), 'utf-8');
+      // F5a: the turn start stamps the verified uid it resolved onto the
+      // checkpoint record, and the resume passes that stamped uid back.
+      assert.ok(orchText.includes('(activeTurn.record as TurnRecordWithGoogleSub).googleSub = turnGoogleSub'), 'the turn start stamps its resolved verified uid onto the checkpoint');
+      assert.ok(orchText.includes('function checkpointedGoogleSub('), 'checkpointedGoogleSub must exist to read the stamped uid back');
       const resumeAt = orchText.indexOf('export async function resumeInterruptedChatTurns()');
       assert.ok(resumeAt !== -1, 'resumeInterruptedChatTurns must exist');
       const callAt = orchText.indexOf('void handleOrchestratedChat(', resumeAt);
       assert.ok(callAt !== -1, 'resume must drive handleOrchestratedChat');
       const callText = orchText.slice(callAt, orchText.indexOf('headlessRes,', callAt));
       assert.ok(callText.includes('pairingId: cp.ownerKey'), 'resume hands the checkpoint pairingId to the turn');
-      assert.equal(callText.includes('googleSub:'), false, 'resume passes no frozen googleSub — the turn re-resolves it');
+      assert.ok(callText.includes("cp.ownerKey !== 'legacy'"), 'resume never passes the legacy ownerKey as a pairingId');
+      assert.ok(callText.includes('googleSub: checkpointedGoogleSub(cp)'), 'resume passes the checkpointed VERIFIED uid — not a frozen ownerKey-derived uid — so a re-sign-in that minted a new pairing cannot strand the resume under the old slot');
+      assert.equal(callText.includes('googleSub: cp.ownerKey'), false, 'resume never derives the uid from the frozen ownerKey');
       // Identity resolution happens at the top of handleOrchestratedChat,
       // before the turn record is created and before the gate can emit
       // NO_PROVIDER_KEYS.

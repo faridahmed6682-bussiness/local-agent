@@ -274,7 +274,7 @@ async function main(): Promise<void> {
       fake.state.failGetTimes = 100;
       setUserKeyPoolsCloudHandleForTests({ db: fake as unknown as Firestore, uid: UID });
       await assert.rejects(
-        () => loadSecrets(UID),
+        () => loadSecrets(UID, { failOnPoolReadError: true }),
         (err: unknown) => isKeyPoolReadFailed(err),
       );
     });

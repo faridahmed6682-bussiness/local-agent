@@ -646,7 +646,13 @@ async function deleteStoredIdentity(pairingId?: string | null): Promise<boolean>
 }
 
 export async function getGoogleConnection(pairingId?: string | null): Promise<GoogleConnection> {
-  const identity = await readStoredIdentity(pairingId ?? null);
+  // F2b (function-level): a caller with no pairing id must never read
+  // the legacy identity — the legacy slot is not this browser's
+  // identity, so a cookie-less probe reports signed out instead of
+  // leaking it. The route guard (server.ts) enforces this too; the
+  // function enforces it for every caller.
+  if (!pairingId) return { connected: false };
+  const identity = await readStoredIdentity(pairingId);
   if (!identity) return { connected: false };
   return {
     connected: true,
@@ -666,7 +672,14 @@ export async function getGoogleConnection(pairingId?: string | null): Promise<Go
  * reports signed out. The user's key pool is NOT deleted (it is theirs
  * for the next sign-in). */
 export async function disconnectFirebaseIdentity(pairingId?: string | null): Promise<{ success: boolean; error?: string }> {
-  const deleted = await deleteStoredIdentity(pairingId ?? null);
+  // F2b (function-level): a caller with no pairing id must never delete
+  // the legacy identity record — disconnect touches only the caller's
+  // own slot. The route guard (server.ts) 401s first; the function
+  // refuses for every caller.
+  if (!pairingId) {
+    return { success: false, error: 'Sign in with Google first — disconnect needs a signed-in account.' };
+  }
+  const deleted = await deleteStoredIdentity(pairingId);
   if (!deleted) {
     return { success: false, error: 'Could not delete the stored Google sign-in — the cloud store was unreachable and the sign-in is still stored. Try again.' };
   }

@@ -139,7 +139,7 @@ function identityDocPath(pairingId: string): string {
 }
 
 function validIdentity(email = 'someone.else@example.com', uid = UID_B) {
-  return { uid, email, role: 'user' as const, verifiedAtMs: 1700000000000 };
+  return { uid, email, role: 'user' as const, verifiedAtMs: Date.now() };
 }
 
 function setupSlotIdentity(uid: string = UID_B): FakeFirestore {
