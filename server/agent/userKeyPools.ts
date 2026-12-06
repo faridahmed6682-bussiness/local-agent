@@ -156,6 +156,13 @@ export interface UserKeyPreferences {
   updatedAtMs: number;
   defaultModel?: string;
   chainOverrides?: Record<string, string>;
+  /** Local-only model (Termux llama-server): the OpenAI-compatible base
+   * URL the user pasted once in the Keys modal. A localhost URL, not a
+   * credential — stored in plain text, no encryption. */
+  localBaseUrl?: string;
+  /** Served model id reported by the local server (discovered via
+   * GET {base}/v1/models); informational only. */
+  localModel?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +806,8 @@ export async function readPreferences(uid: string | null | undefined): Promise<U
       ...(v.chainOverrides && typeof v.chainOverrides === 'object' && !Array.isArray(v.chainOverrides)
         ? { chainOverrides: v.chainOverrides as Record<string, string> }
         : {}),
+      ...(typeof v.localBaseUrl === 'string' ? { localBaseUrl: v.localBaseUrl } : {}),
+      ...(typeof v.localModel === 'string' ? { localModel: v.localModel } : {}),
     };
   } catch (err) {
     console.error('[user-key-pools] Failed to read preferences:', err);
