@@ -65,12 +65,27 @@ function stripCssTailwindDirectives(css: string): string {
     .replace(/^\s*@tailwind\s+(?:base|components|utilities);?\s*$/gm, '');
 }
 
+function hashString(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
 function sanitizeTsForSandpack(code: string): string {
-  // Replace Vite-specific import.meta.env reads so the browser bundler does not fail on import.meta
-  return code.replace(
-    /\bimport\.meta\.env\b/g,
-    '((globalThis as { __NEXUS_ENV__?: Record<string, string | undefined> }).__NEXUS_ENV__ ?? {})'
-  );
+  // Replace Vite-specific import.meta.env reads and strip relative .ts/.tsx/.js/.jsx extensions
+  // (Vite's allowImportingTsExtensions style fails in Sandpack's CRA-TS bundler).
+  return code
+    .replace(
+      /\bimport\.meta\.env\b/g,
+      '((globalThis as { __NEXUS_ENV__?: Record<string, string | undefined> }).__NEXUS_ENV__ ?? {})'
+    )
+    .replace(
+      /(\bfrom\s+|import\s*\(\s*|import\s+)(['"])(\.\.?\/[^'"]+?)\.(?:tsx|ts|jsx|js)\2/g,
+      '$1$2$3$2'
+    );
 }
 
 function preparePublicHtml(rawHtml?: string): { html: string; hasTailwindCdn: boolean } {
@@ -135,8 +150,8 @@ export function prepareSandpackConfig(
   const userVisibleFiles: string[] = [];
 
   for (const [filePath, code] of Object.entries(normalized)) {
-    // /index.html is adapted into /public/index.html for Sandpack's CRA-TS bundler
-    if (filePath === '/index.html' || filePath === '/package.json') continue;
+    // /index.html, /package.json and Vite /tsconfig.json are adapted for Sandpack's CRA-TS bundler
+    if (filePath === '/index.html' || filePath === '/package.json' || filePath === '/tsconfig.json') continue;
 
     let transformed = code;
     if (/\.css$/i.test(filePath)) {
@@ -211,37 +226,49 @@ if (rootEl) {
   const { html, hasTailwindCdn } = preparePublicHtml(rawHtml);
   sandpackFiles['/public/index.html'] = { code: html, hidden: !normalized['/public/index.html'] };
 
-  // Ensure clean tsconfig.json so modern JSX + relative TSX imports compile smoothly
-  if (!('/tsconfig.json' in sandpackFiles)) {
-    sandpackFiles['/tsconfig.json'] = {
-      code: JSON.stringify(
-        {
-          compilerOptions: {
-            target: 'ES2020',
-            jsx: 'react-jsx',
-            esModuleInterop: true,
-            allowJs: true,
-            moduleResolution: 'node',
-            strict: false,
-            skipLibCheck: true,
-          },
+  // Always provide a clean Sandpack-compatible tsconfig.json (Vite's
+  // moduleResolution: "bundler" / allowImportingTsExtensions breaks CRA-TS)
+  sandpackFiles['/tsconfig.json'] = {
+    code: JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2020',
+          jsx: 'react-jsx',
+          esModuleInterop: true,
+          allowJs: true,
+          moduleResolution: 'node',
+          strict: false,
+          skipLibCheck: true,
         },
-        null,
-        2,
-      ),
-      hidden: true,
-    };
-  }
+      },
+      null,
+      2,
+    ),
+    hidden: true,
+  };
 
-  // Merge runtime dependencies
+  // Merge runtime dependencies (keep React at 18.x for Sandpack + Recharts compatibility)
   const dependencies: Record<string, string> = {
     react: '^18.3.1',
     'react-dom': '^18.3.1',
   };
-  if (rawDeps) {
-    for (const [pkg, ver] of Object.entries(rawDeps)) {
+  let effectiveRawDeps = rawDeps;
+  if (!effectiveRawDeps && normalized['/package.json']) {
+    try {
+      const parsedPkg = JSON.parse(normalized['/package.json']) as { dependencies?: unknown };
+      if (parsedPkg.dependencies && typeof parsedPkg.dependencies === 'object') {
+        effectiveRawDeps = parsedPkg.dependencies as Record<string, string>;
+      }
+    } catch { /* ignore malformed package.json */ }
+  }
+  if (effectiveRawDeps) {
+    for (const [pkg, ver] of Object.entries(effectiveRawDeps)) {
       if (typeof ver !== 'string' || !ver.trim()) continue;
       if (BUILD_ONLY_DEPS.has(pkg) || pkg.startsWith('@types/')) continue;
+      if ((pkg === 'react' || pkg === 'react-dom') && /^(?:[\^~>=<\s]*19(?:\.|$)|latest$|\*$)/i.test(ver.trim())) {
+        dependencies[pkg] = '^18.3.1';
+        continue;
+      }
       dependencies[pkg] = ver;
     }
   }
@@ -274,7 +301,7 @@ if (rootEl) {
 
   const signature = Object.keys(normalized)
     .sort()
-    .map((k) => `${k}:${String(normalized[k].length)}`)
+    .map((k) => `${k}:${String(normalized[k].length)}:${hashString(normalized[k])}`)
     .join('|');
 
   return {
@@ -289,6 +316,8 @@ if (rootEl) {
 }
 
 interface SandpackInnerProps {
+  sandpackFiles: Record<string, { code: string; hidden?: boolean; active?: boolean }>;
+  filesSignature: string;
   refreshNonce: number;
   showCode: boolean;
   onSendFixPrompt?: (errorSummary: string) => void;
@@ -296,6 +325,8 @@ interface SandpackInnerProps {
 }
 
 const SandpackInner: React.FC<SandpackInnerProps> = ({
+  sandpackFiles,
+  filesSignature,
   refreshNonce,
   showCode,
   onSendFixPrompt,
@@ -307,6 +338,17 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [showConsole, setShowConsole] = useState(false);
   const lastRefreshRef = useRef(refreshNonce);
+  const mountedSigRef = useRef(filesSignature);
+
+  useEffect(() => {
+    if (mountedSigRef.current === filesSignature) return;
+    mountedSigRef.current = filesSignature;
+    const nextFiles: Record<string, string> = {};
+    for (const [filePath, fileObj] of Object.entries(sandpackFiles)) {
+      nextFiles[filePath] = fileObj.code;
+    }
+    sandpack.updateFile(nextFiles, undefined, true);
+  }, [filesSignature, sandpackFiles, sandpack]);
 
   useEffect(() => {
     if (lastRefreshRef.current !== refreshNonce) {
@@ -461,8 +503,16 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
     [files, dependencies, entry]
   );
 
-  // Remount provider cleanly when session or file structure changes meaningfully
-  const providerKey = `${sessionKey}:${prepared.entry}:${String(Object.keys(prepared.sandpackFiles).length)}`;
+  const depsHash = useMemo(() => {
+    const serialized = Object.entries(prepared.dependencies)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}@${v}`)
+      .join(',');
+    return hashString(serialized);
+  }, [prepared.dependencies]);
+
+  // Remount provider cleanly when session, entry, file set, or dependencies change
+  const providerKey = `${sessionKey}:${prepared.entry}:${String(Object.keys(prepared.sandpackFiles).length)}:${depsHash}`;
 
   return (
     <div className="flex-1 flex flex-col h-full w-full min-h-0 bg-[#131314] overflow-hidden">
@@ -487,6 +537,8 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
         className="flex-1 flex flex-col h-full w-full min-h-0"
       >
         <SandpackInner
+          sandpackFiles={prepared.sandpackFiles}
+          filesSignature={prepared.signature}
           refreshNonce={refreshNonce}
           showCode={showCode}
           onSendFixPrompt={onSendFixPrompt}

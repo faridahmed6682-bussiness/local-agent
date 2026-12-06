@@ -442,7 +442,7 @@ async function main(): Promise<void> {
         assert.equal(assigned.length, 2, `expected 2 groq keys, got ${JSON.stringify(assigned.map((k) => `${k.provider}/${k.id}`))}`);
         for (const k of assigned) assert.equal(k.provider, 'groq', `coder key must come from the healthy provider, got ${k.provider}`);
       } finally {
-        for (const k of assigned) await releaseKey(k.provider, k.key, holder).catch(() => {});
+        for (const k of assigned) await releaseKey(k.provider, k.key, holder, k.googleSub ?? undefined).catch(() => {});
         setFailures();
       }
     });
@@ -459,7 +459,7 @@ async function main(): Promise<void> {
         assert.equal(spares[0].provider, 'groq', `spare must come from the healthy provider, got ${spares[0].provider}`);
         assert.notEqual(spares[0].id, groqKeys[0].id, 'the spare must differ from the excluded key');
       } finally {
-        for (const k of spares) await releaseKey(k.provider, k.key, holder).catch(() => {});
+        for (const k of spares) await releaseKey(k.provider, k.key, holder, k.googleSub ?? undefined).catch(() => {});
         setFailures();
       }
     });

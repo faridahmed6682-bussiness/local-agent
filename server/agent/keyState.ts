@@ -44,6 +44,17 @@ const KEY_STATE_FILE = path.join(DATA_DIR, 'key-state.json');
 export const INVALID_KEY_MESSAGE = 'Invalid API key — check the key';
 export const DAILY_LIMIT_MESSAGE = 'daily limit — resets midnight Pacific';
 
+const PERMANENT_INVALID_KEY_RE =
+  /ACCOUNT_STATE_INVALID|API_KEY_INVALID|API key not valid|API key expired|ACCESS_TOKEN_TYPE_UNSUPPORTED|UNAUTHENTICATED|User not found/i;
+
+/** True when a provider error permanently invalidates the key (HTTP 401, or
+ * explicit invalid-key / deactivated-account error messages even on HTTP 400/403).
+ * Bare 403s without matching error text stay temporary 60 s cooldowns. */
+export function isPermanentInvalidKeyError(status?: number, message?: string | null): boolean {
+  if (status === 401) return true;
+  return Boolean(message && PERMANENT_INVALID_KEY_RE.test(message));
+}
+
 // ---------------------------------------------------------------------------
 // Phase 3: daily budgets (pre-send enforcement)
 // ---------------------------------------------------------------------------
@@ -733,7 +744,7 @@ export async function recordKeyFailure(
   entry.lastUsedAt = now;
   entry.consecutiveFailures++;
   const status = opts.status;
-  if (status === 401) {
+  if (isPermanentInvalidKeyError(status, opts.message)) {
     entry.status = 'disabled';
     entry.disabledReason = INVALID_KEY_MESSAGE;
     entry.limitKind = null;

@@ -672,7 +672,7 @@ async function pickLeasableKey(
     else fallbackSameBoth.push(k);
   }
   for (const k of [...freshGroupAndUnit, ...freshGroupOnly, ...sameGroupFreshUnit, ...fallbackSameBoth]) {
-    const leased = await leaseKey(k.provider, k.key, holder).catch(() => false);
+    const leased = await leaseKey(k.provider, k.key, holder, undefined, k.googleSub ?? undefined).catch(() => false);
     if (leased) return k;
   }
   return undefined;
@@ -896,7 +896,7 @@ export async function assignSpareKeys(
       }
       let chosen: RouterKey | undefined;
       for (const k of [...freshBoth, ...freshFromFailed, ...freshAmongSpares, ...lastResort]) {
-        const leased = await leaseKey(k.provider, k.key, holder).catch(() => false);
+        const leased = await leaseKey(k.provider, k.key, holder, undefined, k.googleSub ?? undefined).catch(() => false);
         if (leased) {
           chosen = k;
           break;
@@ -1262,7 +1262,7 @@ export async function runParallelCoders(opts: {
   const runGoogleSub = opts.googleSub ?? opts.execCtx.googleSub ?? null;
   const leasedKeys: RouterKey[] = [];
   for (const key of keys) {
-    const leased = await leaseKey(key.provider, key.key, leaseHolder).catch(() => false);
+    const leased = await leaseKey(key.provider, key.key, leaseHolder, undefined, key.googleSub ?? undefined).catch(() => false);
     if (leased) leasedKeys.push(key);
   }
 
@@ -2186,7 +2186,7 @@ export async function runParallelCoders(opts: {
     // throws. A lease is never left to the 10-min TTL. releaseKey is a
     // no-op for a key this holder never leased, so releasing the whole
     // leased set is always safe.
-    await Promise.allSettled(leasedKeys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));
+    await Promise.allSettled(leasedKeys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
   }
 }
 
@@ -2278,7 +2278,7 @@ export async function tryRunParallelBuild(opts: {
   const keys = await assignDistinctKeys(parts.length, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null), runGoogleSub);
   if (keys.length < 2) {
     // A run that never starts must not hold leases until the TTL.
-    await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));
+    await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
     return null;
   }
   // Fewer keys than parts: deal the files evenly across the kept parts

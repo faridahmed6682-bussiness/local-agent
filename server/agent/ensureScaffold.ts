@@ -268,6 +268,12 @@ export function noteSerialScaffoldPlan(sessionId: string, planText: string): voi
   }
 }
 
+/** Read the stashed serial plan for a session without clearing it. */
+export function peekSerialScaffoldPlan(sessionId: string | undefined): string | null {
+  if (!sessionId) return null;
+  return serialScaffoldPlans.get(sessionId) ?? null;
+}
+
 /** Take (and clear) the stashed serial plan for a session, if any. */
 export function takeSerialScaffoldPlan(sessionId: string | undefined): string | null {
   if (!sessionId) return null;

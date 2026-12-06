@@ -39,8 +39,8 @@ import {
   DEFAULT_TIMEOUT_MS,
   startAntigravityTask,
 } from "./antigravity.ts";
-import { keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
-import { listRouterKeys, type RouterKey } from "../router/keys.ts";
+import { isPermanentInvalidKeyError, keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
+import { listRouterKeys, recordRouterKeyFailure, type RouterKey } from "../router/keys.ts";
 import type { CoderFn } from "./parallelBuild.ts";
 
 /** Snapshot dirs the agent's workspace can never contribute as files. */
@@ -106,6 +106,15 @@ export interface AntigravityCoderDeps {
   leaseKeyFn?: (apiKey: string, holder: string) => Promise<boolean>;
   /** Injectable release (defaults to the real keyState release). */
   releaseKeyFn?: (apiKey: string, holder: string) => Promise<void>;
+  /** Injectable failure recorder (defaults to recordRouterKeyFailure). */
+  recordFailureFn?: (
+    keyId: string,
+    status?: number,
+    retryAfter?: string | null,
+    message?: string | null,
+    googleSub?: string | null,
+    keyValue?: string,
+  ) => Promise<void>;
 }
 
 /** NUL byte in the probe window = binary (image, font, archive, ...). */
@@ -154,30 +163,37 @@ function synthesizeFileBlocks(files: Array<{ rel: string; content: string }>): s
     .join("\n");
 }
 
+function extractAntigravityErrorStatus(err: unknown, message: string): number | undefined {
+  if (err && typeof err === "object") {
+    const rec = err as { status?: unknown; statusCode?: unknown; code?: unknown };
+    for (const candidate of [rec.status, rec.statusCode, rec.code]) {
+      if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 100 && candidate <= 599) {
+        return candidate;
+      }
+    }
+  }
+  const match = /\b(400|401|403|429|500|502|503|504)\b/.exec(message);
+  if (match) return Number(match[1]);
+  if (isPermanentInvalidKeyError(undefined, message)) return 401;
+  return undefined;
+}
+
 /**
- * Lease ONE Gemini key for this part: the part's pinned key first
- * (fingerprint, then pool id), then the first other leasable key in
- * pool order. Returns null when the pool has nothing leasable.
+ * Order Gemini keys for this part: the part's pinned key first
+ * (fingerprint, then pool id), then the remaining keys in pool order.
  */
-async function leaseOneGeminiKey(
+function orderGeminiKeys(
   keys: RouterKey[],
   pinKeyId: string | undefined,
   pinKeyFingerprint: string | undefined,
-  holder: string,
-  leaseKeyFn: (apiKey: string, holder: string) => Promise<boolean>,
-): Promise<RouterKey | null> {
+): RouterKey[] {
   const rank = (k: RouterKey): number => {
     if (pinKeyFingerprint && keyFingerprint(k.key) === pinKeyFingerprint) return 0;
     if (pinKeyId && k.id === pinKeyId) return 1;
     return 2;
   };
   // Array.sort is stable: pinned keys move first, pool order preserved.
-  const ordered = [...keys].sort((a, b) => rank(a) - rank(b));
-  for (const k of ordered) {
-    const leased = await leaseKeyFn(k.key, holder).catch(() => false);
-    if (leased) return k;
-  }
-  return null;
+  return [...keys].sort((a, b) => rank(a) - rank(b));
 }
 
 /**
@@ -193,12 +209,17 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
   const listGeminiKeys =
     deps.listGeminiKeys ??
     ((holder: string, ownerKey?: string) => listRouterKeys("gemini", { leaseHolder: holder, ownerKey, googleSub: deps.googleSub ?? undefined }));
-  const leaseKeyFn =
-    deps.leaseKeyFn ??
-    ((apiKey: string, holder: string) => leaseKey("gemini", apiKey, holder));
-  const releaseKeyFn =
-    deps.releaseKeyFn ??
-    ((apiKey: string, holder: string) => releaseKey("gemini", apiKey, holder));
+  const leaseOwnerFor = (k: RouterKey): string | undefined =>
+    k.source === "env" ? undefined : (k.googleSub ?? deps.googleSub ?? undefined);
+  const leaseKeyWithOwner = (k: RouterKey, holder: string): Promise<boolean> =>
+    deps.leaseKeyFn
+      ? deps.leaseKeyFn(k.key, holder)
+      : leaseKey("gemini", k.key, holder, undefined, leaseOwnerFor(k));
+  const releaseKeyWithOwner = (k: RouterKey, holder: string): Promise<void> =>
+    deps.releaseKeyFn
+      ? deps.releaseKeyFn(k.key, holder)
+      : releaseKey("gemini", k.key, holder, leaseOwnerFor(k));
+  const recordFailureFn = deps.recordFailureFn ?? recordRouterKeyFailure;
 
   return async (opts) => {
     const holder = opts.leaseHolder ?? "parallel-build:antigravity";
@@ -207,73 +228,91 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
     // adapter is built once per run, before the parts loop, so the
     // construction-time value is the one the lease must use.
     const keys = await listGeminiKeys(holder, deps.ownerKey ?? opts.ownerKey);
-    const leased = await leaseOneGeminiKey(
-      keys,
-      opts.pinKeyId,
-      opts.pinKeyFingerprint,
-      holder,
-      leaseKeyFn,
-    );
-    if (!leased) {
+    const ordered = orderGeminiKeys(keys, opts.pinKeyId, opts.pinKeyFingerprint);
+    const prompt = [ANTIGRAVITY_SYSTEM_PROMPT, stripCoderFormatSuffix(opts.user), ANTIGRAVITY_WORKSPACE_NOTE].join("\n\n");
+
+    let attemptedAny = false;
+    let lastErrorMessage = "";
+
+    for (const leased of ordered) {
+      const didLease = await leaseKeyWithOwner(leased, holder).catch(() => false);
+      if (!didLease) continue;
+      attemptedAny = true;
+
+      // The adapter owns this dir: startTask extracts the snapshot into it
+      // and the adapter removes it in `finally` after reading the files.
+      const snapshotDir = await mkdtemp(path.join(tmpdir(), "antigravity-coder-"));
+      let extractedDir: string | undefined;
+      try {
+        // PAR-M4: the workspace agent gets its own system prompt and a
+        // user prompt WITHOUT the chat coder's `--- FILE: ---` / Aider
+        // output-format reminder — it writes files in its sandbox, it
+        // does not print them.
+        let result: Awaited<ReturnType<typeof startTask>>;
+        try {
+          result = await startTask({
+            apiKey: leased.key,
+            prompt,
+            budgetTokens,
+            // Floor at the 10-min default: the 90s parallel-coder cap would
+            // cancel almost every remote-agent run before it finishes.
+            timeoutMs: Math.max(opts.timeoutMs, DEFAULT_TIMEOUT_MS),
+            snapshotDir,
+          });
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const status = extractAntigravityErrorStatus(err, errMsg);
+          lastErrorMessage = errMsg;
+          await recordFailureFn(
+            leased.id,
+            status,
+            null,
+            errMsg,
+            deps.googleSub ?? null,
+            leased.key,
+          ).catch(() => undefined);
+          continue;
+        }
+        extractedDir = result.snapshotDir;
+        if (result.status === "incomplete") {
+          throw new Error(
+            `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
+          );
+        }
+        const files: Array<{ rel: string; content: string }> = [];
+        await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files);
+        const usage =
+          result.usage.total_tokens > 0
+            ? {
+                prompt_tokens: result.usage.total_input_tokens,
+                completion_tokens: result.usage.total_output_tokens,
+                total_tokens: result.usage.total_tokens,
+                cached_tokens: result.usage.total_cached_tokens,
+              }
+            : undefined;
+        return {
+          text: synthesizeFileBlocks(files),
+          model: ANTIGRAVITY_MODEL,
+          ...(usage ? { usage } : {}),
+          keyId: leased.id,
+          provider: "gemini",
+        };
+      } finally {
+        // Release the lease even when the task threw — a leaked lease
+        // blocks the key for the whole 10-min TTL.
+        await releaseKeyWithOwner(leased, holder).catch(() => undefined);
+        await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
+        if (extractedDir && extractedDir !== snapshotDir) {
+          await rm(extractedDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+    }
+
+    if (!attemptedAny) {
       throw new Error(
         "Antigravity coder: no Gemini key could be leased for this part — the Gemini pool is empty or every key is leased by another holder",
       );
     }
-    // The adapter owns this dir: startTask extracts the snapshot into it
-    // and the adapter removes it in `finally` after reading the files.
-    const snapshotDir = await mkdtemp(path.join(tmpdir(), "antigravity-coder-"));
-    let extractedDir: string | undefined;
-    try {
-      // PAR-M4: the workspace agent gets its own system prompt and a
-      // user prompt WITHOUT the chat coder's `--- FILE: ---` / Aider
-      // output-format reminder — it writes files in its sandbox, it
-      // does not print them.
-      const prompt = [ANTIGRAVITY_SYSTEM_PROMPT, stripCoderFormatSuffix(opts.user), ANTIGRAVITY_WORKSPACE_NOTE].join("\n\n");
-      const result = await startTask({
-        apiKey: leased.key,
-        prompt,
-        budgetTokens,
-        // Floor at the 10-min default: the 90s parallel-coder cap would
-        // cancel almost every remote-agent run before it finishes.
-        timeoutMs: Math.max(opts.timeoutMs, DEFAULT_TIMEOUT_MS),
-        snapshotDir,
-      }).catch((err: unknown) => {
-        throw new Error(
-          `Antigravity coder failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-      extractedDir = result.snapshotDir;
-      if (result.status === "incomplete") {
-        throw new Error(
-          `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
-        );
-      }
-      const files: Array<{ rel: string; content: string }> = [];
-      await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files);
-      const usage =
-        result.usage.total_tokens > 0
-          ? {
-              prompt_tokens: result.usage.total_input_tokens,
-              completion_tokens: result.usage.total_output_tokens,
-              total_tokens: result.usage.total_tokens,
-              cached_tokens: result.usage.total_cached_tokens,
-            }
-          : undefined;
-      return {
-        text: synthesizeFileBlocks(files),
-        model: ANTIGRAVITY_MODEL,
-        ...(usage ? { usage } : {}),
-        keyId: leased.id,
-        provider: "gemini",
-      };
-    } finally {
-      // Release the lease even when the task threw — a leaked lease
-      // blocks the key for the whole 10-min TTL.
-      await releaseKeyFn(leased.key, holder).catch(() => undefined);
-      await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
-      if (extractedDir && extractedDir !== snapshotDir) {
-        await rm(extractedDir, { recursive: true, force: true }).catch(() => undefined);
-      }
-    }
+    throw new Error(`Antigravity coder failed: ${lastErrorMessage}`);
   };
 }

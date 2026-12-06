@@ -27,7 +27,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
-import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
+import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, isPermanentInvalidKeyError, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { addKeysToPool, deletePoolKey, readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, USER_KEY_PROVIDERS, type UserKeyProvider, type PoolKeyForCall } from '../agent/userKeyPools.ts';
 
@@ -743,9 +743,10 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
   /** Persist a failure for a key reached by id only (secrets/pool):
    * the value comes from the pool read (secrets) or from the caller
    * (pool keys — the router loop holds the decrypted value). */
+  const isInvalidKey = isPermanentInvalidKeyError(status, message);
   const persistFailureForValue = async (provider: RouterProvider, value: string, owner: string | undefined): Promise<void> => {
     await recordKeyFailure(provider, value, { status, retryAfter, message }, owner).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
-    if (status === 401) {
+    if (isInvalidKey) {
       await disableKey(provider, value, INVALID_KEY_MESSAGE, owner).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
     }
   };
@@ -758,11 +759,11 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
   if (!k) {
     // Secrets-pool key (not in the router pool): record the cooldown in the
     // secrets runtime map so selection skips it until the cooldown passes.
-    // Phase 4A: HTTP 401 means the key itself is invalid — disable it
-    // permanently in the unified store (until enableKey) and report it
-    // as `limited`, not a 24 h park that keeps retrying a dead key.
-    // (403 stays at 60 s.)
-    if (status === 401) {
+    // Phase 4A: HTTP 401 (or ACCOUNT_STATE_INVALID / API_KEY_INVALID) means
+    // the key itself is invalid — disable it permanently in the unified store
+    // (until enableKey) and report it as `limited`, not a 24 h park that
+    // keeps retrying a dead key. (Bare 403 stays at 60 s.)
+    if (isInvalidKey) {
       secretsCooldownUntil.set(keyId, Date.now() + 30 * 24 * 3600 * 1000);
       secretsInvalidKey.add(keyId);
       // Phase 2: persist through the unified store (same value, any pool
@@ -820,12 +821,12 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
       k.cooldownUntil = Date.now() + Math.max(65, ra ?? 0) * 1000;
     }
     k.lastError = limitLabel(kind, ra ?? undefined);
-  } else if (status === 401) {
+  } else if (isInvalidKey) {
     // Phase 4A: the key itself is invalid — disable it permanently in
     // the unified store (until enableKey) and report it as `limited`
     // with a plain-words error. The in-memory 30-day park is the
     // observable horizon; the persisted 'disabled' status is what
-    // listRouterKeys drops on. (403 stays at 60 s.)
+    // listRouterKeys drops on. (Bare 403 stays at 60 s.)
     k.cooldownUntil = Date.now() + 30 * 24 * 3600 * 1000;
     k.invalidKey = true;
     k.lastError = INVALID_KEY_MESSAGE;
@@ -840,7 +841,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
   await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }, ownerSubFor(k)).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
   // Phase 4A: recordKeyFailure FIRST (counters + lastUsedAt for prune
   // accounting), then disableKey — disableKey alone doesn't update those.
-  if (status === 401) {
+  if (isInvalidKey) {
     await disableKey(k.provider, k.key, INVALID_KEY_MESSAGE, ownerSubFor(k)).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
   }
 }

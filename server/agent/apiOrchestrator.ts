@@ -22,7 +22,7 @@ import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, co
 import { parseSseUsageChunk } from "../router/index.ts";
 import { hasAnyRouterKey } from "../router/keys.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
-import { ensureScaffold, sessionDirFor, noteSerialScaffoldPlan, takeSerialScaffoldPlan, clearSerialScaffoldPlan } from "./ensureScaffold.ts";
+import { ensureScaffold, sessionDirFor, noteSerialScaffoldPlan, peekSerialScaffoldPlan, takeSerialScaffoldPlan, clearSerialScaffoldPlan } from "./ensureScaffold.ts";
 import { logTurnMemory } from "./memoryInstrumentation.ts";
 import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./planFile.ts";
 import { listJobs } from "./jobs.ts";
@@ -100,6 +100,7 @@ import {
   setProjectId as persistSetProjectId,
   setKeyGroup as persistSetKeyGroup,
   normalizeKeyGroup,
+  isPermanentInvalidKeyError,
   INVALID_KEY_MESSAGE,
 } from "./keyState.ts";
 
@@ -214,6 +215,8 @@ interface KeyRuntimeStats {
    * recordKeySuccess — selectBestKey skips a key at its daily budget. */
   usesToday: number;
   dayBucket: string;
+  /** Verified Firebase Auth uid for user-scoped keys (undefined = shared/env). */
+  ownerUid?: string;
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
@@ -238,7 +241,8 @@ const projectUsesMap = new Map<string, number>();
 let projectUsesDayBucket = '';
 
 function projectUnitOf(k: KeyConfig): string {
-  return k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.apiKey)}`;
+  const unit = k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.apiKey)}`;
+  return k.googleSub ? `${k.googleSub}:${unit}` : unit;
 }
 
 function rollProjectUsesIfNeeded(now: number): void {
@@ -264,16 +268,21 @@ function projectUsesTodayFor(unit: string): number {
 // (fail open — the next rehydrate rebuilds it).
 const sharedProviderUsesMap = new Map<string, number>();
 
-function sharedProviderUsesTodayFor(provider: string): number {
+function sharedProviderUsesKey(provider: string, ownerUid?: string | null): string {
+  const p = (provider || '').toLowerCase();
+  return ownerUid ? `${ownerUid}:${p}` : p;
+}
+
+function sharedProviderUsesTodayFor(provider: string, ownerUid?: string | null): number {
   rollProjectUsesIfNeeded(Date.now());
-  return sharedProviderUsesMap.get((provider || '').toLowerCase()) ?? 0;
+  return sharedProviderUsesMap.get(sharedProviderUsesKey(provider, ownerUid)) ?? 0;
 }
 
 /** Test-only: set the in-memory shared-provider count (lets a test
  * drive selectBestKey's shared-budget skip without a store round-trip). */
-export function setSharedProviderUsesForTests(provider: string, usesToday: number): void {
+export function setSharedProviderUsesForTests(provider: string, usesToday: number, ownerUid?: string | null): void {
   rollProjectUsesIfNeeded(Date.now());
-  sharedProviderUsesMap.set((provider || '').toLowerCase(), usesToday);
+  sharedProviderUsesMap.set(sharedProviderUsesKey(provider, ownerUid), usesToday);
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,10 +1238,17 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
   for (const id of [...keyStatsMap.keys()]) {
     if (!liveIds.has(id)) keyStatsMap.delete(id);
   }
+  const ownersToHydrate = new Set<string | undefined>([undefined]);
   for (const k of keys) {
+    if (k.googleSub) ownersToHydrate.add(k.googleSub);
+    const existingStats = keyStatsMap.get(k.id);
+    if (existingStats) {
+      existingStats.ownerUid = k.googleSub ?? undefined;
+    }
     const st = await getPersistedKeyState(k.provider, k.apiKey, k.googleSub ?? undefined).catch(() => null);
     if (!st) continue;
     const stats = getOrCreateStats(k.id);
+    stats.ownerUid = k.googleSub ?? undefined;
     stats.cooldownUntil = st.cooldownUntil;
     stats.totalRequests = Math.max(stats.totalRequests, st.totalRequests);
     stats.lastUsedAt = Math.max(stats.lastUsedAt, st.lastUsedAt);
@@ -1279,14 +1295,21 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     sharedProviderUsesMap.clear();
     for (const st of await listKeyStates()) {
       if (st.dayBucket !== today) continue;
-      const unit = projectUnitKey(st);
+      if (st.ownerUid) ownersToHydrate.add(st.ownerUid);
+      const rawUnit = projectUnitKey(st);
+      const unit = st.ownerUid ? `${st.ownerUid}:${rawUnit}` : rawUnit;
       projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + st.usesToday);
     }
     // A20 (M88): rebuild the shared-provider map from the persisted
     // provider day-counters (same store) — the in-memory map must see
     // router-path uses for the same provider, not just this pool's.
-    for (const p of ['groq', 'openrouter'] as const) {
-      sharedProviderUsesMap.set(p, await getPersistedProviderUsesToday(p).catch(() => 0));
+    for (const owner of ownersToHydrate) {
+      for (const p of ['groq', 'openrouter'] as const) {
+        sharedProviderUsesMap.set(
+          sharedProviderUsesKey(p, owner),
+          await getPersistedProviderUsesToday(p, owner).catch(() => 0),
+        );
+      }
     }
   } catch (e) {
     console.error('[key-state] Failed to rebuild project uses map:', e);
@@ -1549,7 +1572,7 @@ export function selectBestKey(
     // daily budget — skip it (the shared counter is the enforcement).
     if (k.provider === 'groq' || k.provider === 'openrouter') {
       const budget = dailyBudgetFor(k.provider);
-      if (budget !== undefined && sharedProviderUsesTodayFor(k.provider) >= budget) return false;
+      if (budget !== undefined && sharedProviderUsesTodayFor(k.provider, k.googleSub) >= budget) return false;
     }
     const stats = getOrCreateStats(k.id);
     return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
@@ -1677,12 +1700,13 @@ function rollStatsDayBucket(stats: KeyRuntimeStats, now: number): void {
 // provider + key value identify the entry, so the same value under another
 // pool id shares the state). In-memory behaviour is unchanged — the store
 // is the one that clears limitKind on success (rehydrated next turn).
-export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string, opts: { alreadyReserved?: boolean; skipSticky?: boolean } = {}): Promise<void> {
+export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string, opts: { alreadyReserved?: boolean; skipSticky?: boolean } = {}, ownerUid?: string | null): Promise<void> {
   // SEC-M1: skipSticky lets the studio fallback record its use without
   // overwriting the sticky key id (it persists "studio_primary", a
   // legacy value that never matches a pool id).
   if (!opts.skipSticky) persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId);
+  const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const now = Date.now();
   stats.totalRequests++;
   // Phase 3: the in-memory daily count moves with the persisted one, so
@@ -1698,49 +1722,56 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
     // the send), the persisted counter must not count it twice — the
     // in-memory bump above is independent of the persisted counter and
     // always applies.
-    await persistKeySuccess(provider, apiKey, opts).catch((e: unknown) => { console.error('[key-state] Failed to persist key success:', e); });
+    await persistKeySuccess(provider, apiKey, opts, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key success:', e); });
     // Phase 5: bump this key's project unit in memory, so selectBestKey
     // sees the success without waiting for the next turn's rehydrate.
     // The label is read from the persisted store (loadSecrets pushed it
     // there at rehydrate); an unlabeled key is its own unit.
-    const pid = await getPersistedProjectId(provider, apiKey).catch(() => undefined);
-    const unit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
+    const pid = await getPersistedProjectId(provider, apiKey, effectiveOwner ?? undefined).catch(() => undefined);
+    const rawUnit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
+    const unit = effectiveOwner ? `${effectiveOwner}:${rawUnit}` : rawUnit;
     rollProjectUsesIfNeeded(now);
     projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
     // A20 (M88): bump the SHARED provider counter too, so selectBestKey
     // sees this turn's Groq / OpenRouter successes without an async
     // store read (mirror of keyState.ts's persisted provider counter).
     if (provider === 'groq' || provider === 'openrouter') {
-      sharedProviderUsesMap.set(provider, (sharedProviderUsesMap.get(provider) ?? 0) + 1);
+      const spKey = sharedProviderUsesKey(provider, effectiveOwner);
+      sharedProviderUsesMap.set(spKey, (sharedProviderUsesMap.get(spKey) ?? 0) + 1);
     }
   }
 }
 
 // Record error / cooldown on key. Phase 2: async + persisted through the
 // unified store. `status` is the HTTP status when the caller knows it —
-// Phase 4B: a 401 DISABLES the key in the persisted store (plain-words
-// reason, invalid key) instead of a temporary park, so selectBestKey keeps
-// skipping it across restarts; the way back is a successful testApiKey,
-// which re-enables. Anything else persists as a plain durationSec cooldown.
-export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number): Promise<void> {
+// Phase 4B: a 401 (or ACCOUNT_STATE_INVALID / API_KEY_INVALID) DISABLES
+// the key in the persisted store (plain-words reason, invalid key)
+// instead of a temporary park, so selectBestKey keeps skipping it across
+// restarts; the way back is a successful testApiKey, which re-enables.
+// Anything else persists as a plain durationSec cooldown.
+export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number, ownerUid?: string | null): Promise<void> {
   const stats = getOrCreateStats(keyId);
+  const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
+  const isInvalidKey = isPermanentInvalidKeyError(status, errorMsg);
   stats.cooldownUntil = Date.now() + durationSec * 1000;
   // R4 M1: the in-memory copy is surfaced by getKeyPoolStatus, so a
   // provider-echoed key must be scrubbed here too — not only in the
   // persisted store (persistKeyCooldown below).
-  stats.lastError = errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure';
+  stats.lastError = isInvalidKey
+    ? INVALID_KEY_MESSAGE
+    : (errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure');
   if (provider && apiKey) {
-    if (status === 401) {
-      // Phase 4B: a 401 is a dead key, not a temporary park. Disable it in
+    if (isInvalidKey) {
+      // Phase 4B: a dead key is not a temporary park. Disable it in
       // the persisted store (survives restarts; rehydrated as disabled by
       // loadSecrets) and flag it in-memory too, so the rest of this turn
       // already skips it. The in-memory cooldownUntil above still applies
       // this turn; the persisted disable is what lasts.
       stats.disabled = true;
       stats.disabledReason = INVALID_KEY_MESSAGE;
-      await persistDisableKey(provider, apiKey, INVALID_KEY_MESSAGE).catch((e: unknown) => { console.error('[key-state] Failed to persist key disable:', e); });
+      await persistDisableKey(provider, apiKey, INVALID_KEY_MESSAGE, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key disable:', e); });
     } else {
-      await persistKeyCooldown(provider, apiKey, durationSec, errorMsg).catch((e: unknown) => { console.error('[key-state] Failed to persist key cooldown:', e); });
+      await persistKeyCooldown(provider, apiKey, durationSec, errorMsg, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key cooldown:', e); });
     }
   }
 }
@@ -1754,8 +1785,9 @@ export async function recordKeyCooldown(keyId: string, durationSec: number = 60,
  * Phase 2: async + persisted through the unified store, with the already
  * classified kind passed through (no re-classification from the message).
  */
-export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string, provider?: ApiProviderId, apiKey?: string): Promise<void> {
+export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, ownerUid?: string | null): Promise<void> {
   const stats = getOrCreateStats(keyId);
+  const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const now = Date.now();
   stats.limitKind = kind;
   stats.limitAt = now;
@@ -1771,7 +1803,7 @@ export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, ret
     stats.lastError = limitLabel(kind, waitSec);
   }
   if (provider && apiKey) {
-    await persistKeyFailure(provider, apiKey, { status: 429, retryAfter: retryAfterSec ?? null, message: errorMsg ?? null, kind }).catch((e: unknown) => { console.error('[key-state] Failed to persist key rate limit:', e); });
+    await persistKeyFailure(provider, apiKey, { status: 429, retryAfter: retryAfterSec ?? null, message: errorMsg ?? null, kind }, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key rate limit:', e); });
   }
 }
 
@@ -1793,7 +1825,7 @@ export function sanitizeTestKeyError(raw: string, provider: string, status?: num
   if (new RegExp(KEY_MATERIAL_RE.source, 'i').test(msg)) {
     return TEST_KEY_GENERIC_MESSAGE;
   }
-  if (/API key not valid|API_KEY_INVALID|invalid (api )?key|incorrect api key|authentication failed|unauthorized|\b401\b/i.test(msg)) {
+  if (isPermanentInvalidKeyError(status, msg) || /invalid (api )?key|incorrect api key|authentication failed|unauthorized/i.test(msg)) {
     return 'The key was not accepted — check the key and try again.';
   }
   if (/\b429\b|rate limit|quota|RESOURCE_EXHAUSTED/i.test(msg)) {
@@ -4268,6 +4300,30 @@ export async function verifyBuiltSite(
       ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
       : 'projects';
     const sessionDir = path.resolve(process.cwd(), sessionDirName);
+    if (execCtx.sessionId && !execCtx.parallelBuildRan) {
+      const serialDir = sessionDirFor(execCtx.sessionId);
+      if (serialDir) {
+        try {
+          const st = await fs.stat(serialDir).catch(() => null);
+          if (st?.isDirectory()) {
+            const scaffoldRes = await ensureScaffold({
+              sessionDir: serialDir,
+              sessionId: execCtx.sessionId,
+              planText: peekSerialScaffoldPlan(execCtx.sessionId) ?? undefined,
+            });
+            for (const rel of scaffoldRes.created) {
+              sendEvent({
+                type: 'file_modified',
+                filePath: `${sessionDirName}/${rel}`,
+                action: 'created',
+              });
+            }
+          }
+        } catch (scaffoldErr: unknown) {
+          console.warn(`[scaffold] verifyBuiltSite scaffold check failed for ${execCtx.sessionId}: ${scaffoldErr instanceof Error ? scaffoldErr.message : String(scaffoldErr)}`);
+        }
+      }
+    }
     let multiPage = false;
     try {
       // L7: only the ">1 page?" decision is needed here — cap the walk
@@ -5306,10 +5362,6 @@ export async function streamOpenAICompatible(
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
     noteModelAttempt(targetModel, trackedKey?.id);
-    // H4: the round fetch + stream share one abort signal — 120 s wall
-    // timeout, and Stop aborts the in-flight stream immediately.
-    // Disposed after the reader loop below (and before the !res.ok throw).
-    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
     // STEP 15 (c): the final round is the summary round — like the Gemini
     // loop since step 4, it sends NO tools (the full schema is ~8,700–
     // 10,400 tokens). Any tool call made here would be executed blind:
@@ -5345,61 +5397,23 @@ export async function streamOpenAICompatible(
       return JSON.stringify(payload);
     };
 
-    let res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        ...headers
-      },
-      signal: turnAbort.signal,
-      body: buildPayload(targetModel, sendToolsThisRound)
-    });
+    let roundText = '';
+    let roundReasoning = '';
+    // STEP 15 (b): provider-reported usage for this round, when the final
+    // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
+    let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
+    let streamError: { message: string; status: number } | null = null;
+    let toolCallState = createToolCallDeltaAccumulatorState();
+    let toolCallsMap = toolCallState.callsBySlot;
+    let turnAbort!: ReturnType<typeof makeTurnAbortSignal>;
+    let cancelledDuringStream = false;
 
-    if (!res.ok) {
-      const errorJson: unknown = await res.json().catch(() => null);
-      const errObj = isRecord(errorJson) && isRecord(errorJson.error) ? errorJson.error : null;
-      const msg = (errObj ? strField(errObj, 'message') : undefined) || `API error ${String(res.status)}: ${res.statusText}`;
-
-      const isToolsUnsupported =
-        toolsEnabled &&
-        (res.status === 400 || res.status === 422 || res.status === 404) &&
-        (msg.toLowerCase().includes('tool') ||
-          msg.toLowerCase().includes('function') ||
-          msg.toLowerCase().includes('support') ||
-          msg.toLowerCase().includes('schema'));
-
-      const slugMatch = msg.match(/use this slug instead:\s*([a-zA-Z0-9_:/-]+)/i);
-      const isModelUnavailable = msg.includes("unavailable for free") ||
-        msg.includes("not available") ||
-        msg.includes("No endpoints found") ||
-        msg.includes("not found") ||
-        msg.includes("not a valid model ID") ||
-        msg.includes("not a valid model");
-
-      // R3 F-09: also take this branch on a generic 400/422 parameter
-      // rejection (unknown/invalid/unsupported parameter|option) that
-      // never names the field — otherwise the turn falls through to
-      // key/model rotation and retries WITH stream_options on every
-      // new key, burning one failed attempt per key before the
-      // estimate path ever engages. R4 L-6: the generic phrase must
-      // sit next to stream_options/include_usage (see
-      // isStreamOptionsParamRejection), so a 400 about a genuinely
-      // bad parameter no longer misfires this retry.
-      const isGenericParamRejection = isStreamOptionsParamRejection(res.status, msg);
-      if (streamOptionsSupported && (/stream_options|include_usage/i.test(msg) || isGenericParamRejection)) {
-        // R2 F-01: this provider rejects stream_options — it is NOT a
-        // "tools unsupported" error (that check below matches "support"
-        // and would wrongly disable tools, then retry WITH the option
-        // still set and fail again). Drop the option for the rest of
-        // the turn and retry the same round; the ledger's estimate path
-        // then meters the round.
-        streamOptionsSupported = false;
-        sendEvent({
-          type: 'action',
-          action: `⚡ ${targetModel} does not accept stream usage reporting — continuing with estimated usage.`,
-        });
-        res = await fetch(endpoint, {
+    for (let networkAttempt = 0; ; networkAttempt++) {
+      // H4: the round fetch + stream share one abort signal — 120 s wall
+      // timeout, and Stop aborts the in-flight stream immediately.
+      turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
+      try {
+        let res = await fetch(endpoint, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${apiKey}`,
@@ -5409,94 +5423,50 @@ export async function streamOpenAICompatible(
           signal: turnAbort.signal,
           body: buildPayload(targetModel, sendToolsThisRound)
         });
-      } else if (isToolsUnsupported) {
-        toolsEnabled = false;
-        const sysContent = typeof openAiMessages[0]?.content === 'string' ? openAiMessages[0].content : '';
-        openAiMessages[0] = {
-          role: 'system',
-          content: sysContent + `\n\n[FALLBACK TOOL EXECUTION PROTOCOL]:
-Native function calling is unavailable on this model. Whenever you need to call a tool (e.g. view_file, write_to_file, replace_file_content, compile_applet, lint_applet, omo_coordinate, set_up_firebase), output ONLY:
-<tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>
-The server will execute it immediately and send back the result so you can continue.`
-        };
-        sendEvent({
-          type: "action",
-          action: `⚡ ${targetModel} switched to structured <tool_call> execution protocol...`
-        });
-        res = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            ...headers
-          },
-          signal: turnAbort.signal,
-          body: buildPayload(targetModel, false)
-        });
-      } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel) {
-        targetModel = slugMatch[1];
-        sendEvent({
-          type: "action",
-          action: `Switching to available model: ${targetModel}...`
-        });
-        res = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            ...headers
-          },
-          signal: turnAbort.signal,
-          body: buildPayload(targetModel, sendToolsThisRound)
-        });
-      } else if (
-        endpoint.includes('openrouter.ai') &&
-        !/free-models-per-day/i.test(msg) &&
-        (isModelUnavailable || /provider returned error/i.test(msg) || [502, 503].includes(res.status))
-      ) {
-        // Quality-ordered live chain (OpenRouter provider) — the old hardcoded
-        // list (qwen3-coder:free, llama-3.3-70b:free, …) is stale: those
-        // models are no longer free on OpenRouter (checked 26 Nov 2026).
-        recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
-        const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
-        if (next) {
-          switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
-          res = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-              ...headers
-            },
-            signal: turnAbort.signal,
-            body: buildPayload(targetModel, sendToolsThisRound)
-          });
-        }
-      } else if (
-        trackedKey?.provider === 'freellmapi' &&
-        (isModelUnavailable || /provider returned error/i.test(msg) || [429, 502, 503].includes(res.status))
-      ) {
-        // FreeLLMAPI failover: the router already retries other providers
-        // internally; if it still errors, walk the quality-ordered live
-        // chain first, then rotate the auto strategy as the floor.
-        recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
-        const next = nextAfterFailure(targetModel, turnTask);
-        if (next) {
-          switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
-          res = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-              ...headers
-            },
-            signal: turnAbort.signal,
-            body: buildPayload(targetModel, sendToolsThisRound)
-          });
-        } else {
-          const strategies = FREELLMAPI_AUTO_STRATEGIES.filter(m => m !== targetModel);
-          if (strategies.length > 0) {
-            switchModel(strategies[round % strategies.length], 'FreeLLMAPI error — rotating auto strategy');
+
+        if (!res.ok) {
+          const errorJson: unknown = await res.json().catch(() => null);
+          const errObj = isRecord(errorJson) && isRecord(errorJson.error) ? errorJson.error : null;
+          const msg = (errObj ? strField(errObj, 'message') : undefined) || `API error ${String(res.status)}: ${res.statusText}`;
+
+          const isToolsUnsupported =
+            toolsEnabled &&
+            (res.status === 400 || res.status === 422 || res.status === 404) &&
+            (msg.toLowerCase().includes('tool') ||
+              msg.toLowerCase().includes('function') ||
+              msg.toLowerCase().includes('support') ||
+              msg.toLowerCase().includes('schema'));
+
+          const slugMatch = msg.match(/use this slug instead:\s*([a-zA-Z0-9_:/-]+)/i);
+          const isModelUnavailable = msg.includes("unavailable for free") ||
+            msg.includes("not available") ||
+            msg.includes("No endpoints found") ||
+            msg.includes("not found") ||
+            msg.includes("not a valid model ID") ||
+            msg.includes("not a valid model");
+
+          // R3 F-09: also take this branch on a generic 400/422 parameter
+          // rejection (unknown/invalid/unsupported parameter|option) that
+          // never names the field — otherwise the turn falls through to
+          // key/model rotation and retries WITH stream_options on every
+          // new key, burning one failed attempt per key before the
+          // estimate path ever engages. R4 L-6: the generic phrase must
+          // sit next to stream_options/include_usage (see
+          // isStreamOptionsParamRejection), so a 400 about a genuinely
+          // bad parameter no longer misfires this retry.
+          const isGenericParamRejection = isStreamOptionsParamRejection(res.status, msg);
+          if (streamOptionsSupported && (/stream_options|include_usage/i.test(msg) || isGenericParamRejection)) {
+            // R2 F-01: this provider rejects stream_options — it is NOT a
+            // "tools unsupported" error (that check below matches "support"
+            // and would wrongly disable tools, then retry WITH the option
+            // still set and fail again). Drop the option for the rest of
+            // the turn and retry the same round; the ledger's estimate path
+            // then meters the round.
+            streamOptionsSupported = false;
+            sendEvent({
+              type: 'action',
+              action: `⚡ ${targetModel} does not accept stream usage reporting — continuing with estimated usage.`,
+            });
             res = await fetch(endpoint, {
               method: 'POST',
               headers: {
@@ -5507,133 +5477,250 @@ The server will execute it immediately and send back the result so you can conti
               signal: turnAbort.signal,
               body: buildPayload(targetModel, sendToolsThisRound)
             });
-          }
-        }
-      }
-
-      if (!res.ok) {
-        const secondError: unknown = await res.json().catch(() => null);
-        const secondErrObj = isRecord(secondError) && isRecord(secondError.error) ? secondError.error : null;
-        const finalMsg = (secondErrObj ? strField(secondErrObj, 'message') : undefined) || msg;
-        // R5 M1: the provider's error message is echoed verbatim here —
-        // scrub key-shaped material at the throw boundary (the R4 fix
-        // scrubbed only the *stored* lastError). Classification above
-        // reads the raw `msg`, so scrubbing only the thrown copy cannot
-        // break the 429/quota/503 classifiers.
-        const err: StatusError = new Error(scrubKeyMaterial(finalMsg));
-        err.status = res.status;
-        turnAbort.dispose();
-        throw err;
-      }
-    }
-
-    const reader = res.body?.getReader();
-    // R4 F-04: dispose before throwing — the old code threw here without
-    // disposing, bypassing every dispose in this loop and leaking the
-    // 250 ms cancel poll for the life of the process.
-    if (!reader) { turnAbort.dispose(); throw new Error("No response stream available"); }
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let roundText = '';
-    let roundReasoning = '';
-    // STEP 15 (b): provider-reported usage for this round, when the final
-    // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
-    let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
-    let streamError: { message: string; status: number } | null = null;
-    const toolCallState = createToolCallDeltaAccumulatorState();
-    const toolCallsMap = toolCallState.callsBySlot;
-
-    for (;;) {
-      // H4: each read races a 60 s stall timer, and a Stop aborts the
-      // in-flight read at once via turnAbort.signal (reader.cancel() then
-      // ends the turn at the check after this loop — no tool call from a
-      // stopped turn ever executes). A genuine stall throws so the outer
-      // catch rotates to the next key.
-      let readResult: ReadableStreamReadResult<Uint8Array>;
-      try {
-        readResult = await readStreamChunkWithStallTimeout(reader);
-      } catch (readErr: unknown) {
-        // Break ONLY on a real user cancel — a 120 s wall-timeout abort
-        // must throw (outer catch rotates to the next key), not end the
-        // turn silently as if the model had finished.
-        if (isTurnCancelledFor(execCtx)) {
-          try { await reader.cancel(); } catch { /* already closed */ }
-          break;
-        }
-        turnAbort.dispose();
-        throw readErr;
-      }
-      const { done, value } = readResult;
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith(':')) continue;
-        if (trimmed === 'data: [DONE]') continue;
-        if (trimmed.startsWith('data: ')) {
-          let json: unknown = null;
-          try {
-            json = JSON.parse(trimmed.slice(6));
-          } catch {
-            continue;
-          }
-
-          const errObj = isRecord(json) && isRecord(json.error) ? json.error : null;
-          if (errObj) {
-            const metaObj = isRecord(errObj.metadata) ? errObj.metadata : null;
-            const codeNum = numField(errObj, 'code') ?? (typeof errObj.code === 'string' ? Number(errObj.code) || 502 : 502);
-            streamError = {
-              message: strField(errObj, 'message') || (metaObj ? strField(metaObj, 'raw') : undefined) || 'Provider returned error',
-              status: codeNum,
+          } else if (isToolsUnsupported) {
+            toolsEnabled = false;
+            const sysContent = typeof openAiMessages[0]?.content === 'string' ? openAiMessages[0].content : '';
+            openAiMessages[0] = {
+              role: 'system',
+              content: sysContent + `\n\n[FALLBACK TOOL EXECUTION PROTOCOL]:
+Native function calling is unavailable on this model. Whenever you need to call a tool (e.g. view_file, write_to_file, replace_file_content, compile_applet, lint_applet, omo_coordinate, set_up_firebase), output ONLY:
+<tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>
+The server will execute it immediately and send back the result so you can continue.`
             };
-            break;
-          }
-
-          // STEP 15 (b): capture the usage chunk BEFORE the delta check —
-          // the final usage chunk often carries no delta, so checking the
-          // delta first would drop it.
-          const sseUsage = parseSseUsageChunk(json);
-          if (sseUsage) streamUsage = sseUsage;
-
-          const choicesArr = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
-          const firstChoice = choicesArr && isRecord(choicesArr[0]) ? choicesArr[0] : null;
-          const choiceDelta = firstChoice && isRecord(firstChoice.delta) ? firstChoice.delta : null;
-          if (!choiceDelta) continue;
-
-          const reasoningChunk =
-            (typeof choiceDelta.reasoning_content === 'string' && choiceDelta.reasoning_content) ||
-            (typeof choiceDelta.reasoning === 'string' && choiceDelta.reasoning) ||
-            '';
-          if (reasoningChunk) {
-            roundReasoning += reasoningChunk;
-          }
-
-          if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
-            roundText += choiceDelta.content;
-            const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
-            if (previewText.trim()) {
-              sendEvent({ type: 'text', text: previewText });
+            sendEvent({
+              type: "action",
+              action: `⚡ ${targetModel} switched to structured <tool_call> execution protocol...`
+            });
+            res = await fetch(endpoint, {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                ...headers
+              },
+              signal: turnAbort.signal,
+              body: buildPayload(targetModel, false)
+            });
+          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel) {
+            targetModel = slugMatch[1];
+            sendEvent({
+              type: "action",
+              action: `Switching to available model: ${targetModel}...`
+            });
+            res = await fetch(endpoint, {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                ...headers
+              },
+              signal: turnAbort.signal,
+              body: buildPayload(targetModel, sendToolsThisRound)
+            });
+          } else if (
+            endpoint.includes('openrouter.ai') &&
+            !/free-models-per-day/i.test(msg) &&
+            (isModelUnavailable || /provider returned error/i.test(msg) || [502, 503].includes(res.status))
+          ) {
+            // Quality-ordered live chain (OpenRouter provider) — the old hardcoded
+            // list (qwen3-coder:free, llama-3.3-70b:free, …) is stale: those
+            // models are no longer free on OpenRouter (checked 26 Nov 2026).
+            recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
+            const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
+            if (next) {
+              switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
+              res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                  'Authorization': `Bearer ${apiKey}`,
+                  'Content-Type': 'application/json',
+                  ...headers
+                },
+                signal: turnAbort.signal,
+                body: buildPayload(targetModel, sendToolsThisRound)
+              });
+            }
+          } else if (
+            trackedKey?.provider === 'freellmapi' &&
+            (isModelUnavailable || /provider returned error/i.test(msg) || [429, 502, 503].includes(res.status))
+          ) {
+            // FreeLLMAPI failover: the router already retries other providers
+            // internally; if it still errors, walk the quality-ordered live
+            // chain first, then rotate the auto strategy as the floor.
+            recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
+            const next = nextAfterFailure(targetModel, turnTask);
+            if (next) {
+              switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
+              res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                  'Authorization': `Bearer ${apiKey}`,
+                  'Content-Type': 'application/json',
+                  ...headers
+                },
+                signal: turnAbort.signal,
+                body: buildPayload(targetModel, sendToolsThisRound)
+              });
+            } else {
+              const strategies = FREELLMAPI_AUTO_STRATEGIES.filter(m => m !== targetModel);
+              if (strategies.length > 0) {
+                switchModel(strategies[round % strategies.length], 'FreeLLMAPI error — rotating auto strategy');
+                res = await fetch(endpoint, {
+                  method: 'POST',
+                  headers: {
+                    'Authorization': `Bearer ${apiKey}`,
+                    'Content-Type': 'application/json',
+                    ...headers
+                  },
+                  signal: turnAbort.signal,
+                  body: buildPayload(targetModel, sendToolsThisRound)
+                });
+              }
             }
           }
 
-          if (Array.isArray(choiceDelta.tool_calls)) {
-            accumulateStreamToolCallDelta(toolCallState, choiceDelta.tool_calls, round);
+          if (!res.ok) {
+            const secondError: unknown = await res.json().catch(() => null);
+            const secondErrObj = isRecord(secondError) && isRecord(secondError.error) ? secondError.error : null;
+            const finalMsg = (secondErrObj ? strField(secondErrObj, 'message') : undefined) || msg;
+            // R5 M1: the provider's error message is echoed verbatim here —
+            // scrub key-shaped material at the throw boundary (the R4 fix
+            // scrubbed only the *stored* lastError). Classification above
+            // reads the raw `msg`, so scrubbing only the thrown copy cannot
+            // break the 429/quota/503 classifiers.
+            const err: StatusError = new Error(scrubKeyMaterial(finalMsg));
+            err.status = res.status;
+            throw err;
           }
         }
+
+        const reader = res.body?.getReader();
+        if (!reader) throw new Error("No response stream available");
+
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        for (;;) {
+          // H4: each read races a 60 s stall timer, and a Stop aborts the
+          // in-flight read at once via turnAbort.signal (reader.cancel() then
+          // ends the turn at the check after this loop — no tool call from a
+          // stopped turn ever executes). A genuine stall throws so the outer
+          // catch retries in place once or rotates to the next key.
+          let readResult: ReadableStreamReadResult<Uint8Array>;
+          try {
+            readResult = await readStreamChunkWithStallTimeout(reader);
+          } catch (readErr: unknown) {
+            if (isTurnCancelledFor(execCtx)) {
+              try { await reader.cancel(); } catch { /* already closed */ }
+              cancelledDuringStream = true;
+              break;
+            }
+            throw readErr;
+          }
+          const { done, value } = readResult;
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith(':')) continue;
+            if (trimmed === 'data: [DONE]') continue;
+            if (trimmed.startsWith('data: ')) {
+              let json: unknown = null;
+              try {
+                json = JSON.parse(trimmed.slice(6));
+              } catch {
+                continue;
+              }
+
+              const errObj = isRecord(json) && isRecord(json.error) ? json.error : null;
+              if (errObj) {
+                const metaObj = isRecord(errObj.metadata) ? errObj.metadata : null;
+                const codeNum = numField(errObj, 'code') ?? (typeof errObj.code === 'string' ? Number(errObj.code) || 502 : 502);
+                streamError = {
+                  message: strField(errObj, 'message') || (metaObj ? strField(metaObj, 'raw') : undefined) || 'Provider returned error',
+                  status: codeNum,
+                };
+                break;
+              }
+
+              // STEP 15 (b): capture the usage chunk BEFORE the delta check —
+              // the final usage chunk often carries no delta, so checking the
+              // delta first would drop it.
+              const sseUsage = parseSseUsageChunk(json);
+              if (sseUsage) streamUsage = sseUsage;
+
+              const choicesArr = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
+              const firstChoice = choicesArr && isRecord(choicesArr[0]) ? choicesArr[0] : null;
+              const choiceDelta = firstChoice && isRecord(firstChoice.delta) ? firstChoice.delta : null;
+              if (!choiceDelta) continue;
+
+              const reasoningChunk =
+                (typeof choiceDelta.reasoning_content === 'string' && choiceDelta.reasoning_content) ||
+                (typeof choiceDelta.reasoning === 'string' && choiceDelta.reasoning) ||
+                '';
+              if (reasoningChunk) {
+                roundReasoning += reasoningChunk;
+              }
+
+              if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
+                roundText += choiceDelta.content;
+                const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
+                if (previewText.trim()) {
+                  sendEvent({ type: 'text', text: previewText });
+                }
+              }
+
+              if (Array.isArray(choiceDelta.tool_calls)) {
+                accumulateStreamToolCallDelta(toolCallState, choiceDelta.tool_calls, round);
+              }
+            }
+          }
+          if (streamError) break;
+        }
+        break;
+      } catch (roundErr: unknown) {
+        turnAbort.dispose();
+        if (isTurnCancelledFor(execCtx)) {
+          cancelledDuringStream = true;
+          break;
+        }
+        const netMsg = errMsgText(roundErr, '');
+        const canRetryInPlace =
+          networkAttempt === 0 &&
+          roundText === '' &&
+          roundReasoning === '' &&
+          toolCallsMap.size === 0 &&
+          isNetworkErrorMessage(netMsg);
+        if (!canRetryInPlace) {
+          throw roundErr;
+        }
+        sendEvent({
+          type: 'action',
+          action: '🌐 নেটওয়ার্ক বিঘ্ন ঘটেছে — ২ সেকেন্ড পর একই রাউন্ড আবার চেষ্টা করা হচ্ছে...',
+        });
+        await new Promise((r) => setTimeout(r, 2000));
+        if (isTurnCancelledFor(execCtx)) {
+          cancelledDuringStream = true;
+          break;
+        }
+        roundText = '';
+        roundReasoning = '';
+        streamUsage = null;
+        streamError = null;
+        toolCallState = createToolCallDeltaAccumulatorState();
+        toolCallsMap = toolCallState.callsBySlot;
       }
-      if (streamError) break;
     }
 
     // H4: the stream phase is over — release the abort timers. A Stop
     // pressed mid-stream ends the turn here, before any tool call from
     // the half-read round is executed.
     turnAbort.dispose();
-    if (isTurnCancelledFor(execCtx)) break;
+    if (cancelledDuringStream || isTurnCancelledFor(execCtx)) break;
 
     if (streamError) {
       const isAccountDailyCap = /free-models-per-day/i.test(streamError.message);
@@ -6778,34 +6865,7 @@ export async function runGeminiAgentLoop(
       break;
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
-    // H4: the round stream shares one abort signal — 120 s wall timeout,
-    // and Stop aborts the in-flight stream immediately. Disposed after the
-    // chunk loop below.
-    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
-    // STEP 4 (P0): the final round is the summary round — the model only
-    // writes its closing text, and any tool call it made here would be
-    // executed blind (its result is discarded when the loop exits), so no
-    // tools are offered on it at all. A per-request config replaces the
-    // chat config, hence systemInstruction is carried over explicitly.
-    // (No per-phase subset on earlier rounds: the loop has no distinct
-    // planning phase, and restricting round 0 to read/planning tools
-    // would block turns that legitimately write on round 0.)
     const isFinalRound = allowTools && round === maxRounds - 1;
-    // H4: every round passes an explicit per-request config — the SDK
-    // httpOptions.timeout (120 s) and abortSignal (Stop) live there.
-    // The config replaces the chat config wholesale, so tools must be
-    // repeated on non-final rounds or the model would get no tools at all.
-    const roundConfig: GenerateContentConfig = {
-      systemInstruction,
-      maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
-      httpOptions: { timeout: 120_000 },
-      abortSignal: turnAbort.signal,
-      ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
-      // M3 (R1): high planning effort runs the model in high-thinking
-      // mode; any other effort leaves thinking unset (the default).
-      ...(reasoningEffort === 'high' ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
-    };
-    const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
     let roundReasoning = '';
     const functionCalls: FunctionCall[] = [];
@@ -6815,62 +6875,124 @@ export async function runGeminiAgentLoop(
     let roundCompletionTokens = 0;
     // R3 F-06: whether THIS round carried provider usage at all.
     let roundReported = false;
+    let turnAbort!: ReturnType<typeof makeTurnAbortSignal>;
+    let cancelledDuringStream = false;
 
-    // H4: manual async-iterator pull (not for await) so each chunk races a
-    // 60 s stall timer and Stop aborts the in-flight stream at once via
-    // turnAbort.signal — a stalled provider used to hang the turn forever.
-    const streamIter = currentResult[Symbol.asyncIterator]();
-    for (;;) {
-      let iterResult: Awaited<ReturnType<typeof streamIter.next>>;
-      let rejectStall: ((err: Error) => void) | undefined;
-      const stall = new Promise<never>((_, reject) => {
-        rejectStall = reject;
-      });
-      const stallTimer = setTimeout(() => {
-        rejectStall?.(new Error('Gemini stream stalled — no chunk for 60s'));
-      }, 60_000);
-      stallTimer.unref();
+    for (let networkAttempt = 0; ; networkAttempt++) {
+      // H4: the round stream shares one abort signal — 120 s wall timeout,
+      // and Stop aborts the in-flight stream immediately.
+      turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
+      // H4: every round passes an explicit per-request config — the SDK
+      // httpOptions.timeout (120 s) and abortSignal (Stop) live there.
+      // The config replaces the chat config wholesale, so tools must be
+      // repeated on non-final rounds or the model would get no tools at all.
+      const roundConfig: GenerateContentConfig = {
+        systemInstruction,
+        maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
+        httpOptions: { timeout: 120_000 },
+        abortSignal: turnAbort.signal,
+        ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
+        // M3 (R1): high planning effort runs the model in high-thinking
+        // mode; any other effort leaves thinking unset (the default).
+        ...(reasoningEffort === 'high' ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+      };
       try {
-        iterResult = await Promise.race([streamIter.next(), stall]);
-      } catch (chunkErr: unknown) {
-        // Break ONLY on a real user cancel — a 120 s wall-timeout abort
-        // must throw (outer catch rotates to the next key), not end the
-        // turn silently as if the model had finished.
-        if (isTurnCancelledFor(execCtx)) break;
-        turnAbort.dispose();
-        throw chunkErr;
-      } finally {
-        clearTimeout(stallTimer);
-      }
-      if (iterResult.done) break;
-      const chunk = iterResult.value;
-      // STEP 15 (b) / M5: capture provider-reported usage when the SDK
-      // reports it (usageMetadata on the final chunk). Last non-null wins
-      // within this round.
-      const usageMeta = chunk.usageMetadata;
-      if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
-        roundReported = true;
-        roundPromptTokens = usageMeta.promptTokenCount;
-        roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
-      }
-      if (chunk.candidates?.[0]?.content?.parts) {
-        for (const part of chunk.candidates[0].content.parts as Array<{ text?: string; thought?: boolean }>) {
-          if (part.thought && part.text) {
-            roundReasoning += part.text;
+        const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
+
+        // H4: manual async-iterator pull (not for await) so each chunk races a
+        // 60 s stall timer and Stop aborts the in-flight stream at once via
+        // turnAbort.signal — a stalled provider used to hang the turn forever.
+        const streamIter = currentResult[Symbol.asyncIterator]();
+        for (;;) {
+          let iterResult: Awaited<ReturnType<typeof streamIter.next>>;
+          let rejectStall: ((err: Error) => void) | undefined;
+          const stall = new Promise<never>((_, reject) => {
+            rejectStall = reject;
+          });
+          const stallTimer = setTimeout(() => {
+            rejectStall?.(new Error('Gemini stream stalled — no chunk for 60s'));
+          }, 60_000);
+          stallTimer.unref();
+          try {
+            iterResult = await Promise.race([streamIter.next(), stall]);
+          } catch (chunkErr: unknown) {
+            if (isTurnCancelledFor(execCtx)) {
+              cancelledDuringStream = true;
+              break;
+            }
+            throw chunkErr;
+          } finally {
+            clearTimeout(stallTimer);
+          }
+          if (iterResult.done) break;
+          const chunk = iterResult.value;
+          // STEP 15 (b) / M5: capture provider-reported usage when the SDK
+          // reports it (usageMetadata on the final chunk). Last non-null wins
+          // within this round.
+          const usageMeta = chunk.usageMetadata;
+          if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
+            roundReported = true;
+            roundPromptTokens = usageMeta.promptTokenCount;
+            roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
+          }
+          if (chunk.candidates?.[0]?.content?.parts) {
+            for (const part of chunk.candidates[0].content.parts as Array<{ text?: string; thought?: boolean }>) {
+              if (part.thought && part.text) {
+                roundReasoning += part.text;
+              }
+            }
+          }
+          if (chunk.text) {
+            roundText += chunk.text;
+            const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
+            if (previewText.trim()) {
+              sendEvent({ type: 'text', text: previewText });
+            }
+          }
+          if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+            functionCalls.push(...chunk.functionCalls);
           }
         }
-      }
-      if (chunk.text) {
-        roundText += chunk.text;
-        const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
-        if (previewText.trim()) {
-          sendEvent({ type: 'text', text: previewText });
+        break;
+      } catch (roundErr: unknown) {
+        turnAbort.dispose();
+        if (isTurnCancelledFor(execCtx)) {
+          cancelledDuringStream = true;
+          break;
         }
-      }
-      if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-        functionCalls.push(...chunk.functionCalls);
+        const netMsg = errMsgText(roundErr, '');
+        const canRetryInPlace =
+          networkAttempt === 0 &&
+          roundText === '' &&
+          roundReasoning === '' &&
+          functionCalls.length === 0 &&
+          isNetworkErrorMessage(netMsg);
+        if (!canRetryInPlace) {
+          throw roundErr;
+        }
+        sendEvent({
+          type: 'action',
+          action: '🌐 নেটওয়ার্ক বিঘ্ন ঘটেছে — ২ সেকেন্ড পর একই রাউন্ড আবার চেষ্টা করা হচ্ছে...',
+        });
+        await new Promise((r) => setTimeout(r, 2000));
+        if (isTurnCancelledFor(execCtx)) {
+          cancelledDuringStream = true;
+          break;
+        }
+        roundText = '';
+        roundReasoning = '';
+        functionCalls.length = 0;
+        roundPromptTokens = 0;
+        roundCompletionTokens = 0;
+        roundReported = false;
       }
     }
+
+    if (cancelledDuringStream) {
+      turnAbort.dispose();
+      break;
+    }
+
     // M5: fold this round's usage into the turn totals — completion tokens
     // SUM across rounds, prompt tokens take the MAX.
     // R3 F-06: a silent round (no usageMetadata) is estimated, not
@@ -8804,27 +8926,30 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // drops stats for ids absent from the list, which would evict other
   // pairings' keys from the shared in-memory map.)
   for (const k of userKeys) {
-    const st = await getPersistedKeyState(k.provider, k.apiKey, turnGoogleSub ?? undefined).catch(() => null);
+    const effectiveOwner = k.googleSub ?? turnGoogleSub ?? undefined;
+    if (effectiveOwner && !k.googleSub) k.googleSub = effectiveOwner;
+    const userStats = getOrCreateStats(k.id);
+    userStats.ownerUid = effectiveOwner;
+    const st = await getPersistedKeyState(k.provider, k.apiKey, effectiveOwner).catch(() => null);
     if (!st) continue;
     if (st.status === 'disabled') {
       allKeysMap.delete(k.id);
       continue;
     }
-    const stats = getOrCreateStats(k.id);
-    stats.cooldownUntil = st.cooldownUntil;
-    stats.limitKind = st.limitKind;
-    stats.limitAt = st.lastUsedAt;
-    stats.dailyResetAt = st.limitKind === 'rpd' ? st.cooldownUntil : 0;
-    stats.disabled = false;
-    stats.disabledReason = st.disabledReason;
+    userStats.cooldownUntil = st.cooldownUntil;
+    userStats.limitKind = st.limitKind;
+    userStats.limitAt = st.lastUsedAt;
+    userStats.dailyResetAt = st.limitKind === 'rpd' ? st.cooldownUntil : 0;
+    userStats.disabled = false;
+    userStats.disabledReason = st.disabledReason;
     const today = pacificDayString(Date.now());
     const persistedToday = st.dayBucket === today ? st.usesToday : 0;
-    const memToday = stats.dayBucket === today ? stats.usesToday : 0;
-    stats.usesToday = Math.max(persistedToday, memToday);
-    stats.dayBucket = today;
-    stats.lastError = st.lastError;
-    stats.totalRequests = Math.max(stats.totalRequests, st.totalRequests);
-    stats.lastUsedAt = Math.max(stats.lastUsedAt, st.lastUsedAt);
+    const memToday = userStats.dayBucket === today ? userStats.usesToday : 0;
+    userStats.usesToday = Math.max(persistedToday, memToday);
+    userStats.dayBucket = today;
+    userStats.lastError = st.lastError;
+    userStats.totalRequests = Math.max(userStats.totalRequests, st.totalRequests);
+    userStats.lastUsedAt = Math.max(userStats.lastUsedAt, st.lastUsedAt);
   }
   const activePool = Array.from(allKeysMap.values()).filter(k => 
     Boolean(k.isActive && k.apiKey)
@@ -9106,12 +9231,16 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // after the loop), and a success records with alreadyReserved so the
   // use is counted exactly once. `attemptReserved` holds the pending
   // reservation for the attempt currently running.
-  let attemptReserved: { provider: string; apiKey: string } | null = null;
+  let attemptReserved: { provider: string; apiKey: string; ownerUid?: string } | null = null;
+  const reserveKeyDailyUse = (key: KeyConfig): Promise<boolean> =>
+    key.googleSub
+      ? persistReserveDailyUse(key.provider, key.apiKey, key.googleSub)
+      : persistReserveDailyUse(key.provider, key.apiKey);
   const settleAttemptReservation = async (): Promise<void> => {
     if (!attemptReserved || succeeded) return;
     const pending = attemptReserved;
     attemptReserved = null;
-    await persistRefundDailyUse(pending.provider, pending.apiKey).catch(() => { /* a failed refund only under-counts by one use — fail safe */ });
+    await persistRefundDailyUse(pending.provider, pending.apiKey, pending.ownerUid).catch(() => { /* a failed refund only under-counts by one use — fail safe */ });
   };
 
   while (attempts < maxAttempts && !succeeded) {
@@ -9128,16 +9257,17 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
     if (key) {
       excludedKeyIds.add(key.id);
+      getOrCreateStats(key.id).ownerUid = key.googleSub ?? undefined;
       // SEC-M1: reserve one daily use BEFORE any send on this key. When
       // the budget is already exhausted the key is skipped (like the
       // router path's `continue`) instead of sending past the cap.
-      const reserved = await persistReserveDailyUse(key.provider, key.apiKey).catch(() => false);
+      const reserved = await reserveKeyDailyUse(key).catch(() => false);
       if (!reserved) {
         sawDailyFreeLimit = true;
         sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
         continue;
       }
-      attemptReserved = { provider: key.provider, apiKey: key.apiKey };
+      attemptReserved = { provider: key.provider, apiKey: key.apiKey, ownerUid: key.googleSub ?? undefined };
       if (selectionReason) {
         sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
       }
@@ -9433,7 +9563,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 });
                 break;
               }
-              const isAuth = mStatus === 401 || /401|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|User not found/i.test(mMsg);
+              const isAuth = isPermanentInvalidKeyError(mStatus, mMsg) || /401/i.test(mMsg);
               const isNetwork = isNetworkErrorMessage(mMsg);
               const isModelRetryable =
                 mStatus === 503 ||
@@ -9719,7 +9849,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         const is503 = errStatus === 503 || errStatus === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
         const isModelNotSupported = errStatus === 404 || /not supported for generateContent/i.test(errMsg);
         const isQuotaExceeded = is429 || /quota exceeded|resource_exhausted/i.test(errMsg);
-        const isAuthError = errStatus === 401 || errCode === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
+        const isAuthError = errStatus === 401 || errCode === 401 || isPermanentInvalidKeyError(errStatus, errMsg) || /401/i.test(errMsg);
         const isNetworkError = isNetworkErrorMessage(errMsg);
 
         const limitKind: RateLimitKind | null = is429 ? classifyRateLimit(errStatus === 429 ? 429 : undefined, errMsg) : null;
@@ -9749,7 +9879,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             provider: key.provider,
             model: activeModel,
             reason: '401 Unauthorized / Invalid key',
-            statusCode: 401,
+            statusCode: errStatus ?? 401,
             timestamp: Date.now(),
           });
           addSystemLog({
@@ -9762,7 +9892,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             details: errMsg
           });
           key.isActive = false;
-          loadSecrets().then((allSecrets) => {
+          loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
             const existing = allSecrets.find(k => k.id === key.id);
             if (existing) {
               existing.isActive = false;
@@ -9771,7 +9901,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
             }
           }).catch((e: unknown) => { console.error('[secrets] Failed to load secrets to persist key state:', e); });
-          await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401);
+          await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401, key.googleSub ?? undefined);
           sendEvent({
             type: "action",
             action: `❌ ${key.name} (${key.provider.toUpperCase()} • ${activeModel}) failed (401 Unauthorized) — moving to ${nextKeyDesc}...`
@@ -9781,7 +9911,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.5-flash-lite') {
             const oldModel = key.model;
             key.model = 'gemini-3.5-flash-lite';
-            loadSecrets().then((allSecrets) => {
+            loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
               const existing = allSecrets.find(k => k.id === key.id);
               if (existing) {
                 existing.model = 'gemini-3.5-flash-lite';
@@ -9800,13 +9930,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' : null);
           let cooldownSec: number;
           if (kind) {
-            await recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg, key.provider, key.apiKey);
+            await recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg, key.provider, key.apiKey, key.googleSub ?? undefined);
             cooldownSec = kind === 'rpd'
               ? Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)
               : Math.max(65, lastRetryAfterSec);
           } else {
             cooldownSec = isQuotaExceeded ? 60 : 15;
-            await recordKeyCooldown(key.id, cooldownSec, errMsg, key.provider, key.apiKey);
+            await recordKeyCooldown(key.id, cooldownSec, errMsg, key.provider, key.apiKey, errStatus, key.googleSub ?? undefined);
           }
           const friendly = kind
             ? limitLabel(kind, kind === 'rpd' ? undefined : cooldownSec)
@@ -9865,7 +9995,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sawRpmLimit = false;
         continue;
       }
-      if (sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !sawRateLimit && !sawProviderOverload && !didNetworkRetry) {
+      if (sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !didNetworkRetry) {
         didNetworkRetry = true;
         const waitSec = 5;
         addSystemLog({
@@ -10046,6 +10176,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           if (serialScaffold.created.length > 0) {
             turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, ...serialScaffold.created])];
             turnCheckpoint.didMutateFiles = true;
+            for (const rel of serialScaffold.created) {
+              sendEvent({
+                type: 'file_modified',
+                filePath: `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/${rel}`,
+                action: 'created',
+              });
+            }
           }
         } catch (serialScaffoldErr: unknown) {
           console.warn(`[scaffold] serial-path scaffold guarantee failed for ${sessionId}: ${serialScaffoldErr instanceof Error ? serialScaffoldErr.message : String(serialScaffoldErr)}`);
