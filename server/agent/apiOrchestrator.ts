@@ -14,7 +14,28 @@ import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
-import { ownerKeyForPairing, ownerMatches } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, ownerMatches, isOwnerKey } from "./sessionOwnership.ts";
+// Repo-work mode (R1, 2026-12-07): "work on an existing repo" — core
+// (parse/derive/guard/PR body/checkpoint/flow) lives in repoWork.ts;
+// this file only wires the real step implementations + turn hook.
+import {
+  parseRepoWorkRequest,
+  deriveRepoWorkBranch,
+  isProtectedBranch,
+  buildRepoWorkPrBody,
+  loadRepoWorkCheckpoint,
+  runRepoWorkFlow,
+  loadRepoWorkPublish,
+  REPO_WORK_SUBTURN_MARKER,
+  type RepoWorkState,
+  type RepoWorkPhase,
+  type RepoWorkFlowDeps,
+  type RepoWorkFlowContext,
+  type RepoWorkPublishModule,
+} from "./repoWork.ts";
+// Allow-list read for the repo-work gate — the SAME read path the MCP
+// call-time gate uses (resolveGitHubAllowedRepos: per-user doc + env).
+import { resolveGitHubAllowedRepos } from "../mcp/servers/github.ts";
 import { createVersion } from "./versions.ts";
 import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./historyWindow.ts";
 import { readLessons, recordLesson } from "./lessons.ts";
@@ -8185,6 +8206,316 @@ export async function resolveTurnGoogleSub(req: {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Repo-work mode (R1, 2026-12-07) — "work on an existing repo".
+//
+// The turn hook lives inside handleOrchestratedChat (right after the
+// last message is extracted, before the Tier-0 direct commands and the
+// intent gate — a repo-work prompt must never be answered casually or
+// as a direct command). These helpers are the real step
+// implementations wired into runRepoWorkFlow (repoWork.ts):
+//   import  → github_import tool (claim-before-clone ownership)
+//   issue   → mcp_github_get_issue (MCP gate: owner + enabled + token)
+//   code    → coder sub-turn via runChatTurnAsText (the exact typed-
+//             message path — same intent gate, same agent loop, same
+//             tools — scoped to the imported project's session)
+//   verify  → verifyProjectBuildAndTests (run_build + run_tests in the
+//             imported project)
+//   publish → R2's publishRepoWorkChange (push to the new branch +
+//             open the PR, one idempotent call)
+// ---------------------------------------------------------------------------
+
+/** Verbs that mark a "owner/repo ..." message as a request to DO work
+ * on the repo (rather than a casual mention of it). parseRepoWorkRequest
+ * alone is the detector; this gate keeps a bare mention ("I like
+ * foo/bar") from starting a clone + push + PR. An issue number or a
+ * github.com URL counts as a trigger on its own. */
+const REPO_WORK_TRIGGER_RE =
+  /\b(fix|fixing|fixed|implement|implementing|resolve|resolving|close|closing|address|addressing|work on|working on|update|updating|change|changing|patch|patching|build|building|add|adding|refactor|refactoring|handle|handling|investigate|repair|repairing|correct|correcting|improve|improving|modify|modifying|create|creating|write|writing|develop|developing)\b/i;
+
+/** "Continue"-style resumes of an interrupted repo-work run. */
+const REPO_WORK_CONTINUE_RE = /^\s*(continue|resume|carry on|keep going)\b/i;
+
+function repoWorkPhaseLabel(phase: RepoWorkPhase): string {
+  switch (phase) {
+    case 'imported': return 'Importing repo';
+    case 'issue-read': return 'Reading issue';
+    case 'changed': return 'Applying code change';
+    case 'tested': return 'Running build + tests';
+    case 'pushed': return 'Pushing branch';
+    case 'pr-opened': return 'Opening pull request';
+    case 'done': return 'Repo-work done';
+    case 'failed': return 'Repo-work failed';
+  }
+}
+
+/** Snapshot of a directory's files (relative path → size + mtime), so
+ * the code-change step can report exactly which files the coder
+ * touched. node_modules / .git are never part of a change. */
+async function snapshotRepoWorkFiles(dir: string): Promise<Map<string, { size: number; mtimeMs: number }>> {
+  const out = new Map<string, { size: number; mtimeMs: number }>();
+  const walk = async (d: string, rel: string): Promise<void> => {
+    const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => null);
+    if (!entries) return;
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const childAbs = path.join(d, entry.name);
+      if (entry.isDirectory()) {
+        await walk(childAbs, childRel);
+      } else if (entry.isFile()) {
+        const st = await fs.stat(childAbs).catch(() => null);
+        if (st) out.set(childRel, { size: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+  };
+  await walk(dir, '');
+  return out;
+}
+
+/** Files added, modified, or deleted between two snapshots. */
+function diffRepoWorkSnapshots(
+  before: Map<string, { size: number; mtimeMs: number }>,
+  after: Map<string, { size: number; mtimeMs: number }>,
+): string[] {
+  const changed: string[] = [];
+  for (const [rel, meta] of after) {
+    const prev = before.get(rel);
+    if (!prev || prev.size !== meta.size || prev.mtimeMs !== meta.mtimeMs) changed.push(rel);
+  }
+  for (const rel of before.keys()) {
+    if (!after.has(rel)) changed.push(rel);
+  }
+  return changed.sort();
+}
+
+/** The coder sub-turn's prompt. Carries REPO_WORK_SUBTURN_MARKER so
+ * parseRepoWorkRequest never re-triggers repo-work mode inside the
+ * sub-turn (its prompt quotes the issue body, which may itself mention
+ * the repo slug) — and never names the bare "owner/repo" slug. */
+function buildRepoWorkCoderPrompt(ctx: RepoWorkFlowContext): string {
+  const lines: string[] = [
+    REPO_WORK_SUBTURN_MARKER,
+    `You are working on an imported repository in this chat's project directory (import session ${ctx.importSessionId ?? 'unknown'}).`,
+    `Task: ${ctx.task}`,
+  ];
+  if (ctx.issueNumber !== undefined) {
+    lines.push(`GitHub issue #${ctx.issueNumber} for this repository:`);
+    lines.push(ctx.issueBody ? ctx.issueBody.slice(0, 8000) : '(issue body unavailable — work from the task description above)');
+  }
+  lines.push(
+    'Rules for this sub-turn:',
+    '- Edit ONLY files inside this imported project. Do not touch any other project or session.',
+    "- Implement the task (fix the issue) with minimal, focused changes, following the repo's existing style and build machinery (its own package.json scripts, configs, and tests).",
+    "- Run the repo's own build and tests to verify your change; fix failures before finishing.",
+    '- Do NOT push, commit, or open a pull request — the outer turn publishes the change.',
+    '- Do NOT deploy, preview, or open a browser — this is a code change, not a website build.',
+    '- When done, reply with a short summary of the files you changed and the build/test result.',
+  );
+  return lines.join('\n');
+}
+
+interface RepoWorkStepDepsParams {
+  sessionId: string;
+  pairingId: string | null;
+  googleSub: string | null;
+  jobId?: string;
+  sendEvent: SseSendEvent;
+  publishModule: RepoWorkPublishModule;
+}
+
+/** The real step implementations for runRepoWorkFlow. The execCtx
+ * carries the turn's own pairing + Firebase uid, so github_import
+ * claims the clone for this browser and the MCP issue read runs under
+ * the caller's own GitHub connection. */
+function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps {
+  const { sessionId, pairingId, googleSub, jobId, sendEvent, publishModule } = params;
+  const toolCtx: ToolExecutionContext = { sessionId, pairingId, googleSub, jobId };
+  return {
+    onPhase(phase, status) {
+      const label = repoWorkPhaseLabel(phase);
+      sendEvent({
+        type: 'action',
+        action: status === 'skipped'
+          ? `Repo-work: ${label} — skipped (already done)`
+          : status === 'started'
+            ? `Repo-work: ${label}…`
+            : status === 'done'
+              ? `Repo-work: ${label} — done`
+              : `Repo-work: ${label} — failed`,
+      });
+    },
+
+    async importRepo(ctx) {
+      const result = await executeToolWithLiveEvents(
+        'github_import',
+        { repoUrl: `https://github.com/${ctx.repo}` },
+        sendEvent,
+        toolCtx,
+      );
+      const err = strField(result, 'error');
+      if (err) throw new Error(`Repo-work import failed: ${err}`);
+      const message = strField(result, 'message');
+      const match = /projects\/(import_[A-Za-z0-9_]+)/.exec(message ?? '');
+      if (!match) {
+        throw new Error('Repo-work import succeeded but the import session id could not be read from the tool result.');
+      }
+      const importSessionId = match[1];
+      const importDir = path.resolve(process.cwd(), 'projects', importSessionId);
+      await fs.stat(importDir);
+      return { importSessionId, importDir };
+    },
+
+    async readIssue(ctx) {
+      if (ctx.issueNumber === undefined) return null;
+      const [owner, repoName] = ctx.repo.split('/');
+      const result = await executeToolWithLiveEvents(
+        'mcp_github_get_issue',
+        { owner, repo: repoName, issue_number: ctx.issueNumber },
+        sendEvent,
+        toolCtx,
+      );
+      const err = strField(result, 'error');
+      if (err) throw new Error(`Repo-work issue read failed: ${err}`);
+      const text = strField(result, 'content')
+        || (result.structuredContent ? JSON.stringify(result.structuredContent) : '');
+      if (!text.trim()) {
+        throw new Error(`Repo-work issue read returned no content for ${ctx.repo}#${ctx.issueNumber}.`);
+      }
+      let title = `Issue #${ctx.issueNumber}`;
+      let body = text;
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (isRecord(parsed)) {
+          if (typeof parsed.title === 'string' && parsed.title.trim()) title = parsed.title.trim().slice(0, 200);
+          if (typeof parsed.body === 'string') body = parsed.body;
+        }
+      } catch {
+        // Not JSON — the whole content is the body.
+      }
+      return { title, body: body.slice(0, 8000) };
+    },
+
+    async applyCodeChange(ctx) {
+      if (!ctx.importSessionId || !ctx.importDir) {
+        throw new Error('Repo-work code change has no imported project to work in (import step did not run).');
+      }
+      const before = await snapshotRepoWorkFiles(ctx.importDir);
+      // Dynamic import (never static): chatTurnRunner imports this
+      // orchestrator, so a static import would be a cycle. The coder
+      // sub-turn runs the EXACT typed-message path
+      // (runChatTurnAsText → handleOrchestratedChat) with the import
+      // session as its project — same intent gate, same agent loop,
+      // same tools, same key rotation as a normal turn.
+      const { runChatTurnAsText } = await import('./chatTurnRunner.ts');
+      const sub = await runChatTurnAsText(
+        {
+          messages: [{ role: 'user', parts: [{ text: buildRepoWorkCoderPrompt(ctx) }] }],
+          sessionId: ctx.importSessionId,
+          pairingId: ctx.pairingId,
+          googleSub: ctx.googleSub,
+          mode: 'coding',
+          multiAgent: true,
+        },
+      );
+      if (sub.error) throw new Error(`Repo-work code change failed: ${sub.error}`);
+      const after = await snapshotRepoWorkFiles(ctx.importDir);
+      const changed = diffRepoWorkSnapshots(before, after);
+      // Merge the sub-turn's own checkpointed modified files (covers
+      // edits the snapshot misses, e.g. same-size same-mtime writes).
+      try {
+        const subCheckpoint = await loadTurnCheckpoint(ctx.importSessionId);
+        for (const f of subCheckpoint?.modifiedFiles ?? []) {
+          const rel = f.replace(/^projects\/[^/]+\//, '').replace(/^\//, '');
+          if (rel && !changed.includes(rel)) changed.push(rel);
+        }
+      } catch {
+        // Snapshot diff alone is enough; the merge is best-effort.
+      }
+      return { filesChanged: changed.sort() };
+    },
+
+    async verify(ctx) {
+      if (!ctx.importSessionId) {
+        throw new Error('Repo-work verify has no imported project (import step did not run).');
+      }
+      const importCtx: ToolExecutionContext = {
+        sessionId: ctx.importSessionId,
+        pairingId,
+        googleSub,
+        jobId,
+      };
+      const result = await verifyProjectBuildAndTests(sendEvent, importCtx);
+      if (!result.ok) return { ok: false, summary: result.brief || 'Build or tests failed.' };
+      const skipped = result.skipped ? ` (skipped: ${result.skipped})` : '';
+      return { ok: true, summary: `Build + tests passed.${skipped}` };
+    },
+
+    async publish(ctx) {
+      if (!ctx.importDir) {
+        throw new Error('Repo-work publish has no imported project (import step did not run).');
+      }
+      if (ctx.filesChanged.length === 0) {
+        throw new Error('Repo-work publish refused: no files changed, nothing to push.');
+      }
+      const files: Array<{ path: string; content: string }> = [];
+      for (const rel of ctx.filesChanged) {
+        const abs = path.resolve(ctx.importDir, rel);
+        if (!abs.startsWith(ctx.importDir + path.sep)) {
+          throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
+        }
+        const content = await fs.readFile(abs, 'utf-8').catch(() => null);
+        if (content === null) continue; // deleted file — nothing to push for it
+        files.push({ path: rel, content });
+      }
+      if (files.length === 0) {
+        throw new Error('Repo-work publish refused: no changed files left to push (they were deleted).');
+      }
+      const prState: RepoWorkState = {
+        sessionId: ctx.sessionId,
+        pairingId: ctx.pairingId,
+        repo: ctx.repo,
+        ...(ctx.issueNumber !== undefined ? { issueNumber: ctx.issueNumber } : {}),
+        task: ctx.task,
+        branch: ctx.branch,
+        baseBranch: ctx.baseBranch,
+        phase: 'tested',
+        filesChanged: [...ctx.filesChanged],
+        testSummary: ctx.testSummary,
+        ...(ctx.importSessionId ? { importSessionId: ctx.importSessionId } : {}),
+        ...(ctx.issueBody ? { issueBody: ctx.issueBody } : {}),
+      };
+      const title = (ctx.issueNumber !== undefined ? `Fix #${ctx.issueNumber}: ${ctx.task}` : ctx.task).slice(0, 120);
+      const result = await publishModule.publishRepoWorkChange({
+        repo: ctx.repo,
+        branch: ctx.branch,
+        baseBranch: ctx.baseBranch,
+        files,
+        commitMessage: title,
+        prTitle: title,
+        prBody: buildRepoWorkPrBody(prState),
+        ...(ctx.issueNumber !== undefined ? { issueNumber: ctx.issueNumber } : {}),
+        pairingId: ctx.pairingId,
+      });
+      return { prNumber: result.prNumber, prUrl: result.prUrl };
+    },
+  };
+}
+
+/** Human turn-end summary for a finished (or failed) repo-work run. */
+function repoWorkSummaryText(state: RepoWorkState): string {
+  if (state.phase === 'done' && state.prUrl) {
+    return `✅ Repo-work done: ${state.repo} → ${state.prUrl} (branch ${state.branch}, ${state.filesChanged.length} file(s) changed). Tests: ${state.testSummary || 'no tests run'}.`;
+  }
+  if (state.phase === 'done') {
+    return `✅ Repo-work done: ${state.repo} (branch ${state.branch}, ${state.filesChanged.length} file(s) changed), but no PR URL was returned — check the branch on GitHub. Tests: ${state.testSummary || 'no tests run'}.`;
+  }
+  if (state.phase === 'pushed') {
+    return `⚠️ Repo-work stopped after the push: ${state.repo} branch ${state.branch} is pushed, but the pull request was not opened (the turn was interrupted after the push). Send the same request again to open the PR — the publish step is idempotent and will not re-push or duplicate the PR.`;
+  }
+  return `⚠️ Repo-work failed at phase '${state.phase}' for ${state.repo}: ${scrubKeyMaterial(state.error || 'unknown error').slice(0, 500)}`;
+}
+
 export async function handleOrchestratedChat(
   req: OrchestratedChatRequest,
   res: OrchestratedChatResponse
@@ -8427,6 +8758,127 @@ export async function handleOrchestratedChat(
   let history = initialSanitized.history;
   const initialLastMessage = initialSanitized.lastMessage;
   let lastMessage = initialLastMessage;
+
+  // --- Repo-work mode (R1, 2026-12-07) -------------------------------------
+  // A repo-work request ("owner/repo" + issue #N or task) runs the
+  // dedicated flow (import → issue → code change → build/tests →
+  // publish → PR) and ends the turn here — it must never be answered
+  // casually or as a Tier-0 direct command, and the intent gate below
+  // must never see it. Detection is parseRepoWorkRequest plus the
+  // trigger gate (an issue number, a github.com URL, or a work verb —
+  // a bare mention of a repo is not a request). An interrupted run
+  // resumes from its checkpoint on boot resume (resumeFromRestart,
+  // same prompt re-driven) or on an explicit "Continue": completed
+  // phases are skipped, and the publish step is never re-run for a
+  // 'pushed' / 'pr-opened' state.
+  const repoWorkParsed = parseRepoWorkRequest(initialLastMessage);
+  const repoWorkIsTrigger = !!repoWorkParsed
+    && (repoWorkParsed.issueNumber !== undefined
+      || /github\.com\//i.test(initialLastMessage)
+      || REPO_WORK_TRIGGER_RE.test(initialLastMessage));
+  const existingRepoWork = (repoWorkIsTrigger || req.resumeFromRestart)
+    ? await loadRepoWorkCheckpoint(effectiveSessionId)
+    : null;
+  const repoWorkResume = !repoWorkParsed && !!existingRepoWork
+    && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
+    && (req.resumeFromRestart || REPO_WORK_CONTINUE_RE.test(initialLastMessage));
+  const repoWorkSameRepo = !!repoWorkParsed && !!existingRepoWork
+    && existingRepoWork.repo.toLowerCase() === repoWorkParsed.repo.toLowerCase()
+    && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed';
+  if (repoWorkIsTrigger || repoWorkResume) {
+    const resumeState = (repoWorkSameRepo || repoWorkResume) ? existingRepoWork : null;
+    // On a resume the CHECKPOINT is the truth of the in-flight run
+    // (its task/issue/branch describe the change already made); a
+    // fresh request uses the parsed values.
+    const targetRepo = (resumeState?.repo ?? repoWorkParsed?.repo ?? '').trim();
+    const targetIssue = resumeState ? resumeState.issueNumber : repoWorkParsed?.issueNumber;
+    const targetTask = (resumeState?.task ?? repoWorkParsed?.task ?? '').trim();
+    try {
+      // Gate 1 — owner-only (isOwnerKey on the turn's owner key).
+      if (!isOwnerKey(turnOwnerKey)) {
+        throw new Error('Repo-work mode is owner-only — this browser is not the owner browser.');
+      }
+      // Gate 2 — allow-list, via the SAME read path the MCP call-time
+      // gate uses. No uid / empty list / unlisted repo fails CLOSED.
+      if (!targetRepo) {
+        throw new Error('Repo-work needs a repo (owner/repo) — none could be read from this turn.');
+      }
+      const allowedRepos = await resolveGitHubAllowedRepos(turnGoogleSub ?? null).catch(() => [] as string[]);
+      if (!allowedRepos.includes(targetRepo.toLowerCase())) {
+        throw new Error(`Repo-work refused: ${targetRepo} is not in the GitHub allow-list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.`);
+      }
+      if (!targetTask) {
+        throw new Error('Repo-work needs a task description or an issue number — none could be read from this turn.');
+      }
+      // Gate 3 — the push branch is never main/master (derive +
+      // guard at the call site, before any work starts). On a resume
+      // the checkpointed branch is the truth (derivation is
+      // deterministic, so a fresh derive would match it anyway).
+      const repoWorkBranch = resumeState?.branch ?? deriveRepoWorkBranch(targetRepo, targetIssue, targetTask);
+      if (isProtectedBranch(repoWorkBranch)) {
+        throw new Error(`Repo-work refused: derived branch "${repoWorkBranch}" is protected.`);
+      }
+      // The publish module is built in parallel (R2) — load it BEFORE
+      // any work starts, and fail LOUDLY if it is missing, so the turn
+      // never does the work and then silently skips the push/PR.
+      const publishModule = await loadRepoWorkPublish();
+      if (existingRepoWork
+        && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
+        && existingRepoWork.repo.toLowerCase() !== targetRepo.toLowerCase()) {
+        sendEvent({ type: 'action', action: `Repo-work: abandoning the interrupted ${existingRepoWork.repo} run (phase '${existingRepoWork.phase}') for this new request.` });
+      }
+      const deps = buildRepoWorkStepDeps({
+        sessionId: effectiveSessionId,
+        pairingId: req.pairingId ?? null,
+        googleSub: turnGoogleSub ?? null,
+        jobId: req.jobId,
+        sendEvent,
+        publishModule,
+      });
+      const finalState = await runRepoWorkFlow(
+        {
+          sessionId: effectiveSessionId,
+          pairingId: req.pairingId ?? null,
+          googleSub: turnGoogleSub ?? null,
+          repo: targetRepo,
+          ...(targetIssue !== undefined ? { issueNumber: targetIssue } : {}),
+          task: targetTask,
+          branch: repoWorkBranch,
+          baseBranch: resumeState?.baseBranch ?? 'main',
+          resumed: resumeState,
+        },
+        deps,
+      );
+      const summaryText = repoWorkSummaryText(finalState);
+      finalAssistantText = summaryText;
+      sendEvent({ type: 'text', text: summaryText });
+      sendEvent({ type: 'done', fullText: summaryText, model: 'repo-work', direct: false, apiCalls: 0 });
+      await saveChatTurn(effectiveSessionId, initialLastMessage, summaryText).catch(() => {});
+      if (sessionId) {
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: summaryText }).catch(() => {});
+      }
+      const totals = usageTotals(usageLedger);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+      sendEvent({ type: 'usage_summary', usage: totals });
+      await finishTurn({
+        status: finalState.phase === 'done' || finalState.phase === 'pushed' ? 'done' : 'error',
+        finalError: finalState.phase === 'done' || finalState.phase === 'pushed'
+          ? undefined
+          : (finalState.error || `Repo-work stopped at phase '${finalState.phase}'.`),
+      });
+      return;
+    } catch (err: unknown) {
+      const msg = `Repo-work failed: ${scrubKeyMaterial(errMsgText(err, 'unknown error')).slice(0, 500)}`;
+      sendEvent({ type: 'error', error: msg });
+      finalAssistantText = msg;
+      await saveChatTurn(effectiveSessionId, initialLastMessage, msg).catch(() => {});
+      const totals = usageTotals(usageLedger);
+      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+      sendEvent({ type: 'usage_summary', usage: totals });
+      await finishTurn({ status: 'error', finalError: msg });
+      return;
+    }
+  }
 
   // (STEP 17: vision moved below — after the intent gate — so casual and
   // direct-command turns with an image never pay for a description.)

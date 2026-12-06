@@ -1,0 +1,524 @@
+// Repo-work flow test suite (R1).
+//
+// Run: npx tsx server/agent/__tests__/test-repo-work-flow.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Covers (per the R1 brief):
+// 1. parseRepoWorkRequest — with/without issue, malformed input → null.
+// 2. deriveRepoWorkBranch — never protected, safe chars only,
+//    deterministic, ≤70 chars, no trailing dash.
+// 3. buildRepoWorkPrBody — issue link + changed files + test results.
+// 4. Checkpoint save/load round-trip (exact — deepStrictEqual), stale
+//    checkpoints read as absent (existing RESUME_STALENESS_MS bound).
+// 5. runRepoWorkFlow resume — completed phases are skipped; the publish
+//    step is NEVER called when the resumed phase is 'pushed' or
+//    'pr-opened' (the existing PR URL is reported instead).
+// Plus the resumeRepoWork contract (R3 spec addition, 2026-12-07):
+// unknown session throws, pushed/pr-opened/done return as-is (publish
+// never called), changed advances to tested via runTests (or with the
+// summary unchanged when no runner is given), any other phase throws
+// "unsupported resume phase".
+//
+// No live GitHub, no MCP server, no model calls: every flow step is a
+// mock. Checkpoints live in a temp dir under $HOME (never /tmp —
+// 512MB tmpfs) and the process chdirs there BEFORE importing the
+// module, the same pattern as test-agent-github-pairing.ts.
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { RepoWorkState, RepoWorkFlowDeps } from '../repoWork.ts';
+
+const ORIGINAL_CWD = process.cwd();
+const TMP_DIR = await fs.mkdtemp(path.join(os.homedir(), '.wba-repo-work-test-'));
+process.chdir(TMP_DIR);
+delete process.env.NEXUS_TURN_CHECKPOINTS_DIR;
+
+const {
+  parseRepoWorkRequest,
+  deriveRepoWorkBranch,
+  isProtectedBranch,
+  buildRepoWorkPrBody,
+  saveRepoWorkCheckpoint,
+  loadRepoWorkCheckpoint,
+  resumeRepoWork,
+  runRepoWorkFlow,
+} = await import('../repoWork.ts');
+const { RESUME_STALENESS_MS } = await import('../turnState.ts');
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function fullState(overrides: Partial<RepoWorkState> = {}): RepoWorkState {
+  return {
+    sessionId: 'sess_flow_1',
+    pairingId: 'aa'.repeat(16),
+    repo: 'owner/allowed-repo',
+    issueNumber: 123,
+    task: 'fix the login bug',
+    branch: 'repo-work/issue-123-fix-the-login-bug',
+    baseBranch: 'main',
+    phase: 'tested',
+    filesChanged: ['src/login.ts', 'src/login.test.ts'],
+    testSummary: 'tests: 12 passed, 0 failed',
+    prNumber: 42,
+    prUrl: 'https://github.com/owner/allowed-repo/pull/42',
+    ...overrides,
+  };
+}
+
+/** Mock flow deps that record every step call. */
+function mockDeps(overrides: Partial<RepoWorkFlowDeps> = {}): {
+  calls: Record<string, number>;
+  phases: Array<[string, string]>;
+  deps: RepoWorkFlowDeps;
+} {
+  const calls: Record<string, number> = {
+    importRepo: 0, readIssue: 0, applyCodeChange: 0, verify: 0, publish: 0,
+  };
+  const phases: Array<[string, string]> = [];
+  const deps: RepoWorkFlowDeps = {
+    onPhase: (phase, status) => { phases.push([phase, status]); },
+    importRepo: async () => {
+      calls.importRepo += 1;
+      return { importSessionId: 'import_allowed_repo_x', importDir: '/nonexistent/import' };
+    },
+    readIssue: async () => {
+      calls.readIssue += 1;
+      return { title: 'Login fails', body: 'Login fails with 500.' };
+    },
+    applyCodeChange: async () => {
+      calls.applyCodeChange += 1;
+      return { filesChanged: ['src/login.ts'] };
+    },
+    verify: async () => {
+      calls.verify += 1;
+      return { ok: true, summary: 'Build + tests passed.' };
+    },
+    publish: async () => {
+      calls.publish += 1;
+      return { prNumber: 7, prUrl: 'https://github.com/owner/allowed-repo/pull/7' };
+    },
+    ...overrides,
+  };
+  return { calls, phases, deps };
+}
+
+function flowInput(resumed?: RepoWorkState | null): Parameters<typeof runRepoWorkFlow>[0] {
+  return {
+    sessionId: 'sess_flow_run',
+    pairingId: 'aa'.repeat(16),
+    repo: 'owner/allowed-repo',
+    issueNumber: 123,
+    task: 'fix the login bug',
+    branch: 'repo-work/issue-123-fix-the-login-bug',
+    baseBranch: 'main',
+    resumed: resumed ?? null,
+  };
+}
+
+try {
+  // -----------------------------------------------------------------------
+  // 1. parseRepoWorkRequest
+  // -----------------------------------------------------------------------
+  await check('parse: owner/repo#123 + task', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo#123 fix the login bug'), {
+      repo: 'owner/repo',
+      issueNumber: 123,
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: owner/repo + task has no issue number', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo fix the login bug'), {
+      repo: 'owner/repo',
+      task: 'fix the login bug',
+    });
+  });
+
+  await check('parse: owner/repo issue 45: + task', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/repo issue 45: do the thing'), {
+      repo: 'owner/repo',
+      issueNumber: 45,
+      task: 'do the thing',
+    });
+  });
+
+  await check('parse: github.com issue URL form', async () => {
+    assert.deepStrictEqual(
+      parseRepoWorkRequest('please fix https://github.com/owner/repo/issues/12 the login bug'),
+      { repo: 'owner/repo', issueNumber: 12, task: 'please fix the login bug' },
+    );
+  });
+
+  await check('parse: repo case preserved as typed', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('Owner/Repo#7 Fix It'), {
+      repo: 'Owner/Repo',
+      issueNumber: 7,
+      task: 'Fix It',
+    });
+  });
+
+  await check('parse: malformed input → null', async () => {
+    for (const bad of [
+      'just fix the bug',
+      '',
+      '   ',
+      'owner/repo',
+      'owner/repo#123',
+      'owner/',
+      '/repo',
+      'a/b/c fix it',
+      'fix and/or the thing',
+    ]) {
+      assert.strictEqual(parseRepoWorkRequest(bad), null, JSON.stringify(bad));
+    }
+  });
+
+  await check('parse: coder sub-turn marker never parses', async () => {
+    assert.strictEqual(
+      parseRepoWorkRequest('[repo-work-subturn]\nowner/repo#1 fix it'),
+      null,
+    );
+  });
+
+  // -----------------------------------------------------------------------
+  // 2. deriveRepoWorkBranch
+  // -----------------------------------------------------------------------
+  await check('derive: deterministic (same inputs → same branch)', async () => {
+    const a = deriveRepoWorkBranch('owner/repo', 123, 'fix the login bug');
+    const b = deriveRepoWorkBranch('owner/repo', 123, 'fix the login bug');
+    assert.strictEqual(a, b);
+    assert.strictEqual(a, 'repo-work/issue-123-fix-the-login-bug');
+  });
+
+  await check('derive: task without issue', async () => {
+    assert.strictEqual(
+      deriveRepoWorkBranch('owner/repo', undefined, 'fix the login bug'),
+      'repo-work/fix-the-login-bug',
+    );
+  });
+
+  await check('derive: empty task fallbacks', async () => {
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, ''), 'repo-work/task');
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo'), 'repo-work/task');
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', 7, '   '), 'repo-work/issue-7');
+  });
+
+  await check('derive: safe chars, ≤70, no trailing dash, never protected', async () => {
+    const tasks = [
+      'main', 'master', 'Main', 'MASTER', ' main ', '../main', '..\\main',
+      'repo-work/../main', 'please push to main', 'branch: main',
+      'a/b/../main', 'исправить 🐛 баг', 'fix café bug', 'MAIN',
+      'fix '.repeat(40) + 'the login bug', '', '   ', '🐛', 'a'.repeat(200),
+    ];
+    for (const task of tasks) {
+      const branch = deriveRepoWorkBranch('owner/repo', 123, task);
+      assert.ok(branch.startsWith('repo-work/'), task);
+      assert.ok(/^repo-work\/[a-z0-9-]+$/.test(branch), branch);
+      assert.ok(branch.length <= 70, `${branch} (${branch.length})`);
+      assert.ok(!branch.endsWith('-'), branch);
+      assert.ok(!branch.includes('..'), branch);
+      assert.strictEqual(isProtectedBranch(branch), false, branch);
+    }
+  });
+
+  await check('derive: unicode folds to ASCII, non-Latin falls back', async () => {
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'fix café bug'), 'repo-work/fix-cafe-bug');
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'исправить 🐛 баг'), 'repo-work/task');
+  });
+
+  // -----------------------------------------------------------------------
+  // 3. isProtectedBranch (spot checks; the full tables live in R3)
+  // -----------------------------------------------------------------------
+  await check('isProtectedBranch: main/master variants protected', async () => {
+    for (const name of ['main', 'master', 'Main', 'MASTER', ' main ', 'repo-work/../main', './main']) {
+      assert.strictEqual(isProtectedBranch(name), true, name);
+    }
+  });
+
+  await check('isProtectedBranch: near-misses not protected', async () => {
+    for (const name of ['repo-work/main', 'main-fix', 'develop', 'feature/main', '']) {
+      assert.strictEqual(isProtectedBranch(name), false, name);
+    }
+  });
+
+  // -----------------------------------------------------------------------
+  // 4. buildRepoWorkPrBody
+  // -----------------------------------------------------------------------
+  await check('pr-body: issue link + files + test results', async () => {
+    const body = buildRepoWorkPrBody(fullState());
+    assert.ok(body.includes('https://github.com/owner/allowed-repo/issues/123'), body);
+    assert.ok(body.includes('#123'), body);
+    assert.ok(body.includes('src/login.ts'), body);
+    assert.ok(body.includes('src/login.test.ts'), body);
+    assert.ok(body.includes('tests: 12 passed, 0 failed'), body);
+    assert.ok(body.includes('owner/allowed-repo'), body);
+    assert.ok(body.includes('repo-work/issue-123-fix-the-login-bug'), body);
+    assert.ok(body.includes('Built by repo-work mode.'), body);
+  });
+
+  await check('pr-body: no issue link when issueNumber absent', async () => {
+    const body = buildRepoWorkPrBody(fullState({ issueNumber: undefined }));
+    assert.ok(!body.includes('/issues/'), body);
+    assert.ok(!body.includes('Fixes #'), body);
+  });
+
+  await check('pr-body: empty files/tests placeholders', async () => {
+    const body = buildRepoWorkPrBody(fullState({ filesChanged: [], testSummary: '' }));
+    assert.ok(body.includes('(no files changed)'), body);
+    assert.ok(body.includes('(no tests run yet)'), body);
+    assert.ok(body.trim().length > 0);
+  });
+
+  await check('pr-body: failed state surfaces its error', async () => {
+    const body = buildRepoWorkPrBody(fullState({ phase: 'failed', error: 'npm test: 2 failures' }));
+    assert.ok(body.includes('npm test: 2 failures'), body);
+  });
+
+  // -----------------------------------------------------------------------
+  // 5. Checkpoint save/load round-trip
+  // -----------------------------------------------------------------------
+  await check('checkpoint: save/load round-trip preserves every field', async () => {
+    const state = fullState({ sessionId: 'sess_flow_ckpt' });
+    await saveRepoWorkCheckpoint(state);
+    const loaded = await loadRepoWorkCheckpoint(state.sessionId);
+    assert.deepStrictEqual(loaded, state);
+  });
+
+  await check('checkpoint: unknown session returns null', async () => {
+    assert.strictEqual(await loadRepoWorkCheckpoint('sess_does_not_exist'), null);
+  });
+
+  await check('checkpoint: later save overwrites the earlier phase', async () => {
+    const state = fullState({ sessionId: 'sess_flow_overwrite', phase: 'changed' });
+    delete state.prNumber;
+    delete state.prUrl;
+    await saveRepoWorkCheckpoint(state);
+    await saveRepoWorkCheckpoint({ ...state, phase: 'tested', testSummary: 'tests: 12 passed' });
+    const loaded = await loadRepoWorkCheckpoint(state.sessionId);
+    assert.strictEqual(loaded?.phase, 'tested');
+    assert.strictEqual(loaded?.testSummary, 'tests: 12 passed');
+  });
+
+  await check('checkpoint: stale checkpoint reads as absent', async () => {
+    const state = fullState({ sessionId: 'sess_flow_stale', phase: 'changed' });
+    delete state.prNumber;
+    delete state.prUrl;
+    await saveRepoWorkCheckpoint(state);
+    // Rewrite the file with an updatedAt older than the bound.
+    const dir = path.join(TMP_DIR, 'data', 'turn-checkpoints');
+    const file = path.join(dir, 'sess_flow_stale.repo-work.json');
+    const raw = JSON.parse(await fs.readFile(file, 'utf-8')) as { updatedAt: number };
+    raw.updatedAt = Date.now() - RESUME_STALENESS_MS - 1000;
+    await fs.writeFile(file, JSON.stringify(raw), 'utf-8');
+    assert.strictEqual(await loadRepoWorkCheckpoint(state.sessionId), null);
+  });
+
+  // -----------------------------------------------------------------------
+  // 6. resumeRepoWork (R3 spec addition, 2026-12-07 — coordinator-relayed)
+  // -----------------------------------------------------------------------
+  await check('resumeRepoWork: pushed/pr-opened/done return as-is, publish never called', async () => {
+    for (const phase of ['pushed', 'pr-opened', 'done'] as const) {
+      const state = fullState({ sessionId: `sess_flow_rr_${phase}`, phase });
+      await saveRepoWorkCheckpoint(state);
+      let publishCalls = 0;
+      const resumed = await resumeRepoWork(state.sessionId, {
+        publish: async () => {
+          publishCalls += 1;
+          return { branch: state.branch, prNumber: 99, prUrl: 'https://example.invalid/pull/99' };
+        },
+      });
+      assert.strictEqual(publishCalls, 0, phase);
+      assert.strictEqual(resumed?.phase, phase);
+      assert.strictEqual(resumed?.prUrl, 'https://github.com/owner/allowed-repo/pull/42');
+    }
+  });
+
+  await check('resumeRepoWork: changed runs tests once and persists tested', async () => {
+    const state = fullState({ sessionId: 'sess_flow_rr_changed', phase: 'changed' });
+    delete state.prNumber;
+    delete state.prUrl;
+    await saveRepoWorkCheckpoint(state);
+    let testRuns = 0;
+    let publishCalls = 0;
+    const resumed = await resumeRepoWork(state.sessionId, {
+      publish: async () => {
+        publishCalls += 1;
+        return { branch: state.branch };
+      },
+      runTests: async () => {
+        testRuns += 1;
+        return { testSummary: 'tests: 12 passed, 0 failed' };
+      },
+    });
+    assert.strictEqual(testRuns, 1);
+    assert.strictEqual(publishCalls, 0);
+    assert.strictEqual(resumed?.phase, 'tested');
+    assert.strictEqual(resumed?.testSummary, 'tests: 12 passed, 0 failed');
+    const reloaded = await loadRepoWorkCheckpoint(state.sessionId);
+    assert.strictEqual(reloaded?.phase, 'tested');
+  });
+
+  await check('resumeRepoWork: changed accepts a plain-string test summary too', async () => {
+    const state = fullState({ sessionId: 'sess_flow_rr_changed_str', phase: 'changed' });
+    delete state.prNumber;
+    delete state.prUrl;
+    await saveRepoWorkCheckpoint(state);
+    const resumed = await resumeRepoWork(state.sessionId, {
+      runTests: async () => 'tests: 12 passed, 0 failed',
+    });
+    assert.strictEqual(resumed?.phase, 'tested');
+    assert.strictEqual(resumed?.testSummary, 'tests: 12 passed, 0 failed');
+  });
+
+  await check('resumeRepoWork: changed without runTests still advances, summary unchanged', async () => {
+    const state = fullState({
+      sessionId: 'sess_flow_rr_changed_norunner',
+      phase: 'changed',
+      testSummary: 'earlier summary',
+    });
+    delete state.prNumber;
+    delete state.prUrl;
+    await saveRepoWorkCheckpoint(state);
+    const resumed = await resumeRepoWork(state.sessionId, {});
+    assert.strictEqual(resumed?.phase, 'tested');
+    assert.strictEqual(resumed?.testSummary, 'earlier summary');
+    const reloaded = await loadRepoWorkCheckpoint(state.sessionId);
+    assert.strictEqual(reloaded?.phase, 'tested');
+  });
+
+  await check('resumeRepoWork: unknown session throws loudly (never starts a new task)', async () => {
+    await assert.rejects(
+      resumeRepoWork('sess_no_such_session', { publish: async () => ({}) }),
+      /no checkpoint found/i,
+    );
+  });
+
+  await check('resumeRepoWork: unsupported phases throw loudly', async () => {
+    for (const phase of ['imported', 'issue-read', 'tested', 'failed'] as const) {
+      const state = fullState({ sessionId: `sess_flow_rr_${phase}`, phase });
+      await saveRepoWorkCheckpoint(state);
+      await assert.rejects(
+        resumeRepoWork(state.sessionId, {}),
+        /unsupported resume phase/i,
+        phase,
+      );
+    }
+  });
+
+  // -----------------------------------------------------------------------
+  // 7. runRepoWorkFlow — full run + resume skips completed phases
+  // -----------------------------------------------------------------------
+  await check('flow: fresh run executes every phase once and finishes done', async () => {
+    const { calls, deps } = mockDeps();
+    const result = await runRepoWorkFlow(flowInput(null), deps);
+    assert.strictEqual(result.phase, 'done');
+    assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/7');
+    assert.strictEqual(result.prNumber, 7);
+    assert.deepStrictEqual(result.filesChanged, ['src/login.ts']);
+    assert.strictEqual(result.testSummary, 'Build + tests passed.');
+    assert.deepStrictEqual(calls, {
+      importRepo: 1, readIssue: 1, applyCodeChange: 1, verify: 1, publish: 1,
+    });
+    const saved = await loadRepoWorkCheckpoint('sess_flow_run');
+    assert.strictEqual(saved?.phase, 'done');
+    assert.strictEqual(saved?.prUrl, 'https://github.com/owner/allowed-repo/pull/7');
+  });
+
+  await check('flow: resume at pr-opened never publishes (existing PR reported)', async () => {
+    const resumed = fullState({ sessionId: 'sess_flow_run', phase: 'pr-opened' });
+    const { calls, deps } = mockDeps();
+    const result = await runRepoWorkFlow(flowInput(resumed), deps);
+    assert.strictEqual(calls.publish, 0, 'publish must not run at pr-opened');
+    assert.strictEqual(calls.importRepo, 0);
+    assert.strictEqual(calls.verify, 0);
+    assert.strictEqual(result.phase, 'done');
+    assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/42');
+    assert.strictEqual(result.prNumber, 42);
+  });
+
+  await check('flow: resume at pushed never publishes', async () => {
+    const resumed = fullState({ sessionId: 'sess_flow_run', phase: 'pushed' });
+    const { calls, deps } = mockDeps();
+    const result = await runRepoWorkFlow(flowInput(resumed), deps);
+    assert.strictEqual(calls.publish, 0, 'publish must not run at pushed');
+    assert.strictEqual(result.phase, 'pushed');
+    assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/42');
+  });
+
+  await check('flow: resume at changed skips import/issue/code, runs verify + publish', async () => {
+    const resumed = fullState({ sessionId: 'sess_flow_run', phase: 'changed' });
+    delete resumed.prNumber;
+    delete resumed.prUrl;
+    const { calls, deps } = mockDeps();
+    const result = await runRepoWorkFlow(flowInput(resumed), deps);
+    assert.strictEqual(calls.importRepo, 0);
+    assert.strictEqual(calls.readIssue, 0);
+    assert.strictEqual(calls.applyCodeChange, 0);
+    assert.strictEqual(calls.verify, 1);
+    assert.strictEqual(calls.publish, 1);
+    assert.strictEqual(result.phase, 'done');
+    assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/7');
+  });
+
+  await check('flow: resume at done/failed runs nothing', async () => {
+    for (const phase of ['done', 'failed'] as const) {
+      const resumed = fullState({ sessionId: 'sess_flow_run', phase });
+      const { calls, deps } = mockDeps();
+      const result = await runRepoWorkFlow(flowInput(resumed), deps);
+      assert.deepStrictEqual(calls, {
+        importRepo: 0, readIssue: 0, applyCodeChange: 0, verify: 0, publish: 0,
+      }, phase);
+      assert.strictEqual(result.phase, phase);
+    }
+  });
+
+  await check('flow: failing verify fails the run and never publishes', async () => {
+    const { calls, deps } = mockDeps({
+      verify: async () => {
+        calls.verify += 1;
+        return { ok: false, summary: 'Build failed: tsc error in src/login.ts' };
+      },
+    });
+    const result = await runRepoWorkFlow(flowInput(null), deps);
+    assert.strictEqual(result.phase, 'failed');
+    assert.ok(result.error?.includes('Build failed'), result.error);
+    assert.strictEqual(calls.publish, 0);
+    const saved = await loadRepoWorkCheckpoint('sess_flow_run');
+    assert.strictEqual(saved?.phase, 'failed');
+  });
+
+  await check('flow: throwing import fails the run and runs nothing else', async () => {
+    const { calls, deps } = mockDeps({
+      importRepo: async () => {
+        calls.importRepo += 1;
+        throw new Error('Git clone import failed for owner/allowed-repo: 404');
+      },
+    });
+    const result = await runRepoWorkFlow(flowInput(null), deps);
+    assert.strictEqual(result.phase, 'failed');
+    assert.ok(result.error?.includes('Git clone import failed'), result.error);
+    assert.strictEqual(calls.readIssue, 0);
+    assert.strictEqual(calls.publish, 0);
+  });
+} finally {
+  process.chdir(ORIGINAL_CWD);
+  await fs.rm(TMP_DIR, { recursive: true, force: true });
+}
+
+if (failures.length > 0) {
+  console.error(`repo-work-flow: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`repo-work-flow: all ${String(checks)} checks passed`);
