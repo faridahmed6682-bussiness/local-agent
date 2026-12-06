@@ -210,13 +210,16 @@ try {
   });
 
   // 5. Secrets-pool 401 -> permanent disable ----------------------------------
+  // R3 L1 (fail-closed owner scoping): an unscoped listRouterKeys read is
+  // ENV-ONLY, so the legacy owner's unstamped secrets key needs
+  // ownerKey 'legacy' — a bare call drops it before any 401 is recorded.
   await check('5a 401 disables secrets key, dropped + limited after restart', async () => {
     await saveSecrets([
       keyCfg('p4a-good-1', 'gemini', SECRETS_GOOD_KEY),
       keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY),
       keyCfg('p4a-groq-1', 'groq', SECRETS_GROQ_KEY),
     ]);
-    const keys = await listRouterKeys('groq');
+    const keys = await listRouterKeys('groq', { ownerKey: 'legacy' });
     const target = keys.find((k) => k.key === SECRETS_GROQ_KEY);
     assert.ok(target, 'secrets groq key must be listed before the 401');
     assert.strictEqual(target.source, 'secrets');
@@ -224,7 +227,7 @@ try {
     const state = await getKeyState('groq', SECRETS_GROQ_KEY);
     assert.strictEqual(state?.status, 'disabled');
     resetKeyStateCacheForTests(); // simulated restart
-    const after = await listRouterKeys('groq');
+    const after = await listRouterKeys('groq', { ownerKey: 'legacy' });
     assert.ok(!after.some((k) => k.key === SECRETS_GROQ_KEY), 'disabled secrets key must stay dropped after restart');
     const status = await routerKeyStatus();
     const entry = status.find((k) => k.source === 'secrets' && k.provider === 'groq');

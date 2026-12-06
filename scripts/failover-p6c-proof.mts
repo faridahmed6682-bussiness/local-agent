@@ -19,7 +19,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // --- Fake keys (obviously not real) ---------------------------------------
-process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYP6A,AIzaFAKEKEYP6B';
+// 3 Gemini keys: assignDistinctKeys is Gemini-first by standing rule
+// (Groq/OpenRouter are fallback-only, used only when ZERO Gemini keys
+// are available), so 3 parallel parts need 3 Gemini keys. The Groq key
+// stays in the fixture to pin that it is NOT picked while Gemini keys
+// remain — the old fixture's 2 Gemini + 1 Groq only yielded 2 keys.
+process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYP6A,AIzaFAKEKEYP6B,AIzaFAKEKEYP6C';
 process.env.GROQ_API_KEYS = 'gsk_FAKEGROQKEYP6';
 process.env.OPENROUTER_API_KEYS = '';
 delete process.env.OPENROUTER_API_KEY;
@@ -79,6 +84,8 @@ const PLAN_3_PARTS = [
 const HOLDER = parallelBuildLeaseHolder('p6c-proof');
 const keys = await assignDistinctKeys(3, HOLDER);
 assert.equal(keys.length, 3, `expected 3 assigned keys, got ${String(keys.length)}`);
+assert.ok(keys.every((k) => k.provider === 'gemini'),
+  'Gemini-first: all assigned keys must be Gemini while Gemini keys remain (the Groq key is fallback-only, never picked alongside Gemini)');
 const keyById = new Map(keys.map((k) => [k.id, k]));
 const knownHolders = new Set([HOLDER]);
 
