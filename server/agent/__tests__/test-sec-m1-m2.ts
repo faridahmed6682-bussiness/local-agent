@@ -169,8 +169,24 @@ await check('SEC-L7: pair route is throttled 10/10min (source)', async () => {
 });
 await check('SEC-L8: catalog refresh passes the requester owner key (source)', async () => {
   const mc = await readRepo('server/agent/modelChain.ts');
-  assert.ok(mc.includes('export async function refreshCatalog(ownerKey?: string)'), 'refreshCatalog must take the owner key');
-  assert.ok(mc.includes("readProviderKeysFromStores('gemini', ownerKey)"), 'refresh must read the requester keys, not the unfiltered pool');
+  // STALE-SPELLING NOTE (2026-12-06, fix-29 persona slice): commit
+  // 4f59430 threaded the signed-in account's Firebase uid (googleSub)
+  // through the key paths alongside the ownerKey, so refreshCatalog now
+  // takes (ownerKey, googleSub) and reads with { googleSub }. The
+  // caller-scoping is unchanged in substance and fail-closed:
+  // readProviderKeysFromStores passes both into isStoreKeyVisibleToOwner
+  // (a uid-stamped key needs a matching googleSub; without an ownerKey
+  // the JSON stores are env-only), and the refresh body never passes
+  // { unfiltered: true } — the only unfiltered reads in this file are the
+  // documented server-side seed in seedConfiguredProviderModels.
+  // Server-side callers (boot / 24 h timer / owner-only refresh route)
+  // call refreshCatalog() with no requester and see env keys only.
+  assert.ok(mc.includes('export async function refreshCatalog(ownerKey?: string, googleSub?: string | null)'), 'refreshCatalog must take the owner key and the requester googleSub');
+  assert.ok(mc.includes("readProviderKeysFromStores('gemini', ownerKey, { googleSub })"), 'refresh must read the requester keys, not the unfiltered pool');
+  const refreshStart = mc.indexOf('export async function refreshCatalog(');
+  assert.ok(refreshStart >= 0, 'refreshCatalog must exist');
+  const refreshBody = mc.slice(refreshStart, refreshStart + 7000);
+  assert.ok(!refreshBody.includes('unfiltered: true'), 'refresh must never read the unfiltered pool');
 });
 await check('SEC-L10: TTS errors are scrubbed (source)', async () => {
   const src = await readRepo('server/agent/voiceTts.ts');

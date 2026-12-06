@@ -392,11 +392,29 @@ await check('keep-alive + viewport: per-caller count, half size is a 400, bounds
 // task turn and casual turn must build prompts from ITS persona, not the
 // legacy one (F2 sharded storage + routes, but these two call sites still
 // loaded loadPersona() with no owner).
+// STALE-SPELLING NOTE (2026-12-06, fix-29 persona slice): the task turn
+// no longer inlines ownerKeyForPairing(...) at the load call — the turn
+// hoists it into `turnOwnerKey` (apiOrchestrator.ts: the non-resume branch
+// is ownerKeyForPairing(req.pairingId ?? null); the resume branch reuses
+// the checkpoint's ownerKey, which the resume path already verified
+// against the caller), and the load is loadPersona(turnOwnerKey).
+// loadPersona takes an ownerKey only — there is no googleSub persona
+// store — so the caller-scoping is the ownerKey threading, unchanged in
+// substance. The assertions below pin the definition AND the use, so a
+// future bare loadPersona() or a turnOwnerKey that stops deriving from
+// the caller's pairing still fails this check.
 // ---------------------------------------------------------------------------
 await check('persona prompts: task + casual turns load the caller\'s persona, never bare legacy', () => {
+  const turnOwnerKeyDef = orchestratorSrc.indexOf('const turnOwnerKey =');
+  assert.ok(turnOwnerKeyDef >= 0, 'the turn must hoist the caller\'s owner key into turnOwnerKey');
+  const turnOwnerKeyBody = orchestratorSrc.slice(turnOwnerKeyDef, turnOwnerKeyDef + 300);
   assert.ok(
-    orchestratorSrc.includes('loadPersona(ownerKeyForPairing(req.pairingId ?? null))'),
-    'the task-turn persona load must pass the caller\'s owner key',
+    turnOwnerKeyBody.includes('ownerKeyForPairing(req.pairingId ?? null)'),
+    'turnOwnerKey must derive from the caller\'s pairing id (resume branch: the checkpoint ownerKey)',
+  );
+  assert.ok(
+    orchestratorSrc.includes('loadPersona(turnOwnerKey)'),
+    'the task-turn persona load must pass the caller\'s owner key (turnOwnerKey)',
   );
   assert.ok(
     orchestratorSrc.includes('getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null))'),
