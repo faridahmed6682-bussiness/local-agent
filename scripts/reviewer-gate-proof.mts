@@ -197,6 +197,15 @@ function makeFetchStub(queue: string[], reviewerCalls: { n: number }, extra?: { 
         const ct = pathname.endsWith('.js') ? 'text/javascript'
           : pathname.endsWith('.css') ? 'text/css'
           : pathname.endsWith('.png') ? 'image/png'
+          // T27: deployHtmlFile injects ./icon.svg links (apple-touch-icon
+          // + icon) into every deployed page, and copyPwaIcons copies the
+          // real icon.svg into the session dir — so the verify's asset
+          // check fetches /projects/<session>/icon.svg here. Production
+          // static serving answers .svg as image/svg+xml; serving it as
+          // the text/html fallback tripped the H18 content-type check
+          // (expected an image content-type), failed verification, and
+          // Case A never reached the reviewer-skip decision.
+          : pathname.endsWith('.svg') ? 'image/svg+xml'
           : pathname.endsWith('.webmanifest') ? 'application/manifest+json'
           : 'text/html';
         return new Response(file, { status: 200, headers: { 'Content-Type': ct } });
