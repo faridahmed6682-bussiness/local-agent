@@ -270,6 +270,13 @@ function normalizePlanFile(raw: string, sessionId?: string | null): string | nul
   // protected names stay refused.
   if (isProtectedWorkspaceFile(f)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
+  // PAR-M1: any other relative path with a directory component is a real
+  // file (components/Navbar.tsx, lib/utils.ts, ...) — the old code dropped
+  // it, so coders never received it. sessionFileTarget places it under
+  // projects/<session>/; the executor ownership guard still enforces
+  // foreign paths. Bare names keep the site-asset allowlist below, so a
+  // stray word never becomes a file.
+  if (f.includes('/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
     if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
@@ -1280,12 +1287,33 @@ export async function runParallelCoders(opts: {
 
     // Slice 8c: per-part architecture — the slice, not the full plan.
     // Computed once here so the first attempt and the retry use the same
-    // slice for a part. R1 M7: the slice is the shared architecture only
-    // (byte-identical across parts); the per-part title is added by
-    // coderUserPrompt's YOUR PART tail, not by the slice.
-    const partArchitectures = parts.map(() =>
-      opts.planText ? planSliceForPart(opts.planText).architecture : opts.architecture,
-    );
+    // slice for a part. PAR-H1: a caller-supplied architecture wins as
+    // the base (the old code silently REPLACED it with the bare slice
+    // whenever planText was set, dropping the caller's spec). Either way,
+    // THIS part's per-file contracts are APPENDED to the base — never
+    // another part's (a shared architecture carrying every part's
+    // contracts leaks cross-part files into each coder's prompt).
+    // Without them the coder never saw e.g. "index.html: dark hero,
+    // Bengali copy" and built a generic page. R1 M7: the slice is the
+    // shared architecture only (byte-identical across parts); the
+    // per-part title is added by coderUserPrompt's YOUR PART tail, not
+    // by the slice.
+    const sliceContracts = opts.planText ? extractFileContracts(opts.planText) : null;
+    const partArchitectures = parts.map((part) => {
+      const base = opts.architecture?.trim()
+        ? opts.architecture
+        : opts.planText
+          ? planSliceForPart(opts.planText).architecture
+          : opts.architecture;
+      if (!sliceContracts || !base) return base;
+      const contractLines = part.files.map((f) => {
+        const c = sliceContracts.get(f);
+        return c ? `- ${f}: ${c}` : null;
+      }).filter((x): x is string => !!x);
+      return contractLines.length
+        ? `${base}\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`
+        : base;
+    });
 
     // BVF plan §5 step 5 (2026-12-06): memory instrumentation — the
     // 04:08 turn ran 4 parallel Hydrogen coders with no memory evidence
@@ -1975,15 +2003,11 @@ export async function tryRunParallelBuild(opts: {
   // (H13) instead of folding dropped parts into the last one.
   const useParts = parts.length > keys.length ? balanceParts(parts, keys.length) : parts;
   // M31: coders get the plan's design section (not a blind 3000-char
-  // prefix) plus a one-line contract per planned file when the plan
-  // states one.
-  let architecture = opts.architecture || extractArchitecture(opts.planText);
-  const contracts = extractFileContracts(opts.planText);
-  const contractLines = parts.flatMap((p) => p.files).map((f) => {
-    const c = contracts.get(f);
-    return c ? `- ${f}: ${c}` : null;
-  }).filter((x): x is string => !!x);
-  if (contractLines.length) architecture += `\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`;
+  // prefix). Per-file contracts are NOT appended here: runParallelCoders
+  // appends THIS part's contracts to each coder's prompt (PAR-H1) — a
+  // shared architecture carrying every part's contracts leaks cross-part
+  // files into each coder's prompt.
+  const architecture = opts.architecture || extractArchitecture(opts.planText);
   const result = await runParallelCoders({
     task: opts.task,
     architecture,
