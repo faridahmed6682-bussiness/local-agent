@@ -28,6 +28,7 @@ import assert from 'node:assert';
 
 const {
   MAX_VERIFY_CHEAP_RETRIES,
+  REPAIR_CONFIG_GUARDRAIL,
   escalationDecision,
   finalCheckGiveUpDecision,
   verifyRepairPrompt,
@@ -73,21 +74,29 @@ assert.equal(finalGiveUp.step, 'give-up', 'final-check give-up step');
 assert.match(finalGiveUp.reason, /report honestly/, 'final-check give-up reason says so');
 
 // --- 2. Repair prompt: failing-test output ONLY --------------------------------
+// F1 (shop repair loop, 2026-12-06): the prompt now also carries the
+// REPAIR_CONFIG_GUARDRAIL — the live shop build failed with 25 TS type
+// errors and the agent "fixed" it by rewriting tsconfig.json three
+// times. The guardrail sentence is part of the exact prompt text now,
+// not an extra; the prompt still carries ONLY the brief + fix
+// instruction + guardrail (no plan/history). This expectation was
+// updated at integration (the F1 slice missed this proof file).
 const brief = 'broken asset: /projects/x/app.js (HTTP 404)\ninline script #0 JS syntax error: Unexpected token';
 const cheap = verifyRepairPrompt(brief, 1, 2, false);
 assert.equal(
   cheap,
-  '[BUILD VERIFICATION FAILED — repair round 1/2]:\n- broken asset: /projects/x/app.js (HTTP 404)\ninline script #0 JS syntax error: Unexpected token\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.',
-  'cheap repair prompt is exactly marker + brief + fix instruction',
+  '[BUILD VERIFICATION FAILED — repair round 1/2]:\n- broken asset: /projects/x/app.js (HTTP 404)\ninline script #0 JS syntax error: Unexpected token\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it. ' + REPAIR_CONFIG_GUARDRAIL,
+  'cheap repair prompt is exactly marker + brief + fix instruction + config guardrail',
 );
 assert.ok(!cheap.includes('ESCALATED'), 'cheap variant is not marked escalated');
 assert.ok(!cheap.includes('PLAN.md') && !cheap.includes('ARCHITECTURE'), 'prompt carries no plan/history — brief only');
+assert.ok(cheap.includes('Do NOT edit tsconfig.json'), 'cheap prompt carries the F1 config-edit guardrail');
 
 // --- 3. Escalated variant -------------------------------------------------------
 const escalated = verifyRepairPrompt(brief, 2, 2, true);
 assert.ok(escalated.includes('repair round 2/2 — ESCALATED REPAIR (verify failed twice)'), 'escalated marker on round 2');
 assert.ok(escalated.includes(brief), 'escalated prompt still carries the failing output only');
-assert.ok(escalated.endsWith('Do not narrate the fix, just do it.'), 'escalated prompt ends with the same fix instruction');
+assert.ok(escalated.endsWith(REPAIR_CONFIG_GUARDRAIL), 'escalated prompt ends with the F1 config guardrail (after the same fix instruction)');
 
 // --- 4. Decision + prompt agree --------------------------------------------------
 for (const failures of [1, 2]) {
