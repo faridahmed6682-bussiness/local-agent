@@ -22,6 +22,7 @@ import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, co
 import { parseSseUsageChunk } from "../router/index.ts";
 import { hasAnyRouterKey } from "../router/keys.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
+import { ensureScaffold, sessionDirFor, noteSerialScaffoldPlan, takeSerialScaffoldPlan, clearSerialScaffoldPlan } from "./ensureScaffold.ts";
 import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./planFile.ts";
 import { listJobs } from "./jobs.ts";
 import {
@@ -2531,6 +2532,24 @@ export async function executeToolWithLiveEvents(
       googleSub: execCtx.googleSub ?? null,
     });
     if (pb && pb.ran && !pb.cancelled) {
+      // BVF scaffold guarantee (§1 step 3): the coders may never have
+      // been asked to write package.json / vite.config.ts / tsconfig.json
+      // (the plan normaliser drops bare scaffold names), so generate any
+      // missing ones from the versioned template once the coders finish.
+      // Created files join pb.writtenFiles so the summary note tells the
+      // main agent not to rewrite them and the verify gates check them.
+      // Fail-soft: a scaffold failure must never fail the turn.
+      let scaffoldCreated: string[] = [];
+      const scaffoldDir = sessionDirFor(execCtx.sessionId);
+      if (scaffoldDir && execCtx.sessionId) {
+        try {
+          const scaffold = await ensureScaffold({ sessionDir: scaffoldDir, sessionId: execCtx.sessionId, planText });
+          scaffoldCreated = scaffold.created;
+          if (scaffoldCreated.length > 0) pb.writtenFiles.push(...scaffoldCreated);
+        } catch (scaffoldErr: unknown) {
+          console.warn(`[omo] scaffold guarantee failed for ${execCtx.sessionId}: ${scaffoldErr instanceof Error ? scaffoldErr.message : String(scaffoldErr)}`);
+        }
+      }
       const summary = {
         ran: true,
         coders: pb.parts.length,
@@ -2543,7 +2562,7 @@ export async function executeToolWithLiveEvents(
         writtenFiles: pb.writtenFiles,
         failedFiles: pb.failedFiles,
         note: pb.writtenFiles.length
-          ? `Parallel background coders already wrote these files — do NOT rewrite them: ${pb.writtenFiles.join(', ')}. ${pb.failedFiles.length ? `Still to do — write them yourself: ${pb.failedFiles.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`
+          ? `Parallel background coders already wrote these files — do NOT rewrite them: ${pb.writtenFiles.join(', ')}. ${scaffoldCreated.length ? `Scaffold files generated server-side from the template (the coders were never asked to write them): ${scaffoldCreated.join(', ')} — do NOT rewrite them. ` : ''}${pb.failedFiles.length ? `Still to do — write them yourself: ${pb.failedFiles.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`
           : `Parallel background coders could not write any files. Build them yourself with write_to_file as planned (${pb.failedFiles.join(', ') || 'no output'}).`,
       };
       toolResult = {
@@ -2553,6 +2572,13 @@ export async function executeToolWithLiveEvents(
         previewUrl: pb.previewUrl,
         deployedHtml: pb.deployedHtml,
       };
+    } else {
+      // Serial path (single-part / unparseable plan, or the parallel
+      // build was cancelled): the main agent writes the files itself, so
+      // the scaffold check cannot run yet — stash the plan and run the
+      // same guarantee at turn end, after its writes have landed (see
+      // the turn-end hook in handleOrchestratedChat).
+      if (execCtx.sessionId) noteSerialScaffoldPlan(execCtx.sessionId, planText);
     }
   }
 
@@ -8033,6 +8059,9 @@ export async function handleOrchestratedChat(
   // Same for the parallel build: a fresh turn may run its parallel coders
   // once, even if a previous turn already did.
   clearParallelBuildForSession(sessionId);
+  // Same for the serial-path scaffold stash: a fresh turn re-notes its own
+  // plan; a previous turn's stashed plan must never leak into this one.
+  clearSerialScaffoldPlan(sessionId);
 
   // F5a: a resumed turn must never silently run under a stale/empty slot
   // and report NO_PROVIDER_KEYS while the user is signed in. When no
@@ -9938,6 +9967,31 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           model: fallbackModel,
           message: `প্রাইমারি ব্যাকআপ মডেল (${fallbackModel}) ব্যস্ত/ব্যর্থ: ${fbMsg.slice(0, 120)}`
         });
+      }
+    }
+  }
+
+  // BVF scaffold guarantee, serial path (§1 step 3): when omo_coordinate
+  // fell back to the serial path this turn, the main agent wrote the
+  // files itself — now that its writes have landed, generate any missing
+  // React scaffold files from the versioned template. Fail-soft; created
+  // files join mutatedFiles so they flow into doneFiles / the checkpoint
+  // / recordLastTurnFiles below, and the next turn finds a complete
+  // project instead of a missing package.json.
+  if (sessionId) {
+    const serialPlan = takeSerialScaffoldPlan(sessionId);
+    if (serialPlan) {
+      const serialDir = sessionDirFor(sessionId);
+      if (serialDir) {
+        try {
+          const serialScaffold = await ensureScaffold({ sessionDir: serialDir, sessionId, planText: serialPlan });
+          if (serialScaffold.created.length > 0) {
+            turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, ...serialScaffold.created])];
+            turnCheckpoint.didMutateFiles = true;
+          }
+        } catch (serialScaffoldErr: unknown) {
+          console.warn(`[scaffold] serial-path scaffold guarantee failed for ${sessionId}: ${serialScaffoldErr instanceof Error ? serialScaffoldErr.message : String(serialScaffoldErr)}`);
+        }
       }
     }
   }

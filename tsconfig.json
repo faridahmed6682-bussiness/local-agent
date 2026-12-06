@@ -25,5 +25,8 @@
     "noEmit": true,
     "strict": true
   },
-  "exclude": ["dist", "server/agent/skills"]
+  // server/agent/scaffold holds versioned project templates (data, not
+  // repo code) — e.g. its src/main.tsx imports ./App.tsx, which only
+  // exists once a scaffold is generated into a session project.
+  "exclude": ["dist", "server/agent/skills", "server/agent/scaffold"]
 }

@@ -13,6 +13,7 @@ import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
 import { checkProjectImportsAndTypes } from "./projectTypeCheck.ts";
+import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
@@ -6858,10 +6859,30 @@ export async function executeServerTool(
             message: `Already installed: [${stringPackages.join(', ')}] declared in package.json and present in node_modules — skipping npm install`,
           };
         }
-        const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
+        // BVF scaffold guarantee (§3 step 1, shared with §1 step 3):
+        // npm resolves its prefix by walking up to the nearest ancestor
+        // package.json — with no package.json in the session dir,
+        // `npm install <pkg>` lands in the site repo root (proven live
+        // 2026-12-06: two installs polluted the repo while the session
+        // stayed empty). Ensure the session owns one first (full React
+        // template when the session is React, minimal {}-deps fallback
+        // otherwise). Belt-and-braces: --prefix pins npm to the session
+        // dir even if the write races/fails.
+        await ensureScaffoldForInstall(owned.dir, execCtx?.sessionId ?? 'session');
+        const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', owned.dir, ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {
           const { stdout } = await execFilePromise('npm', argv, { cwd: owned.dir, timeout: 120000 });
+          // Post-install verification (BVF §3 step 1): exit 0 alone used
+          // to be reported as success while the packages had landed in
+          // the repo root. Every requested name must exist under the
+          // session node_modules AND be declared in the session
+          // package.json — otherwise this is an error, not a success.
+          const installChecks = await verifyInstalledPackages(owned.dir, requestedNames);
+          const installMissing = installChecks.filter((c) => !c.present || !c.declared);
+          if (installMissing.length > 0) {
+            return { error: `npm install reported success but ${installMissing.map((m) => m.name).join(', ')} is not present in ${owned.dir}/node_modules — the install did not land in this session project. Check that ${owned.dir}/package.json exists and re-run install_applet_package.` };
+          }
           return {
             success: true,
             packages: stringPackages,
@@ -6936,8 +6957,31 @@ export async function executeServerTool(
         if (nodeModulesPresent && declaredDepsPresent && (await packageLockMatchesPackageJson(path.join(installDir, 'package.json'), path.join(installDir, 'package-lock.json')))) {
           return { success: true, skipped: true, message: `Dependencies already installed in ${installDir} (node_modules present and package-lock.json matches package.json) — skipping npm install.` };
         }
+        // BVF scaffold guarantee (§3 step 1, shared with §1 step 3):
+        // this runs bare `npm install` and escapes to the repo root
+        // identically when there is no package.json — ensure the install
+        // dir owns one first (same shared helper as
+        // install_applet_package). --prefix pins npm to the install dir
+        // even if the write races/fails.
+        await ensureScaffoldForInstall(installDir, execCtx?.sessionId ?? 'session');
+        // Post-install verification (BVF §3 step 1): exit 0 alone is not
+        // success — every declared dependency must be present under this
+        // dir's node_modules, or the install did not land here.
+        const verifyDepsInstall = async (): Promise<string | null> => {
+          // Same dep set as the M6 skip above (dependencies +
+          // devDependencies): peerDependencies are NOT auto-installed by
+          // npm under --legacy-peer-deps, so they must not fail this check.
+          const declaredAfter = [...(await readDeclaredPackageNames(installDir, ['dependencies', 'devDependencies']))];
+          const depsChecks = await verifyInstalledPackages(installDir, declaredAfter);
+          const depsMissing = depsChecks.filter((c) => !c.present);
+          return depsMissing.length > 0
+            ? `npm install reported success but ${depsMissing.map((m) => m.name).join(', ')} is not present in ${installDir}/node_modules — the install did not land in this session project. Check that ${installDir}/package.json exists and re-run install_applet_dependencies.`
+            : null;
+        };
         try {
-          const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: installDir, timeout: 120000 });
+          const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+          const depsError = await verifyDepsInstall();
+          if (depsError) return { error: depsError };
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
         } catch (firstErr: unknown) {
           // M6: the second full install with --legacy-peer-deps only
@@ -6952,7 +6996,9 @@ export async function executeServerTool(
             return { error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
           }
           try {
-            const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps'], { cwd: installDir, timeout: 120000 });
+            const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+            const depsError = await verifyDepsInstall();
+            if (depsError) return { error: depsError };
             return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
           } catch (legacyErr: unknown) {
             const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
