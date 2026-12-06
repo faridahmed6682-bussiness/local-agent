@@ -65,6 +65,42 @@ class FakeFirestore {
   }
 }
 
+// Fake Firestore whose .get() hangs (never resolves) a controlled
+// number of times, then answers from its store — proves the
+// per-attempt read timeout (Fix 3, 2026-12-06): a hung read must fail
+// bounded with KEY_POOL_READ_FAILED instead of blocking the retry
+// loop forever, and a single hung attempt must still retry to success.
+class HangingFakeCollectionRef {
+  constructor(private readonly db: HangingFakeFirestore, private readonly path: string) {}
+  doc(id: string): HangingFakeDocRef {
+    return new HangingFakeDocRef(this.db, `${this.path}/${id}`);
+  }
+}
+
+class HangingFakeDocRef {
+  constructor(private readonly db: HangingFakeFirestore, private readonly path: string) {}
+  collection(name: string): HangingFakeCollectionRef {
+    return new HangingFakeCollectionRef(this.db, `${this.path}/${name}`);
+  }
+  get(): Promise<FakeSnapshot> {
+    this.db.getCalls += 1;
+    if (this.db.hangGetTimes > 0) {
+      this.db.hangGetTimes -= 1;
+      return new Promise<FakeSnapshot>(() => {});
+    }
+    return Promise.resolve(new FakeSnapshot(this.db.store.get(this.path) ?? null));
+  }
+}
+
+class HangingFakeFirestore {
+  readonly store = new Map<string, AnyRecord>();
+  hangGetTimes = 0;
+  getCalls = 0;
+  collection(name: string): HangingFakeCollectionRef {
+    return new HangingFakeCollectionRef(this, name);
+  }
+}
+
 const fakeDb = new FakeFirestore();
 
 const {
@@ -79,6 +115,8 @@ const {
   readPreferences,
   writePreferences,
   canRestoreServerKeys,
+  isKeyPoolReadFailed,
+  setFirestoreReadTimeoutMsForTests,
 } = await import('../userKeyPools.ts');
 
 setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
@@ -196,6 +234,50 @@ async function main(): Promise<void> {
       assert.equal((await readPoolKeysForCall(UID, 'groq')).length, 0);
     });
 
+    await check('read timeout (Fix 3): a hung .get() fails bounded with KEY_POOL_READ_FAILED, never hangs', async () => {
+      const hanging = new HangingFakeFirestore();
+      hanging.hangGetTimes = 10; // hangs on every attempt
+      setFirestoreReadTimeoutMsForTests(50);
+      setUserKeyPoolsCloudHandleForTests({ db: hanging as never, uid: UID } as never);
+      try {
+        const start = Date.now();
+        let thrown: unknown;
+        try {
+          await readPool(UID, 'gemini');
+        } catch (err) {
+          thrown = err;
+        }
+        assert.ok(thrown instanceof Error, 'must throw after retries');
+        assert.equal(isKeyPoolReadFailed(thrown), true);
+        assert.equal(hanging.getCalls, 3, 'exactly 3 timed-out attempts, then throw');
+        assert.ok(Date.now() - start < 5000, `bounded: took ${String(Date.now() - start)} ms`);
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+        setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+      }
+    });
+
+    await check('read timeout (Fix 3): a first-attempt hang then a good read still returns the pool', async () => {
+      const flaky = new HangingFakeFirestore();
+      const seeded = fakeDb.store.get(`nexus_users/${UID}/keyPools/gemini`);
+      flaky.store.set(
+        `nexus_users/${UID}/keyPools/gemini`,
+        seeded ?? { ownerUid: UID, provider: 'gemini', schemaVersion: 1, updatedAtMs: Date.now(), keys: [] },
+      );
+      flaky.hangGetTimes = 1;
+      setFirestoreReadTimeoutMsForTests(50);
+      setUserKeyPoolsCloudHandleForTests({ db: flaky as never, uid: UID } as never);
+      try {
+        const pool = await readPool(UID, 'gemini');
+        assert.ok(pool !== null, 'retry after a timed-out first attempt must return the pool');
+        assert.equal(pool.ownerUid, UID);
+        assert.equal(flaky.getCalls, 2, 'one timed-out attempt + one success');
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+        setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+      }
+    });
+
     await check('fail-closed: no cloud handle means no keys, add throws', async () => {
       setUserKeyPoolsCloudHandleForTests(null);
       assert.equal(isUserKeyPoolsAvailable(UID), false);
@@ -206,6 +288,7 @@ async function main(): Promise<void> {
       setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
     });
   } finally {
+    setFirestoreReadTimeoutMsForTests(null);
     setUserKeyPoolsCloudHandleForTests(null);
   }
 

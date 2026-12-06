@@ -16,6 +16,9 @@
 //   - After 3 failed attempts the read THROWS a coded error
 //     (code GOOGLE_IDENTITY_READ_FAILED, clean retryable message) —
 //     never a silent null.
+//   - Per-attempt read timeout (Fix 3, 2026-12-06): a hung .get()
+//     fails bounded with the same coded error after 3 timed-out
+//     attempts; a single hung attempt still retries to success.
 //   - A failed cloud read does NOT fall through to the local file: with
 //     a valid identity file on disk and a failing cloud handle, the read
 //     throws instead of returning the file identity.
@@ -78,6 +81,7 @@ const {
 
 const { createJob, getJob } = await import('../jobs.ts');
 const { resolveTurnGoogleSub } = await import('../apiOrchestrator.ts');
+const { setFirestoreReadTimeoutMsForTests } = await import('../userKeyPools.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -97,13 +101,15 @@ function setEnv(name: string, value: string | undefined): void {
 }
 
 // --- In-memory fake Firestore (only the chain googleSignIn uses) --------
-// .get() fails `failGetTimes` times (transient) before answering, so the
-// retry behaviour is observable via getCalls.
+// .get() fails `failGetTimes` times (transient) before answering, or
+// hangs (never resolves) `hangGetTimes` times — the hang mode proves
+// the per-attempt read timeout (Fix 3, 2026-12-06). Retry behaviour is
+// observable via getCalls.
 class FakeRef {
   constructor(
     private readonly store: Map<string, unknown>,
     private readonly path: string,
-    private readonly state: { failGetTimes: number; getCalls: number; setCalls: number },
+    private readonly state: { failGetTimes: number; hangGetTimes: number; getCalls: number; setCalls: number },
   ) {}
 
   collection(name: string): FakeRef {
@@ -116,6 +122,10 @@ class FakeRef {
 
   get(): Promise<{ exists: boolean; data: () => unknown }> {
     this.state.getCalls += 1;
+    if (this.state.hangGetTimes > 0) {
+      this.state.hangGetTimes -= 1;
+      return new Promise<{ exists: boolean; data: () => unknown }>(() => {});
+    }
     if (this.state.failGetTimes > 0) {
       this.state.failGetTimes -= 1;
       return Promise.reject(new Error('fake Firestore unavailable'));
@@ -138,7 +148,7 @@ class FakeRef {
 
 class FakeFirestore {
   readonly store = new Map<string, unknown>();
-  readonly state = { failGetTimes: 0, getCalls: 0, setCalls: 0 };
+  readonly state = { failGetTimes: 0, hangGetTimes: 0, getCalls: 0, setCalls: 0 };
 
   collection(name: string): FakeRef {
     return new FakeRef(this.store, name, this.state);
@@ -211,6 +221,46 @@ async function main(): Promise<void> {
       assert.equal(isGoogleIdentityReadError(new Error('other')), false);
       assert.equal(isGoogleIdentityReadError(null), false);
       assert.equal(fake.state.getCalls, 3, 'exactly 3 attempts, then throw');
+    });
+
+    await check('read timeout (Fix 3): a hung .get() fails bounded with the coded error, never hangs', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(identityDocPath(PAIRING_A), validIdentity());
+      fake.state.hangGetTimes = 10; // hangs on every attempt
+      setFirestoreReadTimeoutMsForTests(50);
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      try {
+        const start = Date.now();
+        let thrown: unknown;
+        try {
+          await getGoogleIdentity(PAIRING_A);
+        } catch (err) {
+          thrown = err;
+        }
+        assert.ok(thrown instanceof Error, 'must throw after retries');
+        assert.equal((thrown as { code?: unknown }).code, GOOGLE_IDENTITY_READ_FAILED);
+        assert.equal(isGoogleIdentityReadError(thrown), true);
+        assert.equal(fake.state.getCalls, 3, 'exactly 3 timed-out attempts, then throw');
+        assert.ok(Date.now() - start < 5000, `bounded: took ${String(Date.now() - start)} ms`);
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+      }
+    });
+
+    await check('read timeout (Fix 3): a first-attempt hang then a good read still returns the identity', async () => {
+      const fake = new FakeFirestore();
+      fake.store.set(identityDocPath(PAIRING_A), validIdentity());
+      fake.state.hangGetTimes = 1;
+      setFirestoreReadTimeoutMsForTests(50);
+      setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+      try {
+        const identity = await getGoogleIdentity(PAIRING_A);
+        assert.equal(identity?.uid, UID_A);
+        assert.equal(identity?.role, 'admin');
+        assert.equal(fake.state.getCalls, 2, 'one timed-out attempt + one success');
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+      }
     });
 
     await check('read: a failed cloud read never falls through to the file', async () => {
@@ -354,6 +404,7 @@ async function main(): Promise<void> {
       assert.ok(routeText.includes('storeFirebaseIdentity(pairingId, profile)'), 'verified profile must be stored under the minted pairing');
     });
   } finally {
+    setFirestoreReadTimeoutMsForTests(null);
     setCloudHandleForTests(null);
     setFirebaseIdTokenVerifierForTests(null);
     setEnv('RENDER_EXTERNAL_URL', savedRenderUrl);

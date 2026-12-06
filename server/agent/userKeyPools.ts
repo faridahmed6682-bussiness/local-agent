@@ -240,6 +240,37 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Per-attempt timeout for a single Firestore doc read (Fix 3,
+ * 2026-12-06): the same 2500 ms as the boot probe below. A hung read
+ * must fail bounded instead of blocking its retry loop forever —
+ * readPool and readIdentityFromFirestore (googleSignIn.ts) both race
+ * each attempt through this helper. */
+export const FIRESTORE_READ_TIMEOUT_MS = 2500;
+
+let firestoreReadTimeoutMsOverride: number | null = null;
+/** Test-only override for FIRESTORE_READ_TIMEOUT_MS (same pattern as
+ * setUserKeyPoolsCloudHandleForTests): lets the timeout tests run with
+ * a 50 ms bound instead of waiting out 3 x 2500 ms. Production never
+ * sets it; tests must reset it to null when done. */
+export function setFirestoreReadTimeoutMsForTests(ms: number | null): void {
+  firestoreReadTimeoutMsOverride = ms;
+}
+
+/** Race a Firestore read promise against a REJECTING timeout (same
+ * Promise.race pattern as the boot probe: `sleep(...).then(() => {
+ * throw ... })`). The rejection is what makes the caller's retry loop
+ * treat a hung read as a failed attempt — sleep the backoff and retry
+ * — instead of hanging forever. Shared with googleSignIn.ts
+ * (readIdentityFromFirestore); that module imports it from here
+ * (userKeyPools.ts imports nothing from googleSignIn.ts, so there is
+ * no cycle). */
+export async function getWithReadTimeout<T>(promise: Promise<T>, timeoutMs: number = firestoreReadTimeoutMsOverride ?? FIRESTORE_READ_TIMEOUT_MS): Promise<T> {
+  return Promise.race([
+    promise,
+    sleep(timeoutMs).then(() => { throw new Error('Firestore read timeout'); }),
+  ]);
+}
+
 /** Cheap Firestore reachability probe for boot: one short-timeout read
  * of the pool collection (limit 1, no doc data read, nothing logged).
  * True = Firestore answered; false = unreachable, timed out, or the
@@ -253,10 +284,7 @@ export async function probeKeyPoolStore(timeoutMs = 2500): Promise<boolean> {
   try {
     const db = cloudOverride?.db ?? getFirestoreDb();
     if (!db) return false;
-    await Promise.race([
-      db.collection('nexus_users').limit(1).get(),
-      sleep(timeoutMs).then(() => { throw new Error('probe timeout'); }),
-    ]);
+    await getWithReadTimeout(db.collection('nexus_users').limit(1).get(), timeoutMs);
     return true;
   } catch {
     return false;
@@ -449,7 +477,11 @@ export async function readPool(uid: string | null | undefined, provider: UserKey
   let lastErr: unknown;
   for (let attempt = 0; attempt <= POOL_READ_RETRY_DELAYS_MS.length; attempt++) {
     try {
-      const snap = await poolDocRef(handle.db, handle.uid, provider).get();
+      // Fix 3 (2026-12-06): each attempt races its .get() against a
+      // rejecting 2500 ms timeout (getWithReadTimeout, same pattern as
+      // the boot probe) — a hung read counts as a failed attempt and
+      // retries, instead of blocking the loop forever.
+      const snap = await getWithReadTimeout(poolDocRef(handle.db, handle.uid, provider).get());
       if (!snap.exists) return null;
       const data: unknown = snap.data();
       if (!isPoolDoc(data)) return null;

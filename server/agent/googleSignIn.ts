@@ -47,6 +47,7 @@ import { getApp, getApps } from 'firebase-admin/app';
 import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
 import type { Firestore } from 'firebase-admin/firestore';
 import { getFirestoreDb, getCloudUid } from './durableMemory.ts';
+import { getWithReadTimeout } from './userKeyPools.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const IDENTITY_FILE = path.join(DATA_DIR, 'google-identity.json');
@@ -212,11 +213,15 @@ async function readIdentityFromFirestore(pairingId: string | null): Promise<Goog
   // Retry the read (exponential backoff ~150ms, then ~300ms); only a
   // missing doc or an invalid shape reads as absent. A failure after
   // retries throws a coded error so callers surface an honest 500
-  // instead of a silent signed-out.
+  // instead of a silent signed-out. Fix 3 (2026-12-06): each attempt
+  // races its .get() against a rejecting 2500 ms timeout
+  // (getWithReadTimeout, shared with userKeyPools.ts readPool) — a
+  // hung read counts as a failed attempt and retries, instead of
+  // blocking the loop forever.
   let lastErr: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const snap = await identityDocRef(handle.db, handle.uid, pairingId).get();
+      const snap = await getWithReadTimeout(identityDocRef(handle.db, handle.uid, pairingId).get());
       if (!snap.exists) return null;
       const data: unknown = snap.data();
       if (!isGoogleIdentity(data)) return null;
