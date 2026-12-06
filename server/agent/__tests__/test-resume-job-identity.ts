@@ -20,13 +20,10 @@
 //   - An agent-queued createJob carries the turn's googleSub: the
 //     createJob seam persists the 4th argument, and the turn's uid is
 //     present in execCtx at the tool-call site (buildExecCtx sets
-//     googleSub: turnGoogleSub). KNOWN GAP (check C3): the queue_job
-//     tool handler itself (geminiService.ts:8134) still does NOT pass
-//     execCtx.googleSub to createJob, so a job queued by the agent
-//     today lands with googleSub null — the one-line production fix is
-//     still open (out of scope for this test-only file). C3 pins the
-//     current behaviour with its flip instruction; do not "fix" C3 by
-//     deleting it.
+//     googleSub: turnGoogleSub). FIXED 2026-12-06 (F5c): the queue_job
+//     tool handler (geminiService.ts:8134) now passes
+//     execCtx?.googleSub ?? null to createJob, so an agent-queued job
+//     lands with the turn's verified uid (check C3 asserts UID_A).
 //   - A resume whose slot identity cannot be read surfaces an HONEST
 //     identity error (GOOGLE_IDENTITY_READ_FAILED, "Could not read your
 //     Google sign-in — please try again.") from resolveTurnGoogleSub
@@ -316,7 +313,7 @@ async function main(): Promise<void> {
       assert.ok(ctxText.includes('googleSub: turnGoogleSub'), 'the turn uid is threaded into the tool-call execCtx — it is available at the queue_job call site');
     });
 
-    await check('agent-job: KNOWN GAP — queue_job drops the turn googleSub (job.googleSub is null); flip to UID_A when geminiService.ts:8134 passes execCtx.googleSub', async () => {
+    await check('agent-job: queue_job passes the turn googleSub (job.googleSub is UID_A)', async () => {
       const result = (await executeServerTool('queue_job', { Prompt: 'build a gap-probe shop' }, undefined, {
         sessionId: 'session_agent_job_c',
         pairingId: PAIRING_A,
@@ -326,12 +323,11 @@ async function main(): Promise<void> {
       assert.equal(typeof result.jobId, 'string');
       const job = await getJob(result.jobId as string);
       assert.ok(job, 'the agent-queued job must be retrievable');
-      // TODAY the handler calls createJob(prompt, sessionId, pairingId)
-      // with no 4th argument, so the turn's uid is lost and the job
-      // runs with the pairing-slot identity instead. The fix is one
-      // line in production code (pass execCtx?.googleSub ?? null);
-      // when it lands, flip this assertion to UID_A and delete this note.
-      assert.equal(job?.googleSub, null);
+      // FLIPPED 2026-12-06 (F5c): the handler now passes
+      // execCtx?.googleSub ?? null as createJob's 4th argument, so the
+      // agent-queued job persists the turn's verified uid and the job
+      // turn runs from that uid, not the pairing slot.
+      assert.equal(job?.googleSub, UID_A);
     });
 
     // --- D: a resume with unresolvable identity fails honestly ------------
