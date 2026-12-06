@@ -1834,10 +1834,10 @@ export async function runParallelCoders(opts: {
           emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
         }
       }
-      const activeGroupName = groupNameOverride ?? keys[i]?.group;
       // L14: files this merge call actually wrote (writtenSet
       // additions), not files another part already wrote.
       const wroteCount = writtenSet.size - writtenBefore;
+      const activeGroupName = groupNameOverride ?? keys[i]?.group;
       emitCoderStep(
         i,
         wroteAny
@@ -2073,9 +2073,9 @@ export async function runParallelCoders(opts: {
         const prev = partResults[i];
         const spareGroup = spareKeys[p]?.group;
         if (retryCancelled) {
-          partResults[i] = { ...prev, retried: true, status: 'failed' };
           // M16: the retrying step above was emitted `running` — close
           // it as cancelled so it never spins forever after Stop.
+          partResults[i] = { ...prev, retried: true, status: 'failed' };
           emitCoderStep(
             i,
             `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${parts[i].title}`,
