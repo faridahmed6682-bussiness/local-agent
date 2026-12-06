@@ -35,7 +35,8 @@ import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsReg
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
-import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
+import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore, readPreferences, writePreferences } from './server/agent/userKeyPools.ts';
+import { testLocalConnection, normalizeLocalBaseUrl } from './server/agent/localModel.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession } from './server/agent/sessionOwnership.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
@@ -4535,6 +4536,46 @@ service cloud.firestore {
       return res.status(400).json({ error: result.reason });
     }
     return res.json({ success: true, preferences: result.preferences });
+  }));
+
+  // LOCAL-ONLY (website-builder-agent-local repo): the Termux llama-server
+  // base URL the user pasted once in the Keys modal. Stored per signed-in
+  // Google account in nexus_users/{uid}/settings/preferences (a localhost
+  // URL, not a credential — plain text, no encryption). The uid comes from
+  // the verified pairing identity, never the request body.
+  app.get('/api/models/local-preferences', toAsyncHandler(async (req, res) => {
+    const uid = await googleSubForRequest(req);
+    if (!uid) return res.status(401).json({ error: 'Sign in with Google to use the local model settings.' });
+    const prefs = await readPreferences(uid);
+    return res.json({ localBaseUrl: prefs?.localBaseUrl ?? null, localModel: prefs?.localModel ?? null });
+  }));
+
+  app.post('/api/models/local-preferences', toAsyncHandler(async (req, res) => {
+    const uid = await googleSubForRequest(req);
+    if (!uid) return res.status(401).json({ error: 'Sign in with Google to use the local model settings.' });
+    const body = bodyRecord(req);
+    const raw = typeof body.localBaseUrl === 'string' ? body.localBaseUrl : null;
+    if (raw === null) return res.status(400).json({ error: 'localBaseUrl is required.' });
+    let baseUrl: string;
+    try {
+      baseUrl = normalizeLocalBaseUrl(raw);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid local base URL.' });
+    }
+    await writePreferences(uid, { localBaseUrl: baseUrl });
+    return res.json({ success: true, localBaseUrl: baseUrl });
+  }));
+
+  // LOCAL-ONLY: probe a Termux llama-server base URL (GET {base}/models +
+  // a tiny chat probe). Keyless localhost probe — never routed through the
+  // key-based /api/secrets/test-key oracle.
+  app.post('/api/local-model/test', toAsyncHandler(async (req, res) => {
+    const uid = await googleSubForRequest(req);
+    if (!uid) return res.status(401).json({ error: 'Sign in with Google to use the local model settings.' });
+    const body = bodyRecord(req);
+    const raw = typeof body.localBaseUrl === 'string' ? body.localBaseUrl : null;
+    if (!raw) return res.status(400).json({ error: 'localBaseUrl is required.' });
+    return res.json(await testLocalConnection(raw));
   }));
   // On-demand catalog refresh (failover P1). Public since the server lock
   // was removed 2026-12-05 (owner-only check below still applies). Triggers

@@ -3,6 +3,7 @@ import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, type ToolExecutionContext } from "./geminiService.ts";
+import { isLocalOnly, resolveLocalBaseUrl, LOCAL_MODEL_ID, LOCAL_KEY_ID } from './localModel.ts';
 import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
@@ -103,7 +104,7 @@ import {
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid } from './googleSignIn.ts';
-import { readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
+import { readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, readPreferences, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
   isOverDailyBudget,
@@ -9589,6 +9590,38 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
+  // LOCAL-ONLY (website-builder-agent-local repo): the agent runs only on
+  // the user's Termux llama-server. Replace the whole cloud key pool with
+  // one synthetic local key, so the OpenAI-compatible branch below drives
+  // the turn against the local endpoint and no cloud provider is ever
+  // called. The preference read is best-effort with a 3 s cap — a slow
+  // Firestore read must not stall the turn; env/default cover it.
+  if (isLocalOnly()) {
+    let preferredLocalBaseUrl: string | null = null;
+    try {
+      const localPrefs = await Promise.race([
+        readPreferences(turnGoogleSub ?? null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+      ]);
+      preferredLocalBaseUrl = localPrefs?.localBaseUrl ?? null;
+    } catch {
+      preferredLocalBaseUrl = null;
+    }
+    const localBaseUrl = resolveLocalBaseUrl(preferredLocalBaseUrl);
+    activePool.length = 0;
+    activePool.push({
+      id: LOCAL_KEY_ID,
+      name: 'Local Termux Model',
+      provider: 'custom',
+      apiKey: '',
+      baseUrl: localBaseUrl,
+      model: LOCAL_MODEL_ID,
+      isActive: true,
+      rpmLimit: 60,
+      status: 'healthy'
+    });
+  }
+
   if (activePool.length === 0) {
     const candidateFiles = [
       ...(validPriorCheckpoint?.doneFiles ?? []),
@@ -9879,13 +9912,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // SEC-M1: reserve one daily use BEFORE any send on this key. When
       // the budget is already exhausted the key is skipped (like the
       // router path's `continue`) instead of sending past the cap.
-      const reserved = await reserveKeyDailyUse(key).catch(() => false);
+      // LOCAL-ONLY: the synthetic local key holds no cloud quota — no
+      // reservation is persisted for it.
+      const reserved = key.id === LOCAL_KEY_ID ? true : await reserveKeyDailyUse(key).catch(() => false);
       if (!reserved) {
         sawDailyFreeLimit = true;
         sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
         continue;
       }
-      attemptReserved = { provider: key.provider, apiKey: key.apiKey, ownerUid: key.googleSub ?? undefined };
+      attemptReserved = key.id === LOCAL_KEY_ID ? null : { provider: key.provider, apiKey: key.apiKey, ownerUid: key.googleSub ?? undefined };
       if (selectionReason) {
         sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
       }
@@ -10221,7 +10256,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               : new Error(errMsgText(geminiChainErr, 'Gemini model chain failed'));
           }
 
-          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
+          // LOCAL-ONLY: no cloud key state is persisted for the synthetic local key.
+          if (key.id !== LOCAL_KEY_ID) await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
           attemptReserved = null;
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
@@ -10292,10 +10328,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const savedForProvider = savedTaskPref && (providerOf(savedTaskPref) === key.provider || key.provider === 'freellmapi')
             ? savedTaskPref
             : null;
-          const targetModel = escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
-            ? escalatedModel
-            : (explicitNonGemini ?? savedForProvider ?? routeTurnModel(initialLastMessage, configuredModel, turnTask));
-          const turnEffort = turnReasoningEffort(initialLastMessage, turnTask);
+          // LOCAL-ONLY: the turn runs on the single pinned local model; no
+          // reasoning_effort is sent (llama-server takes none).
+          const targetModel = key.id === LOCAL_KEY_ID
+            ? LOCAL_MODEL_ID
+            : (escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
+              ? escalatedModel
+              : (explicitNonGemini ?? savedForProvider ?? routeTurnModel(initialLastMessage, configuredModel, turnTask)));
+          const turnEffort = key.id === LOCAL_KEY_ID ? undefined : turnReasoningEffort(initialLastMessage, turnTask);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'
             ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
@@ -10305,8 +10345,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // the planning chain — strongest free reasoner, high effort by
           // default, xhigh only for hard plans — with the same endpoint/key.
           const execCtx = buildExecCtx(async (sys, usr) => {
-            const effort = pickPlanningEffort(usr);
-            const chain = planningChain();
+            // LOCAL-ONLY: planner sub-calls run on the pinned local model
+            // with no reasoning_effort; the cloud planning chain is never walked.
+            const effort = key.id === LOCAL_KEY_ID ? undefined : pickPlanningEffort(usr);
+            const chain = key.id === LOCAL_KEY_ID ? [LOCAL_MODEL_ID] : planningChain();
             let lastErr = '';
             for (const model of chain) {
               try {
@@ -10374,7 +10416,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             turnCheckpoint
           );
 
-          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
+          // LOCAL-ONLY: no cloud key state is persisted for the synthetic local key.
+          if (key.id !== LOCAL_KEY_ID) await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
           attemptReserved = null;
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
@@ -10646,7 +10689,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
   const wasCancelledBeforeFallback = isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId });
   // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
-  if (!succeeded && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
+  // LOCAL-ONLY: the cloud fallback never runs — the local model is the only model.
+  if (!succeeded && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && !isLocalOnly() && process.env.GEMINI_API_KEY) {
     const client = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }

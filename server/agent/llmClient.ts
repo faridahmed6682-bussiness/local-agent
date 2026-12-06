@@ -38,6 +38,7 @@
 // Hydrogen is never the escalation target.
 import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { isLocalOnly, resolveLocalBaseUrl, LOCAL_MODEL_ID } from './localModel.ts';
 
 // ---------------------------------------------------------------------------
 // Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
@@ -308,6 +309,12 @@ function isModelError(status: number, text: string): boolean {
 export interface ChatOnceOptions {
   system?: string;
   user: string;
+  /**
+   * LOCAL-ONLY: the user's already-resolved Termux base URL (Firestore
+   * preference). When set, it wins over env/default; callers that do not
+   * know it leave it unset and the env/default fallback applies.
+   */
+  localBaseUrl?: string | null;
   /** Base64 JPEG + question for vision calls. */
   imageBase64?: string;
   imageMime?: string;
@@ -374,13 +381,22 @@ export interface ChatOnceOptions {
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
 export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
-  const baseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
-  const apiKey = process.env.FREE_LLM_API_KEY || '';
+  // LOCAL-ONLY (website-builder-agent-local repo): every model call goes to
+  // the user's Termux llama-server — no cloud provider is ever contacted.
+  // The local endpoint is OpenAI-compatible, so the external path below
+  // serves it unchanged, with the pinned model, no API key and no
+  // reasoning_effort (llama-server takes none).
+  const localOnly = isLocalOnly();
+  const baseUrl = localOnly
+    ? resolveLocalBaseUrl(opts.localBaseUrl ?? null)
+    : (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
+  const apiKey = localOnly ? '' : (process.env.FREE_LLM_API_KEY || '');
   // MERGE: no external FreeLLMAPI URL/key -> the embedded in-process router
   // (server/router/) serves the request. The router does its own
   // quality-ordered failover, so one call here walks the whole chain.
-  const useEmbeddedRouter = !baseUrl || !apiKey;
-  const chain = opts.chain?.length ? opts.chain : chatChain();
+  const useEmbeddedRouter = localOnly ? false : (!baseUrl || !apiKey);
+  const chain = localOnly ? [LOCAL_MODEL_ID] : (opts.chain?.length ? opts.chain : chatChain());
+  const reasoningEffort = localOnly ? undefined : opts.reasoningEffort;
   const timeoutMs = Math.min(Math.max(opts.timeoutMs || 60000, 5000), 120000);
   // ORC-M7: an OVERALL deadline for the whole chain — the old code gave
   // every model its own full timeoutMs, so a 12-model chain could run
@@ -426,7 +442,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         model: chain[0],
         messages,
         max_tokens: opts.maxTokens || 4000,
-        reasoning_effort: opts.reasoningEffort,
+        reasoning_effort: reasoningEffort,
         stream: false,
         pinKeyId: opts.pinKeyId,
         pinKeyFingerprint: opts.pinKeyFingerprint,
@@ -490,7 +506,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     }
     // One attempt with reasoning_effort, plus one retry without it if the
     // router rejects the value (HTTP 400) — never burn the chain on it.
-    const effortAttempts = opts.reasoningEffort ? [opts.reasoningEffort, undefined] : [undefined];
+    const effortAttempts = reasoningEffort ? [reasoningEffort, undefined] : [undefined];
     for (const effort of effortAttempts) {
       // ORC-M7: per-attempt timeout — declared here so the catch below
       // can name it in the timeout message.
@@ -506,7 +522,9 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         try {
           res = await fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
-            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+            // LOCAL-ONLY: llama-server runs unauthenticated by default, so
+            // no Authorization header is sent when there is no key.
+            headers: { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), 'Content-Type': 'application/json' },
             body: JSON.stringify({
               model,
               messages,
