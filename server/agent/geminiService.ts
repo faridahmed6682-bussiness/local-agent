@@ -5183,6 +5183,115 @@ async function sessionHasReactSignal(tsFiles: string[]): Promise<boolean> {
   return false;
 }
 
+/**
+ * F5 (shop-fix): resolve the session dir a verify_live_preview target
+ * belongs to, from the target path first and execCtx.sessionId second
+ * (same derivation verifySandpackReactProject uses). Null when no
+ * session can be resolved — the caller then skips the type gate.
+ */
+export function resolvePreviewSessionDir(
+  rawTarget: string,
+  execCtx?: ToolExecutionContext
+): { rel: string; abs: string } | null {
+  let targetPathname = rawTarget;
+  try {
+    if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) {
+      targetPathname = new URL(rawTarget).pathname;
+    }
+  } catch { /* keep rawTarget */ }
+  const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)(?:\/|$)/);
+  const sessionDirRel = dirMatch
+    ? `projects/${dirMatch[1]}`
+    : execCtx?.sessionId
+      ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      : null;
+  if (!sessionDirRel) return null;
+  const sessionDirAbs = path.resolve(process.cwd(), sessionDirRel);
+  if (!isPathInside(path.resolve(process.cwd(), 'projects'), sessionDirAbs)) return null;
+  return { rel: sessionDirRel, abs: sessionDirAbs };
+}
+
+export interface PreviewTypeGateResult {
+  /** True when the session holds .tsx/.ts sources, i.e. the gate ran. */
+  ran: boolean;
+  /** Type/import/staleness issues, in /projects/<session>/… URL form —
+   * the caller folds these into jsSyntaxErrors so they fail the check. */
+  typeErrors: Array<{ url: string; error: string }>;
+}
+
+/**
+ * F5 (shop-fix): gate verify_live_preview on the in-process type check.
+ * checkPreviewPage only fetches static files from disk, so a project
+ * whose build fails with TS errors (the shop's 25 errors: products
+ * typed {}, promoCode/cartDiscount missing from ShopContextValue)
+ * still verified as "Preview OK" on the stale files on disk — the
+ * Sandpack path never ran because the project has a build script
+ * (VER-H1). When the session holds .tsx/.ts sources, run
+ * checkProjectImportsAndTypes (already imported; cached per dir+mtime,
+ * M9/H7) and fold its issues into the preview verdict. No sources →
+ * the gate does not run and plain HTML/JS sessions are untouched.
+ * Secondary: when dist/index.html exists and any source file is newer
+ * than it, the served build predates the current code — that is a
+ * stale build, not a verified preview.
+ */
+export async function gatePreviewOnTypeCheck(
+  sessionDir: { rel: string; abs: string }
+): Promise<PreviewTypeGateResult> {
+  const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
+  const sourceFiles: string[] = [];
+  let newestSourceMtimeMs = 0;
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    if (sourceFiles.length >= 80) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (sourceFiles.length >= 80) break;
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isSecretRelativePath(`${sessionDir.rel}/${rel}`)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry.isFile() && /\.(tsx|ts)$/i.test(entry.name)) {
+        sourceFiles.push(rel);
+        const st = await fs.stat(full).catch(() => null);
+        if (st) newestSourceMtimeMs = Math.max(newestSourceMtimeMs, st.mtimeMs);
+      }
+    }
+  };
+  await walk(sessionDir.abs, '');
+  if (sourceFiles.length === 0) return { ran: false, typeErrors: [] };
+
+  const typeErrors: Array<{ url: string; error: string }> = [];
+  const checkRes = await checkProjectImportsAndTypes(sessionDir.abs);
+  for (const issue of checkRes.issues) {
+    const loc = issue.line ? `:${String(issue.line)}` : '';
+    typeErrors.push({
+      url: `/${sessionDir.rel}/${issue.file}${loc}`,
+      error: `[${issue.code}] ${issue.message}`,
+    });
+  }
+  // M14: a crashed type-check must not read as a clean verification —
+  // record that TypeScript was not verified.
+  if (checkRes.typeCheckError) {
+    typeErrors.push({
+      url: `/${sessionDir.rel}`,
+      error: `Type-check could not run (${checkRes.typeCheckError}) — TypeScript was not verified`,
+    });
+  }
+  // Secondary: dist/index.html older than a source file means the last
+  // build predates the current code. Only when dist exists — a project
+  // never built has no dist to be stale against.
+  const distStat = await fs.stat(path.join(sessionDir.abs, 'dist', 'index.html')).catch(() => null);
+  if (distStat && newestSourceMtimeMs > distStat.mtimeMs) {
+    typeErrors.push({
+      url: `/${sessionDir.rel}/dist/index.html`,
+      error: 'Stale build: a source file changed after the last build (dist/index.html is older than the current sources) — rebuild before verifying the preview',
+    });
+  }
+  return { ran: true, typeErrors };
+}
+
 async function verifySandpackReactProject(
   rawTarget: string,
   execCtx?: ToolExecutionContext
@@ -8377,6 +8486,22 @@ export async function executeServerTool(
             return { ...reactCheck, pages: [] };
           }
           const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
+          // F5 (shop-fix): the HTTP shape-check above is blind to TS
+          // errors — it fetches static files from disk, so a project
+          // whose build fails (the shop's 25 TS errors) still verified
+          // as "Preview OK" on stale files. The Sandpack path already
+          // type-checks, so the gate only applies on this fall-through
+          // (projects with node_modules or a build script): when the
+          // session holds .tsx/.ts sources, fold the type-check issues
+          // into jsSyntaxErrors and fail the check.
+          const previewSessionDir = resolvePreviewSessionDir(rawTarget, execCtx);
+          if (previewSessionDir) {
+            const typeGate = await gatePreviewOnTypeCheck(previewSessionDir);
+            if (typeGate.ran && typeGate.typeErrors.length > 0) {
+              main.jsSyntaxErrors.push(...typeGate.typeErrors);
+              main.ok = false;
+            }
+          }
           // R3 F-02: a local-JS syntax error now fails main.ok in EVERY
           // mode (checkPreviewPage), so single-page builds no longer
           // pass with a broken external .js. SEO + performance only
