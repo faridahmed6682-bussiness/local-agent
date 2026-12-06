@@ -647,11 +647,17 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
 // projects/<session>/ — that would defeat the isProtected refusal
 // (write_to_file('package.json') must stay refused).
 // R2 N2: the refusal is on the BASENAME anywhere in the path, so the
-// 2-segment `projects/<protected>` and 3-segment
-// `projects/<session>/<protected>` forms are refused exactly like the
+// 2-segment `projects/<protected>` form is refused exactly like the
 // bare form — and the message names the REQUESTED target, never the
 // re-rooted path (a bare `package.json` is not a "system root file
-// projects/<session>/package.json").
+// projects/<session>/package.json"). The 3-segment
+// `projects/<session>/<protected>` form is refused only for the
+// always-protected basenames (`server.ts`, `package-lock.json`):
+// session-scoped config files (`package.json`, `tsconfig.json`,
+// `vite.config.ts`) are writable inside an explicit session dir by
+// design (planFile.isProtectedWorkspaceFile / BVF §1 — the parallel
+// coders write the scaffold there through write_to_file, so refusing
+// it would leave fresh React builds without one).
 {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coders-a20-protected-'));
   process.chdir(tmpDir);
@@ -671,7 +677,7 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
     assert.ok(!errText.includes(`projects/${sessionId}/${target}`), `refusal must not name the re-rooted path, got: ${errText}`);
     assert.ok(errText.includes(target), `refusal must name the requested target ${target}, got: ${errText}`);
   }
-  for (const target of ['projects/package.json', 'projects/server.ts', 'projects/vite.config.ts', `projects/${sessionId}/package.json`, `projects/${sessionId}/server.ts`]) {
+  for (const target of ['projects/package.json', 'projects/server.ts', 'projects/vite.config.ts', `projects/${sessionId}/server.ts`]) {
     const resRaw = await executeServerTool(
       'write_to_file',
       { TargetFile: target, CodeContent: '{}' },
@@ -682,6 +688,32 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
     const errText = typeof res['error'] === 'string' ? res['error'] : '';
     assert.ok(errText.includes('Protected'), `${target} must be refused as protected, got: ${JSON.stringify(res)}`);
     assert.ok(errText.includes(target), `refusal must name the requested target ${target}, got: ${errText}`);
+  }
+  // Session-scoped package.json IS writable in the explicit session dir
+  // (see the R2 N2 note above) — strict: it must succeed and land there.
+  {
+    const okRaw = await executeServerTool(
+      'write_to_file',
+      { TargetFile: `projects/${sessionId}/package.json`, CodeContent: '{}' },
+      () => undefined,
+      { sessionId },
+    );
+    const ok = okRaw as Record<string, unknown>;
+    assert.strictEqual(ok['success'], true, `session package.json must write, got: ${JSON.stringify(ok)}`);
+    assert.strictEqual(fs.readFileSync(`projects/${sessionId}/package.json`, 'utf-8'), '{}');
+  }
+  // The other two session-scoped config files are writable the same way
+  // (same SESSION_WRITABLE_CONFIG_FILES exemption) — strict, same proof.
+  for (const cfg of ['tsconfig.json', 'vite.config.ts']) {
+    const cfgRaw = await executeServerTool(
+      'write_to_file',
+      { TargetFile: `projects/${sessionId}/${cfg}`, CodeContent: '{}' },
+      () => undefined,
+      { sessionId },
+    );
+    const cfgRes = cfgRaw as Record<string, unknown>;
+    assert.strictEqual(cfgRes['success'], true, `session ${cfg} must write, got: ${JSON.stringify(cfgRes)}`);
+    assert.strictEqual(fs.readFileSync(`projects/${sessionId}/${cfg}`, 'utf-8'), '{}');
   }
   // replace_file_content refuses the 2-segment form too (same rule).
   const repRaw = await executeServerTool(

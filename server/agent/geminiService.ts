@@ -6220,8 +6220,13 @@ export async function executeServerTool(
         if (isProtected) {
           const base = path.basename(requested).toLowerCase();
           const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          // R2 N2: the refusal names the REQUESTED target, never the
+          // re-rooted path — a bare `package.json` is not a "system root
+          // file projects/<session>/package.json". The hint still says
+          // where a session-scoped config file belongs (its session
+          // project), without spelling out the re-rooted path.
           const sessionHint = SESSION_WRITABLE_CONFIG_FILES.has(base) && safeSid
-            ? `projects/${safeSid}/${base}`
+            ? `your session project (${base})`
             : "'projects/'";
           return { error: `Protected file: writing to ${requested} is prohibited — it is a protected system file. Write inside ${sessionHint}.` };
         }
@@ -6328,8 +6333,12 @@ export async function executeServerTool(
         if (isProtected) {
           const base = path.basename(requested).toLowerCase();
           const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          // R2 N2: the refusal names the REQUESTED target, never the
+          // re-rooted path (same rule as the write_to_file refusal
+          // above) — the hint says where a session-scoped config file
+          // belongs without spelling out the re-rooted path.
           const sessionHint = SESSION_WRITABLE_CONFIG_FILES.has(base) && safeSid
-            ? `projects/${safeSid}/${base}`
+            ? `your session project (${base})`
             : "'projects/'";
           return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
@@ -6439,8 +6448,12 @@ export async function executeServerTool(
         if (isProtected) {
           const base = path.basename(requested).toLowerCase();
           const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          // R2 N2: the refusal names the REQUESTED target, never the
+          // re-rooted path (same rule as the write_to_file refusal
+          // above) — the hint says where a session-scoped config file
+          // belongs without spelling out the re-rooted path.
           const sessionHint = SESSION_WRITABLE_CONFIG_FILES.has(base) && safeSid
-            ? `projects/${safeSid}/${base}`
+            ? `your session project (${base})`
             : "'projects/'";
           return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
