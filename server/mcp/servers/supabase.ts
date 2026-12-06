@@ -147,15 +147,21 @@ export interface SupabaseMcpConfig {
   accessToken?: string;
   /** Supabase project ref (the short id in the project URL). */
   projectRef?: string;
-  /** H3: true = spawn with --read-only (the default). The upstream
-   * server hides its write tools from tools/list AND refuses write
-   * calls in read-only mode (verified in the installed package
-   * source, dist/chunk-*.cjs: readOnly hides write tools and
-   * execute_sql/create_branch/delete_notebook throw "in read-only
-   * mode"). False only when writes were explicitly enabled (per-user
-   * doc writeEnabled, or SUPABASE_MCP_ALLOW_WRITES=1). Absent also
-   * means read-only — a config built without the field can never
-   * spawn a writable server by accident. */
+  /** H3: true = spawn with --read-only (the default). In read-only
+   * mode the upstream server hides most write tools from tools/list
+   * and their execute functions throw "Cannot ... in read-only mode"
+   * (verified in the installed package source, dist/chunk-*.cjs) —
+   * BUT execute_sql and run_notebook are the exceptions: the server
+   * still lists both in read-only mode and never throws for them
+   * (execute_sql only routes through its confirmation flow with
+   * readOnlyBehavior "adapt"; run_notebook has no read-only guard at
+   * all). For those two the site's call-time gate
+   * (server/mcp/tools.ts, isSupabaseWriteTool) is the only backstop,
+   * which is why they stay in SUPABASE_MCP_WRITE_TOOLS. False only
+   * when writes were explicitly enabled (per-user doc writeEnabled,
+   * or SUPABASE_MCP_ALLOW_WRITES=1). Absent also means read-only —
+   * a config built without the field can never spawn a writable
+   * server by accident. */
   readOnly?: boolean;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
@@ -163,24 +169,47 @@ export interface SupabaseMcpConfig {
 }
 
 /** Write-capable Supabase tools: refused at call time (tools.ts)
- * while readOnly is true, even if the server ever listed them. */
+ * while readOnly is true, even if the server ever listed them.
+ * Verified against the installed @supabase/mcp-server-supabase
+ * 0.21.0 by live tools/list with a dummy token (no --project-ref,
+ * the full 37-tool set): the server hides 14 of these from its
+ * read-only listing, and execute_sql / run_notebook are still listed
+ * in read-only mode — the call-time gate is their only backstop, so
+ * they must stay here. SUPABASE_MCP_WRITE_TOOLS_LISTED_WHEN_READ_ONLY
+ * names those two. The drift test in test-mcp-supabase.ts re-lists
+ * the live server on every run and fails if the package adds,
+ * renames or drops a write tool, so this list cannot silently rot. */
 export const SUPABASE_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([
   'execute_sql',
   'apply_migration',
   'create_project',
+  'pause_project',
+  'restore_project',
   'create_branch',
   'delete_branch',
   'merge_branch',
   'reset_branch',
   'rebase_branch',
-  'create_edge_function',
-  'update_edge_function',
-  'delete_edge_function',
-  'create_edge_function_secret',
+  'create_notebook',
   'delete_notebook',
   'run_notebook',
-  'create_storage_bucket',
-  'delete_storage_bucket',
+  'submit_feedback',
+  'delete_feedback',
+  'deploy_edge_function',
+]);
+
+/** The write tools the upstream server still lists (and never refuses)
+ * in --read-only mode: execute_sql and run_notebook. Verified by live
+ * tools/list against the installed package — both appear in the
+ * 23-tool read-only listing (no --project-ref) as well as the 17-tool
+ * one (with --project-ref). The site's call-time gate (tools.ts) is
+ * the only backstop for these two, so they must stay in
+ * SUPABASE_MCP_WRITE_TOOLS even though the server does not hide them.
+ * The drift test asserts this set is exactly the list entries the
+ * server still exposes in read-only mode. */
+export const SUPABASE_MCP_WRITE_TOOLS_LISTED_WHEN_READ_ONLY: readonly string[] = Object.freeze([
+  'execute_sql',
+  'run_notebook',
 ]);
 
 export function isSupabaseWriteTool(toolName: string): boolean {
@@ -285,9 +314,16 @@ export async function resolveSupabaseConfigForTurn(
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
     if (userConfig.accessToken) return userConfig;
-    // Doc exists, enabled, but no credentials: fall through to env.
+    // Doc exists, enabled, but no credentials: fall through to env
+    // for the TOKEN only. F5: the doc's writeEnabled governs
+    // writability — an explicit read-only doc must not be overridden
+    // by SUPABASE_MCP_ALLOW_WRITES=1 in env, and a doc that opted
+    // into writes is not silently downgraded by env either. Env
+    // supplies credentials (and the project ref); the doc decides
+    // whether the spawn may write.
     const env = readSupabaseEnvConfig();
-    return env.accessToken ? env : { enabled: true, readOnly: userConfig.readOnly, source: 'none' };
+    if (!env.accessToken) return { enabled: true, readOnly: userConfig.readOnly, source: 'none' };
+    return { ...env, readOnly: userConfig.readOnly };
   }
   const env = readSupabaseEnvConfig();
   return env.accessToken ? env : null;

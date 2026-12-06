@@ -42,7 +42,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getGitHubToken } from '../../agent/githubAuth.ts';
+import { getGitHubToken, normalizePairingId } from '../../agent/githubAuth.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { isOwnerRequest } from '../../auth.ts';
@@ -279,8 +279,20 @@ export function buildGitHubMcpEnv(token: string): Record<string, string> {
  * a missing token must never crash a turn or boot. A stored token that
  * failed to decrypt also resolves to null here (getGitHubToken's
  * contract) — the /api/github/status error path is where that surfaces.
+ *
+ * F3: a null/empty/malformed pairing is refused HERE, before
+ * getGitHubToken is ever consulted — getGitHubToken(null) falls back
+ * to the legacy stored token and the GITHUB_TOKEN env var, and
+ * neither may ever reach an MCP spawn. A truthy-but-malformed id
+ * (e.g. "not-a-pairing") is the same hole: normalizePairingId
+ * returns null for it, so getGitHubToken would take the legacy/env
+ * fallback too — hence the pairing is validated, not just
+ * truthiness-checked. A turn with no (valid) pairing simply has no
+ * GitHub token on the MCP path. getGitHubToken itself is NOT
+ * changed: it is shared-helper behaviour outside MCP scope.
  */
 export async function resolveGitHubMcpToken(pairingId?: string | null): Promise<GitHubMcpToken | null> {
+  if (normalizePairingId(pairingId ?? null) === null) return null;
   try {
     const got = await getGitHubToken(pairingId ?? null);
     if (!got) return null;
@@ -442,11 +454,21 @@ export interface GitHubMcpTurnGateDeps {
 
 /**
  * Decide whether this turn gets GitHub MCP tools, in order:
- * owner/admin? → enabled for this user? → GitHub connected for this
- * pairing? Any "no" yields zero tools and a reason — the server stays
- * down and the turn proceeds without it. Never throws, never logs a
- * token, and never returns another user's token: the spawn env carries
- * ONLY this turn's own resolved token.
+ * owner/admin? → enabled for this user? → pairing present? → GitHub
+ * connected for this pairing? Any "no" yields zero tools and a reason
+ * — the server stays down and the turn proceeds without it. Never
+ * throws, never logs a token, and never returns another user's token:
+ * the spawn env carries ONLY this turn's own resolved token.
+ *
+ * F4: the pairing check runs BEFORE any token resolution, so a
+ * caller-supplied admin email alone can never yield tools — a turn
+ * with no pairing has no identity to scope a token to, and
+ * getGitHubToken(null) would otherwise fall back to the legacy/env
+ * token. A null, omitted, or malformed pairing reports
+ * 'not-connected' (no token can be resolved for it) with zero tools
+ * — malformed ids are validated with normalizePairingId, not just
+ * truthiness-checked, because getGitHubToken treats a malformed id
+ * as legacy and would return the legacy/env token for it.
  */
 export async function getGitHubMcpToolsForTurn(
   ctx: GitHubMcpTurnContext,
@@ -461,6 +483,7 @@ export async function getGitHubMcpToolsForTurn(
   if (!isGitHubMcpOwner(ctx)) return none('not-owner');
   const enabled = await isGitHubMcpEnabled(ctx.googleSub, deps?.configStore);
   if (!enabled) return none('disabled');
+  if (normalizePairingId(ctx.pairingId ?? null) === null) return none('not-connected');
   const resolver = deps?.tokenResolver ?? resolveGitHubMcpToken;
   const resolved = await resolver(ctx.pairingId ?? null);
   if (!resolved) return none('not-connected');

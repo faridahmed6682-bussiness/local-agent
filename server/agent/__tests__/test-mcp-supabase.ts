@@ -11,7 +11,11 @@
 //    network and no real Supabase account);
 //  - owner-scoping: signed-out / non-owner -> zero mcp_supabase_* tools;
 //  - no credential value appears in any log/error output;
-//  - the stored access token is encrypted at rest (key-pool helpers).
+//  - the stored access token is encrypted at rest (key-pool helpers);
+//  - the write list matches the installed package (live tools/list,
+//    writable vs --read-only) so it cannot silently drift;
+//  - a doc with explicit read-only + no token is not overridden by
+//    env SUPABASE_MCP_ALLOW_WRITES=1 (F5).
 //
 // No live services: a FakeFirestore stands in for the Admin SDK handle,
 // and the spawned server is the installed local package only.
@@ -70,6 +74,17 @@ class FakeFirestore {
 
 const fakeDb = new FakeFirestore();
 
+const { setMcpConfigDbForTests, writeMcpConfigDoc } = await import('../../mcp/configRoutes.ts');
+
+// NOTE: configRoutes.ts is imported BEFORE servers/supabase.ts here.
+// That order used to matter: configRoutes statically imported client,
+// closing the cycle configRoutes -> client -> registry ->
+// servers/supabase -> configRoutes, and registry spreads
+// SUPABASE_MCP_DEF at module-eval time, so importing supabase.ts
+// first threw "Cannot access 'SUPABASE_MCP_DEF' before
+// initialization". The cycle is now closed at the source —
+// configRoutes lazily imports client inside the POST handler — but
+// the import order is kept as belt-and-braces.
 const {
   SUPABASE_MCP_DEF,
   MCP_SUPABASE_TOOL_PREFIX,
@@ -80,6 +95,8 @@ const {
   readSupabaseEnvConfig,
   resolveSupabaseConfigForTurn,
   isSupabaseWriteEnabledForTurn,
+  SUPABASE_MCP_WRITE_TOOLS,
+  SUPABASE_MCP_WRITE_TOOLS_LISTED_WHEN_READ_ONLY,
   isSupabaseWriteTool,
   supabaseMcpState,
   buildSupabaseSpawn,
@@ -90,8 +107,6 @@ const {
   prefixSupabaseToolName,
   scrubSupabaseSecrets,
 } = await import('../../mcp/servers/supabase.ts');
-
-const { setMcpConfigDbForTests } = await import('../../mcp/configRoutes.ts');
 
 const { encryptSecretString, decryptSecretString } = await import('../userKeyPools.ts');
 
@@ -320,6 +335,53 @@ async function main(): Promise<void> {
       assert.equal(isSupabaseWriteTool('list_tables'), false);
     });
 
+    // F5: a doc that exists, is enabled, has no stored token and
+    // writeEnabled false must stay read-only even when env supplies
+    // the token AND SUPABASE_MCP_ALLOW_WRITES=1 is set — the doc's
+    // explicit read-only wins; env only supplies the token.
+    // Note the mechanism: readMcpCredentialsForSpawn merges env
+    // credentials into the read, so the resolved config carries the
+    // env token (source stays 'user-config') — what must NOT happen
+    // is the env flag flipping readOnly. The fall-through branch in
+    // resolveSupabaseConfigForTurn (reached when the credential read
+    // fails) used to return the raw env config and discard the doc's
+    // readOnly; it now preserves it. This check pins the end-to-end
+    // requirement either way.
+    await check('F5: doc without token + explicit read-only beats env ALLOW_WRITES=1', async () => {
+      // Start from a clean doc: no stored credentials at all.
+      fakeDb.store.delete(`nexus_users/${UID}/mcp/supabase`);
+      await writeMcpConfigDoc(UID, 'supabase', { enabled: true, writeEnabled: false });
+      const stored = fakeDb.store.get(`nexus_users/${UID}/mcp/supabase`) as AnyRecord | undefined;
+      assert.ok(stored, 'fixture doc must exist');
+      assert.equal(stored!.credentials, undefined, 'fixture doc stores no token');
+      assert.equal(stored!.writeEnabled, false, 'fixture doc opts out of writes');
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      process.env.SUPABASE_MCP_ALLOW_WRITES = '1';
+      try {
+        const read = await readSupabaseMcpConfig(UID);
+        assert.ok(read);
+        assert.equal(read!.readOnly, true, 'doc writeEnabled false reads as read-only');
+        const resolved = await resolveSupabaseConfigForTurn(UID);
+        assert.ok(resolved);
+        assert.equal(resolved!.accessToken, DUMMY_TOKEN, 'token falls through to env');
+        assert.equal(resolved!.readOnly, true, "the doc's writeEnabled: false wins over env ALLOW_WRITES=1");
+        assert.equal(await isSupabaseWriteEnabledForTurn(UID), false);
+        assert.ok(buildSupabaseSpawnArgs(resolved!).includes('--read-only'));
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+        delete process.env.SUPABASE_MCP_ALLOW_WRITES;
+        // Restore the enabled-with-token config for later checks
+        // (delete first: writeMcpConfigDoc merges, and the F5
+        // fixture's writeEnabled: false must not linger).
+        fakeDb.store.delete(`nexus_users/${UID}/mcp/supabase`);
+        await writeSupabaseMcpConfig(UID, {
+          enabled: true,
+          accessToken: DUMMY_TOKEN,
+          projectRef: DUMMY_REF,
+        });
+      }
+    });
+
     // H5: a null uid resolves to no config at all — env credentials
     // are never served without a verified identity.
     await check('H5: null uid resolves to null even with env credentials', async () => {
@@ -482,6 +544,64 @@ async function main(): Promise<void> {
         supabaseToolNamesForTurn(prefixed, { email: 'faridahmed6682@gmail.com' }).length === names.length,
       );
       assert.deepEqual(supabaseToolNamesForTurn(prefixed, { email: 'someone@example.com' }), []);
+    });
+
+    // F1 (drift-proof): the write list must match the installed
+    // package. Spawn the real server twice with a dummy token (no
+    // --project-ref, so the listing is the full tool set) — once
+    // writable, once --read-only. Every tool the server hides in
+    // read-only mode is a write tool and must be in the list; every
+    // entry in the list must be a real tool the server exposes, and
+    // the only list entries the server still shows in read-only mode
+    // are execute_sql / run_notebook (the site gate is their only
+    // backstop). A future package version that adds, renames or
+    // drops a write tool fails this check instead of silently
+    // drifting the gate. No project-ref: the pinned listing (28
+    // tools) is a subset of the full one (37), so the full listing
+    // is the one to compare against.
+    await check('F1: write list matches the installed package (live listing)', async () => {
+      const entry = resolveSupabaseEntryPoint();
+      assert.ok(entry, 'entry point must resolve');
+      const writable = await listToolsViaStdio('node', [entry!], { SUPABASE_ACCESS_TOKEN: DUMMY_TOKEN }, 90000);
+      const readOnly = await listToolsViaStdio('node', [entry!, '--read-only'], { SUPABASE_ACCESS_TOKEN: DUMMY_TOKEN }, 90000);
+      const writableSet = new Set(writable.names);
+      const readOnlySet = new Set(readOnly.names);
+      assert.ok(writable.names.length > 0, 'writable listing must not be empty');
+      assert.ok(readOnly.names.length > 0, 'read-only listing must not be empty');
+      assert.ok(readOnly.names.length < writable.names.length, 'read-only mode must hide some tools');
+      const serverHiddenWrites = writable.names.filter((n) => !readOnlySet.has(n));
+      assert.ok(serverHiddenWrites.length > 0, 'the server must hide some write tools in read-only mode');
+      for (const name of serverHiddenWrites) {
+        assert.equal(
+          isSupabaseWriteTool(name),
+          true,
+          `server-hidden write tool ${name} must be in SUPABASE_MCP_WRITE_TOOLS`,
+        );
+      }
+      // execute_sql / run_notebook are still listed in read-only
+      // mode — the server never throws for them — so they are the
+      // only list entries allowed outside the server-hidden set.
+      for (const name of SUPABASE_MCP_WRITE_TOOLS_LISTED_WHEN_READ_ONLY) {
+        assert.ok(
+          readOnlySet.has(name),
+          `${name} must still be listed by the server in read-only mode (else it belongs in the server-hidden set)`,
+        );
+        assert.equal(
+          isSupabaseWriteTool(name),
+          true,
+          `${name} must stay in the write list — the site gate is its only backstop`,
+        );
+      }
+      for (const name of SUPABASE_MCP_WRITE_TOOLS) {
+        assert.ok(
+          writableSet.has(name),
+          `${name} is not a tool the installed server exposes — stale or phantom entry`,
+        );
+        assert.ok(
+          !readOnlySet.has(name) || SUPABASE_MCP_WRITE_TOOLS_LISTED_WHEN_READ_ONLY.includes(name),
+          `${name} is listed by the server in read-only mode but is not a known gate-only exception`,
+        );
+      }
     });
   } finally {
     setMcpConfigDbForTests(null);

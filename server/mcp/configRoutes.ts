@@ -558,6 +558,21 @@ export function registerMcpConfigRoutes(app: Express): void {
             if (value.length > 512) {
               return res.status(400).json({ error: `Credential field ${field} is too long.` });
             }
+            if (serverId === 'supabase' && field === 'accessToken') {
+              // F7 (MCP re-audit): the sbp_ prefix used to be checked
+              // only in writeSupabaseMcpConfig (servers/supabase.ts),
+              // which this route never calls — a malformed token could
+              // be saved here and fail only at spawn time. Reject it
+              // at the route with a 400. Prefix check only, not the
+              // strict charset shape in writeSupabaseMcpConfig: a
+              // sbp_-prefixed token is accepted here (the stricter
+              // shape stays enforced by writeSupabaseMcpConfig for
+              // its own callers).
+              const token = value.trim();
+              if (!token.startsWith('sbp_') || token.length <= 4) {
+                return res.status(400).json({ error: 'The Supabase access token must start with "sbp_".' });
+              }
+            }
             if (field === 'projectRef' && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(value.trim())) {
               return res.status(400).json({ error: 'Project ref must be lowercase letters, numbers and dashes.' });
             }
@@ -580,6 +595,32 @@ export function registerMcpConfigRoutes(app: Express): void {
           ...(allowedRepos !== undefined ? { allowedRepos } : {}),
           ...(writeEnabled !== undefined ? { writeEnabled } : {}),
         });
+        // F2 (MCP re-audit): a Supabase config save must not leave a
+        // stale runtime alive until the 10-minute idle TTL — a server
+        // spawned writable would keep serving write tools after the
+        // owner saved read-only config (or new credentials). Close
+        // this user's supabase runtime on every Supabase save (any
+        // save may change the credentials, the enabled toggle, or
+        // the write flag); the next call re-spawns with the new
+        // config. Scoped to supabase only — other servers' runtimes
+        // are untouched. Best-effort: the save already succeeded, so
+        // a restart failure is logged, never turned into a failed
+        // save. Uses the client core's existing close() (client.ts);
+        // no new shutdown mechanism was needed.
+        if (serverId === 'supabase') {
+          try {
+            // Lazy import, NOT a static one: servers/supabase.ts imports
+            // this file, and client -> registry -> servers/supabase.ts
+            // spreads SUPABASE_MCP_DEF at module-eval time — a static
+            // import of client here would close that cycle and crash
+            // with "Cannot access 'SUPABASE_MCP_DEF' before
+            // initialization" whenever supabase.ts is imported first.
+            const { getMcpManager } = await import('./client.ts');
+            await getMcpManager().close(identity.uid, 'supabase');
+          } catch (err) {
+            console.error(`[mcp-config] Failed to restart the Supabase runtime after a config save: ${errorMessage(err)}`);
+          }
+        }
         let githubConnected = false;
         if (serverId === 'github') {
           try {

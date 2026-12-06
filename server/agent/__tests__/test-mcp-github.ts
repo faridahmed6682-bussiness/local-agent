@@ -21,6 +21,10 @@ const TEST_TOKEN = 'test-mcp-github-fake-token-0123456789abcdef';
 const ADMIN_EMAIL = 'faridahmed6682@gmail.com';
 const NON_OWNER_EMAIL = 'someone-else@example.com';
 const TEST_UID = 'test-mcp-github-uid';
+// A valid pairing id (32 lowercase hex chars, the shape
+// normalizePairingId accepts) — the MCP path now refuses null
+// pairings outright (F3/F4), so positive-path tests must use one.
+const TEST_PAIRING_ID = 'a1'.repeat(16);
 
 process.env.SERVER_AUTH_TOKEN = TEST_SERVER_TOKEN;
 process.env.GITHUB_TOKEN_ENCRYPTION_KEY = '';
@@ -71,8 +75,10 @@ try {
     };
   }
 
-  /** Write a stored-token file exactly as githubAuth.ts stores one. */
-  async function writeStoredTokenFile(token: string): Promise<void> {
+  /** Write a stored-token file exactly as githubAuth.ts stores one.
+   * No pairing → the legacy file (data/github-token.enc.json); a
+   * pairing → the per-pairing file (data/github-token-<id>.enc.json). */
+  async function writeStoredTokenFile(token: string, pairingId?: string | null): Promise<void> {
     const key = deriveGitHubTokenKey(TEST_SERVER_TOKEN);
     assert.ok(key, 'deriveGitHubTokenKey must return a key for the test server token');
     const iv = crypto.randomBytes(12);
@@ -84,7 +90,8 @@ try {
       data: data.toString('base64'),
       meta: { source: 'oauth', login: 'test-user', createdAt: new Date().toISOString() },
     };
-    await fs.writeFile(path.join(TMP_DIR, 'data', 'github-token.enc.json'), JSON.stringify(file, null, 2), { mode: 0o600 });
+    const fileName = pairingId ? `github-token-${pairingId}.enc.json` : 'github-token.enc.json';
+    await fs.writeFile(path.join(TMP_DIR, 'data', fileName), JSON.stringify(file, null, 2), { mode: 0o600 });
   }
 
   await check('def matches the slice-A contract shape', () => {
@@ -179,6 +186,81 @@ try {
     assert.equal(gate.spawnEnv, null);
   });
 
+  // F8: the null-pairing path must never invoke token resolution at
+  // all — not just return null. (a) counts resolver invocations at
+  // the gate; (b) proves the real resolver cannot leak the legacy
+  // stored token or the GITHUB_TOKEN env var through the MCP path.
+  await check('F8: token resolution is never INVOKED on the null-pairing path (counting resolver)', async () => {
+    const store = memoryStore();
+    await store.write(TEST_UID, { enabled: true });
+    let calls = 0;
+    const countingResolver = async (_pairingId: string | null) => {
+      calls += 1;
+      return { token: TEST_TOKEN, source: 'oauth' as const };
+    };
+    // The audit's hole, verbatim: admin email, no pairing.
+    const gate = await githubMcp.getGitHubMcpToolsForTurn(
+      { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: null },
+      { configStore: store, tokenResolver: countingResolver },
+    );
+    assert.equal(gate.available, false, '{ email: ADMIN_EMAIL, pairingId: null } must NOT yield tools');
+    assert.equal(gate.reason, 'not-connected');
+    assert.deepEqual(gate.tools, []);
+    assert.equal(gate.spawnEnv, null);
+    assert.equal(calls, 0, 'the token resolver must never be invoked for a null pairing');
+    // Same for an omitted pairingId.
+    const gateUndef = await githubMcp.getGitHubMcpToolsForTurn(
+      { email: ADMIN_EMAIL, googleSub: TEST_UID },
+      { configStore: store, tokenResolver: countingResolver },
+    );
+    assert.equal(gateUndef.available, false);
+    assert.equal(calls, 0, 'the token resolver must never be invoked when pairingId is omitted');
+    // Sanity: the counter is live — a real pairing DOES invoke it once.
+    const gatePaired = await githubMcp.getGitHubMcpToolsForTurn(
+      { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: TEST_PAIRING_ID },
+      { configStore: store, tokenResolver: countingResolver },
+    );
+    assert.equal(gatePaired.available, true);
+    assert.equal(calls, 1, 'the counting resolver must be invoked exactly once for a paired turn');
+  });
+
+  await check('F8: with GITHUB_TOKEN set, resolveGitHubMcpToken(null) returns null and leaks nothing (incl. malformed pairing)', async () => {
+    // A legacy stored token AND an env token are both live here — if
+    // the resolver ever consulted getGitHubToken(null), one of them
+    // would come back. Both must stay unreachable on the MCP path.
+    // A truthy-but-malformed pairing is the same hole: getGitHubToken
+    // treats it as legacy, so it must be refused by the resolver too.
+    await writeStoredTokenFile(TEST_TOKEN);
+    const prevEnvToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'test-env-token-that-must-never-leak';
+    try {
+      assert.equal(await githubMcp.resolveGitHubMcpToken(null), null, 'null pairing must resolve to null, not the legacy/env token');
+      assert.equal(await githubMcp.resolveGitHubMcpToken(undefined), null, 'undefined pairing must resolve to null');
+      assert.equal(await githubMcp.resolveGitHubMcpToken('not-a-pairing'), null, 'malformed pairing must resolve to null, not the legacy/env token');
+      const store = memoryStore();
+      await store.write(TEST_UID, { enabled: true });
+      const gate = await githubMcp.getGitHubMcpToolsForTurn(
+        { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: null },
+        { configStore: store },
+      );
+      assert.equal(gate.available, false);
+      assert.equal(gate.reason, 'not-connected');
+      assert.deepEqual(gate.tools, []);
+      assert.equal(gate.spawnEnv, null);
+      const gateMalformed = await githubMcp.getGitHubMcpToolsForTurn(
+        { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: 'not-a-pairing' },
+        { configStore: store },
+      );
+      assert.equal(gateMalformed.available, false, 'malformed pairing must NOT yield tools');
+      assert.equal(gateMalformed.reason, 'not-connected');
+      assert.deepEqual(gateMalformed.tools, []);
+      assert.equal(gateMalformed.spawnEnv, null);
+    } finally {
+      process.env.GITHUB_TOKEN = prevEnvToken;
+      await fs.rm(path.join(TMP_DIR, 'data', 'github-token.enc.json'), { force: true });
+    }
+  });
+
   await check('owner scoping: signed-out and non-owner turns get zero tools', async () => {
     const store = memoryStore();
     await store.write(TEST_UID, { enabled: true });
@@ -204,7 +286,7 @@ try {
     const store = memoryStore();
     await store.write(TEST_UID, { enabled: true });
     const gate = await githubMcp.getGitHubMcpToolsForTurn(
-      { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: null },
+      { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: TEST_PAIRING_ID },
       { configStore: store, tokenResolver: async () => ({ token: TEST_TOKEN, source: 'oauth' as const }) },
     );
     assert.equal(gate.available, true);
@@ -260,7 +342,7 @@ try {
   });
 
   await check('real stored-token path: owner turn resolves the encrypted token file and never logs it', async () => {
-    await writeStoredTokenFile(TEST_TOKEN);
+    await writeStoredTokenFile(TEST_TOKEN, TEST_PAIRING_ID);
     const store = memoryStore();
     await store.write(TEST_UID, { enabled: true });
     capturedOutput.length = 0;
@@ -268,12 +350,12 @@ try {
     console.error = capture as typeof console.error;
     console.warn = capture as typeof console.warn;
     try {
-      const resolved = await githubMcp.resolveGitHubMcpToken(null);
+      const resolved = await githubMcp.resolveGitHubMcpToken(TEST_PAIRING_ID);
       assert.ok(resolved, 'the stored token file must resolve');
       assert.equal(resolved.token, TEST_TOKEN);
       assert.equal(resolved.source, 'oauth');
       const gate = await githubMcp.getGitHubMcpToolsForTurn(
-        { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: null },
+        { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: TEST_PAIRING_ID },
         { configStore: store },
       );
       assert.equal(gate.available, true);
@@ -298,13 +380,15 @@ try {
   });
 
   await check('a corrupt stored-token file resolves to not-connected, never a crash', async () => {
-    await fs.writeFile(path.join(TMP_DIR, 'data', 'github-token.enc.json'), '{not json', 'utf-8');
-    const resolved = await githubMcp.resolveGitHubMcpToken(null);
+    // Corrupt the PAIRED file (the legacy file is unreachable from the
+    // MCP path since F3, so corrupting it would prove nothing here).
+    await fs.writeFile(path.join(TMP_DIR, 'data', `github-token-${TEST_PAIRING_ID}.enc.json`), '{not json', 'utf-8');
+    const resolved = await githubMcp.resolveGitHubMcpToken(TEST_PAIRING_ID);
     assert.equal(resolved, null, 'an unreadable token file must read as not-connected, not throw');
     const store = memoryStore();
     await store.write(TEST_UID, { enabled: true });
     const gate = await githubMcp.getGitHubMcpToolsForTurn(
-      { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: null },
+      { email: ADMIN_EMAIL, googleSub: TEST_UID, pairingId: TEST_PAIRING_ID },
       { configStore: store },
     );
     assert.equal(gate.available, false);

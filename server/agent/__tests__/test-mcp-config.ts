@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Firestore } from 'firebase-admin/firestore';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 
 const OWNER_PAIRING = 'a1'.repeat(16);
 const USER_PAIRING = 'b2'.repeat(16);
@@ -117,6 +118,13 @@ const {
 const { decryptSecretString } = await import('../userKeyPools.ts');
 const { isMcpServerEnabledForUser } = await import('../../mcp/config.ts');
 const { getServerDef } = await import('../../mcp/registry.ts');
+// F2: the client core (stub manager installed via
+// setMcpManagerForTests) is what the route restarts on a Supabase
+// save; importing client.ts here is what wires the route to it.
+const { McpClientManager, setMcpManagerForTests } = await import('../../mcp/client.ts');
+const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
+const { ListToolsRequestSchema, CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
 
 setMcpConfigDbForTests(fakeDb as unknown as Firestore);
 
@@ -426,6 +434,127 @@ await check('low-f: empty credential value throws instead of silently skipping',
     writeMcpConfigDoc(OWNER_UID, 'supabase', { enabled: true, credentials: { accessToken: 123 as unknown as string } }),
     /non-empty string/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 15. F7: the sbp_ prefix is validated at the route — a malformed
+//     accessToken 400s instead of being saved and failing at spawn
+//     time; a sbp_-prefixed token is accepted.
+// ---------------------------------------------------------------------------
+await check('F7: non-sbp_ accessToken 400s; sbp_-prefixed token accepted', async () => {
+  const bad = await api('POST', OWNER_PAIRING, {
+    serverId: 'supabase',
+    credentials: { accessToken: 'not-a-supabase-token', projectRef: SUPABASE_REF },
+  });
+  assert.strictEqual(bad.status, 400);
+  assert.match(bad.text, /sbp_/);
+  const bare = await api('POST', OWNER_PAIRING, {
+    serverId: 'supabase',
+    credentials: { accessToken: 'sbp_', projectRef: SUPABASE_REF },
+  });
+  assert.strictEqual(bare.status, 400, 'a bare sbp_ prefix with no token behind it must also 400');
+  const wrongField = await api('POST', OWNER_PAIRING, {
+    serverId: 'supabase',
+    credentials: { accessToken: 'x', projectRef: SUPABASE_REF },
+  });
+  assert.strictEqual(wrongField.status, 400);
+  // SUPABASE_TOKEN is sbp_-prefixed (with underscores after the
+  // prefix, so it would fail the strict charset shape in
+  // writeSupabaseMcpConfig) — the route check is prefix-only, so it
+  // must be accepted here.
+  const good = await api('POST', OWNER_PAIRING, {
+    serverId: 'supabase',
+    credentials: { accessToken: SUPABASE_TOKEN, projectRef: SUPABASE_REF },
+  });
+  assert.strictEqual(good.status, 200, `sbp_-prefixed token must be accepted: ${good.text}`);
+  // A rejected save writes nothing.
+  const doc = await readMcpConfigDoc(OWNER_UID, 'supabase');
+  assert.ok(doc?.credentials);
+  assert.strictEqual(await decryptSecretString(doc.credentials.accessToken as string), SUPABASE_TOKEN);
+});
+
+// ---------------------------------------------------------------------------
+// 16. F2: saving Supabase config restarts the running runtime — a
+//     server spawned writable does not keep serving write tools
+//     after the owner saved read-only config. A GitHub save must NOT
+//     restart anything (restart is scoped to supabase).
+// ---------------------------------------------------------------------------
+
+/** In-process stub MCP server over InMemoryTransport (same shape as
+ * test-mcp-client's stubs): one tool per server id. */
+function makeStubTransport(serverId: string): Transport {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const server = new Server({ name: `stub-${serverId}`, version: '1.0.0' }, { capabilities: { tools: {} } });
+  const tools = serverId === 'supabase'
+    ? [{ name: 'execute_sql', description: 'Run SQL.' }]
+    : [{ name: 'create_issue', description: 'Create an issue.' }];
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: { type: 'object' as const, properties: {} },
+    })),
+  }));
+  server.setRequestHandler(CallToolRequestSchema, async (req) => ({
+    content: [{ type: 'text', text: `stub-${serverId}:${req.params.name}` }],
+  }));
+  void server.connect(serverSide);
+  return clientSide;
+}
+
+await check('F2: Supabase save restarts its runtime; GitHub save restarts nothing', async () => {
+  const supabaseDef = getServerDef('supabase');
+  const githubDef = getServerDef('github');
+  assert.ok(supabaseDef && githubDef);
+  // Credential hooks stripped (no real token/config in tests) so the
+  // stubs can spawn; scoping (id / readOnly / ownerOnly) unchanged.
+  const supabaseTestDef = { ...supabaseDef, resolveCredentials: undefined, env: [] };
+  const githubTestDef = { ...githubDef, resolveCredentials: undefined, env: [] };
+  const spawns: Record<string, number> = { supabase: 0, github: 0 };
+  const stub = new McpClientManager({
+    defs: [supabaseTestDef, githubTestDef],
+    transportFactory: (def) => {
+      spawns[def.id] = (spawns[def.id] ?? 0) + 1;
+      return makeStubTransport(def.id);
+    },
+  });
+  setMcpManagerForTests(stub);
+  try {
+    const statusOf = (id: string) => stub.statusSnapshot(OWNER_UID).find((s) => s.serverId === id);
+    // Spawn both runtimes (check 13 left supabase writeEnabled true —
+    // i.e. a writable runtime — and the stubs spawn regardless).
+    assert.deepStrictEqual((await stub.listTools(supabaseTestDef, OWNER_UID, OWNER_PAIRING)).map((t) => t.name), ['execute_sql']);
+    assert.deepStrictEqual((await stub.listTools(githubTestDef, OWNER_UID, OWNER_PAIRING)).map((t) => t.name), ['create_issue']);
+    assert.strictEqual(statusOf('supabase')?.status, 'ready');
+    assert.strictEqual(statusOf('github')?.status, 'ready');
+    assert.strictEqual(spawns.supabase, 1);
+    assert.strictEqual(spawns.github, 1);
+    // A GitHub save restarts nothing.
+    const gh = await api('POST', OWNER_PAIRING, { serverId: 'github', allowedRepos: ['owner/repo'] });
+    assert.strictEqual(gh.status, 200, `POST github failed: ${gh.text}`);
+    assert.strictEqual(statusOf('supabase')?.status, 'ready', 'a GitHub save must not touch the supabase runtime');
+    assert.strictEqual(statusOf('github')?.status, 'ready', 'a GitHub save must not restart the github runtime either');
+    assert.strictEqual(spawns.supabase, 1);
+    assert.strictEqual(spawns.github, 1);
+    // Saving read-only Supabase config closes the running runtime.
+    const supa = await api('POST', OWNER_PAIRING, { serverId: 'supabase', writeEnabled: false });
+    assert.strictEqual(supa.status, 200, `POST supabase failed: ${supa.text}`);
+    assert.strictEqual(statusOf('supabase')?.status, 'down', 'the running supabase runtime must be closed on config save');
+    assert.strictEqual(statusOf('supabase')?.toolCount, 0);
+    assert.strictEqual(statusOf('github')?.status, 'ready', 'the restart is scoped to supabase — github keeps running');
+    assert.strictEqual(spawns.supabase, 1, 'no re-spawn happens until the next call');
+    // The next call re-spawns a fresh runtime (new config) instead of
+    // reusing the stale writable one, and serves tool calls.
+    assert.deepStrictEqual((await stub.listTools(supabaseTestDef, OWNER_UID, OWNER_PAIRING)).map((t) => t.name), ['execute_sql']);
+    assert.strictEqual(spawns.supabase, 2, 'the next call must spawn a fresh runtime');
+    assert.strictEqual(statusOf('supabase')?.status, 'ready');
+    const call = await stub.callTool(supabaseTestDef, 'execute_sql', {}, OWNER_UID, OWNER_PAIRING);
+    assert.strictEqual(call.ok, true, `tool call on the re-spawned runtime failed: ${call.error ?? ''}`);
+    assert.strictEqual(call.text, 'stub-supabase:execute_sql');
+    await stub.closeAll();
+  } finally {
+    setMcpManagerForTests(null);
+  }
 });
 
 // ---------------------------------------------------------------------------

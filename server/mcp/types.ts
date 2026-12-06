@@ -52,7 +52,11 @@ export interface McpSpawnCredentials {
  * `node` and the entry point is resolved from node_modules at runtime
  * (see resolveServerEntry) — never `npx`, never a runtime download:
  * servers are bundled dependencies installed at build time. `args`
- * are fixed at def time; no user or model input ever reaches them.
+ * are fixed at def time; no user or model input ever reaches them —
+ * with one exception: the Supabase `--project-ref` is config-derived
+ * (from the stored per-user MCP config / server env) and is strictly
+ * validated against /^[a-z0-9][a-z0-9-]{0,63}$/ before it is passed
+ * (see server/mcp/servers/supabase.ts).
  *
  * Credential sourcing: a def EITHER declares `env` specs (resolved
  * generically from the per-user MCP config doc / process env — see

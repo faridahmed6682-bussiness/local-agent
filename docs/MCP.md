@@ -57,10 +57,12 @@ enabled); writes do not, until configured:
   `--read-only` unless writes are explicitly enabled: per-user
   `writeEnabled` on the `mcp/supabase` doc (Keys → MCP Servers) or
   server env `SUPABASE_MCP_ALLOW_WRITES=1`. In read-only mode the
-  upstream server hides its write tools from `tools/list` and refuses
-  write calls itself, and the site also refuses Supabase write calls
-  (`execute_sql`, `apply_migration`, …) at call time before they
-  reach the server.
+  upstream server hides most of its write tools from `tools/list`
+  and refuses write calls itself — but `execute_sql` and
+  `run_notebook` remain listed (the live read-only listing includes
+  both), so the site's call-time gate is what actually blocks them:
+  the site refuses Supabase write calls (`execute_sql`,
+  `apply_migration`, …) at call time before they reach the server.
 
 ## Owner scoping + failure isolation
 
@@ -137,6 +139,13 @@ discarded, and a dead server is isolated from the turn. Revisit
 when a stdio binary of the official server is shippable or the
 hosted remote is wired — until then, do not "upgrade" to the
 official server without that work.
+
+Tech debt: the "no shippable stdio binary" premise above is weaker
+than it reads — a Go stdio binary of the official server exists
+today (`go build` in upstream `cmd/github-mcp-server`; release
+binaries exist), so the revisit trigger is satisfiable in principle.
+The remaining work is vendoring/shipping that binary, not a
+transport change — but it is still a separate change, not a bump.
 
 ## Known limitation: Sequential Thinking on Node 22
 
