@@ -21,6 +21,7 @@ export interface SandpackPreviewProps {
   showCode?: boolean;
   onSendFixPrompt?: (errorSummary: string) => void;
   onRuntimeErrorChange?: (hasError: boolean) => void;
+  fullscreen?: boolean;
 }
 
 const ENTRY_CANDIDATES = [
@@ -322,6 +323,7 @@ interface SandpackInnerProps {
   showCode: boolean;
   onSendFixPrompt?: (errorSummary: string) => void;
   onRuntimeErrorChange?: (hasError: boolean) => void;
+  fullscreen?: boolean;
 }
 
 const SandpackInner: React.FC<SandpackInnerProps> = ({
@@ -331,6 +333,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
   showCode,
   onSendFixPrompt,
   onRuntimeErrorChange,
+  fullscreen = false,
 }) => {
   const { sandpack, dispatch, listen } = useSandpack();
   const bundlerError = useErrorMessage();
@@ -393,7 +396,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
 
   return (
     <div className="flex flex-col flex-1 h-full w-full min-h-0 bg-[#131314]">
-      {activeError && (
+      {!fullscreen && activeError && (
         <div className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
@@ -435,7 +438,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
         )}
       >
         <SandpackLayout className="flex-1 min-h-0 h-full w-full !border-0 !rounded-none">
-          {showCode && (
+          {!fullscreen && showCode && (
             <>
               <SandpackFileExplorer className="hidden md:block max-w-[210px] border-r border-slate-800" />
               <SandpackCodeEditor
@@ -464,60 +467,64 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
         </SandpackLayout>
       </div>
 
-      {showConsole && (
-        // F6: the console is IN-FLOW (flex-shrink-0, never fixed /
-        // absolute), so opening it SHRINKS the preview area above
-        // instead of overlaying it. h-44 (176px) is capped at 40%
-        // of the panel height so on short/mobile viewports the
-        // preview always keeps at least 60%.
-        <div className="h-44 max-h-[40%] border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full">
-          <SandpackConsole showHeader={false} showSyntaxError resetOnPreviewRestart />
-        </div>
-      )}
+      {!fullscreen && (
+        <>
+          {showConsole && (
+            // F6: the console is IN-FLOW (flex-shrink-0, never fixed /
+            // absolute), so opening it SHRINKS the preview area above
+            // instead of overlaying it. h-44 (176px) is capped at 40%
+            // of the panel height so on short/mobile viewports the
+            // preview always keeps at least 60%.
+            <div className="h-44 max-h-[40%] border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full">
+              <SandpackConsole showHeader={false} showSyntaxError resetOnPreviewRestart />
+            </div>
+          )}
 
-      {/* F6: the console dock — a thin collapsed bar (h-8, 32px) pinned
-          at the VERY BOTTOM by the flex-column layout: the preview
-          above is flex-1 and this bar is the last in-flow child, so
-          it can never cover the preview in any state. It shows only
-          the status line + the Console toggle; on error it gains a
-          badge (never an auto-expanded panel) and expanding happens
-          ONLY by tapping the toggle. */}
-      <div className="h-8 border-t border-slate-800/80 bg-[#18191d] px-3 flex items-center justify-between text-[11px] text-slate-400 flex-shrink-0">
-        <span className="truncate font-mono">
-          {sandpack.status === 'running'
-            ? 'In-Browser React Bundler · Ready'
-            : sandpack.status === 'timeout'
-              ? 'Bundler timed out — click Reload'
-              : 'Compiling TypeScript & React in browser…'}
-        </span>
-        {/* R5 N2: py-1 (24.5px) — py-0.5 over the footer bar's inherited
-            text-[11px] was 4 + 16.5 = 20.5px, 3.5px under the 24px floor.
-            The className-only sweep missed it because the button carries
-            no text-size class of its own. */}
-        <button
-          type="button"
-          onClick={() => { setShowConsole((v) => !v); }}
-          className={cn(
-            'inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
-            showConsole ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
-          )}
-          aria-expanded={showConsole}
-          aria-label={showConsole ? 'Collapse console' : activeError ? 'Expand console (1 error)' : 'Expand console'}
-          title={activeError ? '1 error — tap to expand the console' : 'Tap to expand the console'}
-        >
-          <Terminal className="w-3 h-3" />
-          <span>Console</span>
-          {/* F6: on error the COLLAPSED bar shows a badge — the panel
-              itself never auto-opens. activeError is a single merged
-              error string (bundler / runtime / Sandpack), so the
-              count is 1 whenever it is set. */}
-          {activeError && (
-            <span className="ml-0.5 min-w-4 h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-4 text-center flex-shrink-0">
-              1
+          {/* F6: the console dock — a thin collapsed bar (h-8, 32px) pinned
+              at the VERY BOTTOM by the flex-column layout: the preview
+              above is flex-1 and this bar is the last in-flow child, so
+              it can never cover the preview in any state. It shows only
+              the status line + the Console toggle; on error it gains a
+              badge (never an auto-expanded panel) and expanding happens
+              ONLY by tapping the toggle. */}
+          <div className="h-8 border-t border-slate-800/80 bg-[#18191d] px-3 flex items-center justify-between text-[11px] text-slate-400 flex-shrink-0">
+            <span className="truncate font-mono">
+              {sandpack.status === 'running'
+                ? 'In-Browser React Bundler · Ready'
+                : sandpack.status === 'timeout'
+                  ? 'Bundler timed out — click Reload'
+                  : 'Compiling TypeScript & React in browser…'}
             </span>
-          )}
-        </button>
-      </div>
+            {/* R5 N2: py-1 (24.5px) — py-0.5 over the footer bar's inherited
+                text-[11px] was 4 + 16.5 = 20.5px, 3.5px under the 24px floor.
+                The className-only sweep missed it because the button carries
+                no text-size class of its own. */}
+            <button
+              type="button"
+              onClick={() => { setShowConsole((v) => !v); }}
+              className={cn(
+                'inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                showConsole ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
+              )}
+              aria-expanded={showConsole}
+              aria-label={showConsole ? 'Collapse console' : activeError ? 'Expand console (1 error)' : 'Expand console'}
+              title={activeError ? '1 error — tap to expand the console' : 'Tap to expand the console'}
+            >
+              <Terminal className="w-3 h-3" />
+              <span>Console</span>
+              {/* F6: on error the COLLAPSED bar shows a badge — the panel
+                  itself never auto-opens. activeError is a single merged
+                  error string (bundler / runtime / Sandpack), so the
+                  count is 1 whenever it is set. */}
+              {activeError && (
+                <span className="ml-0.5 min-w-4 h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-4 text-center flex-shrink-0">
+                  1
+                </span>
+              )}
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 };
@@ -531,6 +538,7 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
   showCode = false,
   onSendFixPrompt,
   onRuntimeErrorChange,
+  fullscreen = false,
 }) => {
   const prepared = useMemo(
     () => prepareSandpackConfig(files, dependencies, entry),
@@ -577,6 +585,7 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
           showCode={showCode}
           onSendFixPrompt={onSendFixPrompt}
           onRuntimeErrorChange={onRuntimeErrorChange}
+          fullscreen={fullscreen}
         />
       </SandpackProvider>
     </div>

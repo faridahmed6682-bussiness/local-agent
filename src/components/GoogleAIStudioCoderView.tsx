@@ -40,7 +40,9 @@ import {
   Share2,
   QrCode,
   Phone,
-  Code2
+  Code2,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
@@ -560,6 +562,22 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [sandpackRuntimeError, setSandpackRuntimeError] = useState(false);
   const [sandpackShowCode, setSandpackShowCode] = useState(false);
   const [previewEngineOverride, setPreviewEngineOverride] = useState<'auto' | 'sandpack' | 'html'>('auto');
+  const [isPreviewFullscreen, setIsPreviewFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (activeCoderTab !== 'preview' && isPreviewFullscreen) {
+      setIsPreviewFullscreen(false);
+    }
+  }, [activeCoderTab, isPreviewFullscreen]);
+
+  useEffect(() => {
+    if (!isPreviewFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsPreviewFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => { window.removeEventListener('keydown', onKeyDown); };
+  }, [isPreviewFullscreen]);
 
   const loadProjectFiles = useCallback(async (sessionId: string) => {
     try {
@@ -2523,17 +2541,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
         {/* --- TAB 2: LIVE PREVIEW VIEW --- */}
         {activeCoderTab === 'preview' && (
-          <div className="flex-1 flex flex-col h-full bg-slate-950 overflow-hidden">
+          <div
+            className={cn(
+              "flex-1 flex flex-col h-full bg-slate-950 overflow-hidden",
+              isPreviewFullscreen && "fixed inset-0 z-50"
+            )}
+          >
             {/* CLI-M5: the server caps the file list (80 files / 1.5 MB)
                 — a truncated project previews/explores only a partial
                 file set, so say so instead of looking broken. */}
-            {projectFiles?.truncated && (
+            {!isPreviewFullscreen && projectFiles?.truncated && (
               <div className="flex-shrink-0 px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 text-xs text-amber-300">
                 Showing only the first 80 files of this project (server limit) — some files are missing from this preview. Download the ZIP for the full project.
               </div>
             )}
             {/* Preview Toolbar */}
-            <div className="h-12 border-b border-slate-800 px-4 bg-[#18191d] flex items-center justify-between flex-shrink-0">
+            {!isPreviewFullscreen && (
+            <div className="h-12 border-b border-slate-800 px-3 sm:px-4 bg-[#18191d] flex items-center justify-between gap-2 flex-shrink-0">
               <div className="flex items-center gap-2 truncate min-w-0">
                 {/* Phase 6 (H4): the "Live Preview" label + session title
                     were clipped mid-word at 360px (the icon row takes the
@@ -2553,7 +2577,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 sm:gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden min-w-0">
                 {projectFiles?.isReactProject && (
                   <>
                     <button
@@ -2712,6 +2736,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <ExternalLink className="w-4 h-4" />
                 </button>
 
+                {/* Full Screen Preview */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShareOpen(false);
+                    setIsPreviewFullscreen(true);
+                  }}
+                  disabled={noProjectYet}
+                  className={cn(
+                    "p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer shrink-0",
+                    noProjectYet && "opacity-40 cursor-not-allowed"
+                  )}
+                  title="Full Screen Preview"
+                  aria-label="Full Screen Preview"
+                >
+                  <Maximize2 className="w-4 h-4" />
+                </button>
+
                 {/* Phase 6 (H3): share + QR — icon-only at 360px. Opens
                     the share panel below the toolbar; when there is no
                     real preview yet the panel says so honestly. */}
@@ -2719,7 +2761,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   onClick={() => { setShareOpen((v) => !v); }}
                   aria-expanded={shareOpen}
                   className={cn(
-                    "p-1.5 rounded-lg transition-colors cursor-pointer",
+                    "p-1.5 rounded-lg transition-colors cursor-pointer shrink-0",
                     shareOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
                   )}
                   title="প্রিভিউ শেয়ার করুন / QR কোড"
@@ -2729,11 +2771,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 </button>
               </div>
             </div>
+            )}
 
             {/* Phase 6 (H3): share panel — copy link, Web Share (phone
                 share sheet, clipboard fallback) and a client-side QR
                 code for the real preview URL. */}
-            {shareOpen && (
+            {!isPreviewFullscreen && shareOpen && (
               <div className="relative flex-shrink-0 z-30">
                 <div className="absolute right-2 top-2 w-[calc(100%-16px)] max-w-sm rounded-2xl border border-slate-700 bg-[#18191d] p-4 shadow-2xl">
                   <div className="flex items-center justify-between mb-3">
@@ -2794,7 +2837,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             )}
 
             {/* Live Preview Runtime Error Banner */}
-            {previewErrors.length > 0 && (
+            {!isPreviewFullscreen && previewErrors.length > 0 && (
               <div className="bg-rose-950/90 border-b border-rose-500/40 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
@@ -2838,7 +2881,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
             {/* S3 annotation-mode hint: what a preview click does, and how
                 to cancel. Wraps at 360px; the preview itself is untouched. */}
-            {annotationMode && (
+            {!isPreviewFullscreen && annotationMode && (
               <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between gap-3 flex-shrink-0">
                 <p className="text-xs text-amber-200 leading-relaxed min-w-0">
                   <span className="font-bold">অ্যানোটেট চালু</span> — প্রিভিউতে যেকোনো এলিমেন্টে ক্লিক করুন; সেটি চ্যাটে যোগ হবে, তারপর কী বদলাতে চান লিখুন।
@@ -2853,6 +2896,34 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               </div>
             )}
 
+            {/* Fullscreen floating controls (Google AI Studio style — unobtrusive corner pill) */}
+            {isPreviewFullscreen && (
+              <div className="fixed top-3 right-3 z-[60] flex items-center gap-1 rounded-full bg-[#18191d]/90 backdrop-blur-md border border-slate-700/80 p-1 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (currentSessionId) void loadProjectFiles(currentSessionId);
+                    setPreviewKey(k => k + 1);
+                  }}
+                  className="p-1.5 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer"
+                  title="Reload Preview"
+                  aria-label="Reload Preview"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setIsPreviewFullscreen(false); }}
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-100 hover:text-white bg-slate-800/80 hover:bg-slate-700 rounded-full transition-colors cursor-pointer"
+                  title="Exit Full Screen Preview (Esc)"
+                  aria-label="Exit Full Screen Preview"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>Exit</span>
+                </button>
+              </div>
+            )}
+
             {/* Frame Body — R1 S05 H1: the mobile frame is 375px + 16px
                 border = 391px; the old `justify-center` pushed its left
                 edge off-screen at 360px with no way to scroll to it.
@@ -2861,7 +2932,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 `max-w-full` caps the frame to the container width. */}
             <div className={cn(
               "flex-1 overflow-auto flex",
-              previewDevice === 'mobile' ? "bg-slate-900/60 p-4" : "bg-white"
+              previewDevice === 'mobile' && !isPreviewFullscreen ? "bg-slate-900/60 p-4" : "bg-white"
             )}>
               {noProjectYet ? (
                 <div className="flex-1 self-stretch flex flex-col items-center justify-center text-center px-6 py-10 bg-slate-950">
@@ -2874,7 +2945,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </p>
                 </div>
               ) : isSandpackActive && activePf ? (
-                previewDevice === 'mobile' ? (
+                previewDevice === 'mobile' && !isPreviewFullscreen ? (
                   <div className="w-[375px] max-w-full m-auto h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-[#131314] shadow-2xl flex flex-col overflow-hidden relative shrink-0 pt-4">
                     <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                       <div className="w-10 h-1 bg-slate-600 rounded-full" />
@@ -2886,6 +2957,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       sessionKey={currentSessionId || 'default'}
                       refreshNonce={previewKey}
                       showCode={sandpackShowCode}
+                      fullscreen={false}
                       onRuntimeErrorChange={setSandpackRuntimeError}
                       onSendFixPrompt={(errSummary) => {
                         setActiveCoderTab('chat');
@@ -2900,7 +2972,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     entry={activePf.entry}
                     sessionKey={currentSessionId || 'default'}
                     refreshNonce={previewKey}
-                    showCode={sandpackShowCode}
+                    showCode={sandpackShowCode && !isPreviewFullscreen}
+                    fullscreen={isPreviewFullscreen}
                     onRuntimeErrorChange={setSandpackRuntimeError}
                     onSendFixPrompt={(errSummary) => {
                       setActiveCoderTab('chat');
@@ -2908,7 +2981,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     }}
                   />
                 )
-              ) : previewDevice === 'mobile' ? (
+              ) : previewDevice === 'mobile' && !isPreviewFullscreen ? (
                 <div className="w-[375px] max-w-full m-auto h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                     <div className="w-10 h-1 bg-slate-600 rounded-full" />

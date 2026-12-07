@@ -12,8 +12,9 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
-import { checkProjectImportsAndTypes, invalidateProjectCheckCache } from "./projectTypeCheck.ts";
+import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles } from "./projectTypeCheck.ts";
 import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
+import { canonicalizeToolArgs } from "./agentLoop.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
@@ -145,6 +146,13 @@ export interface ToolExecutionContext {
    * before its expensive steps, so a turn that already spent its 10
    * minutes cannot start new work that would overrun the cap. */
   turnDeadlineMs?: number;
+  /** F1 (shop repair loop): number of repeated identical compile/build
+   * type-error failures this turn, charged in executeToolWithLiveEvents
+   * and added to repairRounds in checkRepairBudget. */
+  repeatedCompileFailures?: number;
+  /** Raw user prompt threaded by the agent orchestrator for destructive
+   * tool confirmation gates (e.g. Railway MCP). */
+  userMessage?: string;
 }
 
 /** Audit #14: the exec wrappers below stamp every exec/execFile error
@@ -170,7 +178,7 @@ const execFilePromiseBase = promisify(execFile) as unknown as (
 
 function markExecTimeout(err: unknown, startedAt: number, timeoutMs: number | undefined): void {
   if (!isRecord(err)) return;
-  (err as Record<string, unknown>).timedOut =
+  err.timedOut =
     timeoutMs !== undefined && timeoutMs > 0 && Date.now() - startedAt >= timeoutMs - 25;
 }
 
@@ -490,6 +498,7 @@ const writeToFileTool: FunctionDeclaration = {
       Description: { type: Type.STRING, description: "Brief explanation of what this change did." },
       Overwrite: { type: Type.BOOLEAN, description: "Set to true to overwrite an existing file." },
       Append: { type: Type.BOOLEAN, description: "Set to true to append CodeContent to the end of TargetFile." },
+      Justification: { type: Type.STRING, description: "Optional TS config diagnostic code justification (e.g. TS18003) when editing tsconfig.json or package.json during active type-error repair." },
     },
     required: ["TargetFile", "CodeContent", "Description"],
   },
@@ -509,6 +518,7 @@ const replaceFileContentTool: FunctionDeclaration = {
       StartLine: { type: Type.INTEGER, description: "Starting line number of chunk (1-indexed)." },
       EndLine: { type: Type.INTEGER, description: "Ending line number of chunk (1-indexed)." },
       AllowMultiple: { type: Type.BOOLEAN, description: "If true, multiple occurrences will be replaced." },
+      Justification: { type: Type.STRING, description: "Optional TS config diagnostic code justification (e.g. TS18003) when editing tsconfig.json or package.json during active type-error repair." },
     },
     required: ["TargetFile", "Instruction", "Description", "TargetContent", "ReplacementContent"],
   },
@@ -523,6 +533,7 @@ const multiReplaceFileContentTool: FunctionDeclaration = {
       TargetFile: { type: Type.STRING, description: "The target file to modify." },
       Instruction: { type: Type.STRING, description: "Description of the changes being made." },
       Description: { type: Type.STRING, description: "Brief explanation of what this change did." },
+      Justification: { type: Type.STRING, description: "Optional TS config diagnostic code justification (e.g. TS18003) when editing tsconfig.json or package.json during active type-error repair." },
       ReplacementChunks: {
         type: Type.ARRAY,
         items: {
@@ -5162,27 +5173,118 @@ async function sessionHasReactSignal(tsFiles: string[]): Promise<boolean> {
   return false;
 }
 
-async function verifySandpackReactProject(
+/**
+ * F5: resolve the session project directory from a verify_live_preview
+ * targetUrl first (`/projects/<sessionId>/...`), else `execCtx.sessionId`,
+ * else `null`. Kept inside `projects/`. Exported for tests.
+ */
+export function resolvePreviewSessionDir(
   rawTarget: string,
   execCtx?: ToolExecutionContext
-): Promise<PreviewPageCheck | null> {
-  let targetPathname = rawTarget;
+): { abs: string; rel: string } | null {
+  let targetPathname = rawTarget || '';
   try {
-    if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) {
-      targetPathname = new URL(rawTarget).pathname;
+    if (targetPathname.startsWith('http://') || targetPathname.startsWith('https://')) {
+      targetPathname = new URL(targetPathname).pathname;
     }
   } catch { /* keep rawTarget */ }
 
   const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)(?:\/|$)/);
-  const sessionDirRel = dirMatch
+  const rel = dirMatch
     ? `projects/${dirMatch[1]}`
     : execCtx?.sessionId
       ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
       : null;
-  if (!sessionDirRel) return null;
+  if (!rel) return null;
 
-  const sessionDirAbs = path.resolve(process.cwd(), sessionDirRel);
-  if (!isPathInside(path.resolve(process.cwd(), 'projects'), sessionDirAbs)) return null;
+  const abs = path.resolve(process.cwd(), rel);
+  if (!isPathInside(path.resolve(process.cwd(), 'projects'), abs)) return null;
+  return { abs, rel };
+}
+
+/**
+ * F5: gate verify_live_preview on the in-process TypeScript check and
+ * stale `dist/index.html` freshness when the session holds `.ts`/`.tsx`
+ * code files. Plain-HTML / plain-JS sessions return `{ ran: false, typeErrors: [] }`.
+ * Exported for tests.
+ */
+export async function gatePreviewOnTypeCheck(
+  dir: { abs: string; rel: string } | string
+): Promise<{ ran: boolean; typeErrors: Array<{ url: string; error: string }> }> {
+  const abs = typeof dir === 'string' ? path.resolve(dir) : dir.abs;
+  const rel = typeof dir === 'string'
+    ? path.relative(process.cwd(), abs).replace(/\\/g, '/')
+    : dir.rel;
+
+  if (!(await hasTypeScriptCodeFiles(abs))) {
+    return { ran: false, typeErrors: [] };
+  }
+
+  const typeErrors: Array<{ url: string; error: string }> = [];
+  const checkRes = await checkProjectImportsAndTypes(abs);
+  for (const issue of checkRes.issues) {
+    const loc = issue.line ? `:${String(issue.line)}` : '';
+    typeErrors.push({
+      url: `/${rel}/${issue.file}${loc}`,
+      error: `[${issue.code}] ${issue.message}`,
+    });
+  }
+  if (checkRes.typeCheckError) {
+    typeErrors.push({
+      url: `/${rel}`,
+      error: `Type-check could not run (${checkRes.typeCheckError}) — TypeScript was not verified`,
+    });
+  }
+
+  // Secondary stale-build check: if dist/index.html exists, verify no source
+  // file in the session has a newer mtime than dist/index.html.
+  const distIndex = path.join(abs, 'dist', 'index.html');
+  const distStat = await fs.stat(distIndex).catch(() => null);
+  if (distStat?.isFile()) {
+    const STALE_IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
+    let newestMtime = 0;
+    let newestRel = '';
+    const walkSources = async (d: string, prefix: string, budget = { count: 0 }): Promise<void> => {
+      if (budget.count >= 500) return;
+      const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (budget.count >= 500) break;
+        if (entry.name.startsWith('.')) continue;
+        if (entry.isDirectory()) {
+          if (STALE_IGNORED_DIRS.has(entry.name)) continue;
+          await walkSources(path.join(d, entry.name), prefix ? `${prefix}/${entry.name}` : entry.name, budget);
+        } else if (entry.isFile()) {
+          const r = prefix ? `${prefix}/${entry.name}` : entry.name;
+          if (!/\.(tsx?|jsx?|css|html)$/i.test(r)) continue;
+          budget.count++;
+          const st = await fs.stat(path.join(d, entry.name)).catch(() => null);
+          if (st && st.mtimeMs > newestMtime) {
+            newestMtime = st.mtimeMs;
+            newestRel = r;
+          }
+        }
+      }
+    };
+    await walkSources(abs, '');
+    if (newestMtime > distStat.mtimeMs) {
+      typeErrors.push({
+        url: `/${rel}/dist/index.html`,
+        error: `Stale build: ${newestRel} was modified after dist/index.html was built — rebuild dist/ before previewing.`,
+      });
+    }
+  }
+
+  return { ran: true, typeErrors };
+}
+
+async function verifySandpackReactProject(
+  rawTarget: string,
+  execCtx?: ToolExecutionContext
+): Promise<PreviewPageCheck | null> {
+  const resolvedSession = resolvePreviewSessionDir(rawTarget, execCtx);
+  if (!resolvedSession) return null;
+  const sessionDirRel = resolvedSession.rel;
+  const sessionDirAbs = resolvedSession.abs;
 
   const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
   const sourceFiles: Array<{ rel: string; abs: string }> = [];
@@ -5419,6 +5521,125 @@ export interface ProjectScriptResult {
   passed?: number;
   failed?: number;
   noScript?: boolean;
+  /** F1: true when run_build/run_tests hit the same type error failure twice. */
+  repeatedFailure?: boolean;
+}
+
+// ============================================================================
+// F1: compile/repair-loop tracking & config-edit guard during type errors
+// ============================================================================
+export const REPEATED_COMPILE_FAILURE_NOTE =
+  ' Identical compile/type error failed again without fixing the reported source files — stop repeating the same check or editing config files; inspect and fix the reported TS errors in source files.';
+
+export const COMPILE_VERDICT_TTL_MS = 10 * 60 * 1000;
+
+/** Matches tsc diagnostics (`file(line,col): error TS...` or `file:line:col - error TS...`)
+ * and in-process checker diagnostics (`file:line [TS...]`). Ignores generic Vite/esbuild
+ * bundling errors and Vitest/Jest AssertionErrors. */
+export const RUN_SCRIPT_TYPE_ERROR_RE = /(?:\(\d+,\d+\):\s*error\s+TS\d+|:\d+:\d+\s*-\s*error\s+TS\d+|:\d+\s+\[TS\d+\])/;
+
+const ANSI_ESCAPE_RE = new RegExp(`[${String.fromCharCode(0x1b, 0x9b)}][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]`, 'g');
+
+export function normaliseCompileOutput(output: string): string {
+  const clean = (output || '').replace(ANSI_ESCAPE_RE, '');
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^>\s/.test(l));
+  lines.sort();
+  return lines.join('\n');
+}
+
+export function hashCompileOutput(output: string): string {
+  return crypto.createHash('sha256').update(normaliseCompileOutput(output)).digest('hex').slice(0, 16);
+}
+
+interface CompileFailureEntry {
+  hash: string;
+  seenByVerify: boolean;
+}
+const compileFailureTracking = new Map<string, CompileFailureEntry>();
+
+export function noteCompileFailure(
+  projectDir: string,
+  output: string,
+  opts?: { fromVerify?: boolean },
+): boolean {
+  const key = path.resolve(projectDir);
+  const hash = hashCompileOutput(output);
+  const prev = compileFailureTracking.get(key);
+  if (!prev || prev.hash !== hash) {
+    compileFailureTracking.set(key, { hash, seenByVerify: Boolean(opts?.fromVerify) });
+    return false;
+  }
+  if (opts?.fromVerify) {
+    if (!prev.seenByVerify) {
+      prev.seenByVerify = true;
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+export function clearCompileFailureTracking(projectDir?: string): void {
+  if (projectDir) {
+    compileFailureTracking.delete(path.resolve(projectDir));
+  } else {
+    compileFailureTracking.clear();
+  }
+}
+
+export interface CompileVerdict {
+  ok: boolean;
+  typeErrors: boolean;
+  atMs: number;
+}
+const compileVerdicts = new Map<string, CompileVerdict>();
+
+export function recordCompileVerdict(sessionId: string, verdict: CompileVerdict): void {
+  if (!sessionId) return;
+  compileVerdicts.set(sessionId, verdict);
+}
+
+export function getLastCompileVerdict(sessionId: string): CompileVerdict | null {
+  if (!sessionId) return null;
+  return compileVerdicts.get(sessionId) ?? null;
+}
+
+export function clearCompileVerdicts(sessionId?: string): void {
+  if (sessionId) {
+    compileVerdicts.delete(sessionId);
+  } else {
+    compileVerdicts.clear();
+  }
+}
+
+const GUARDED_CONFIG_BASENAMES = new Set([
+  'tsconfig.json',
+  'package.json',
+  'vite.config.ts',
+  'vite.config.js',
+  'vite.config.mjs',
+]);
+
+export function configEditRefusalForTypeErrors(
+  targetFile: string,
+  sessionId?: string,
+  justification?: string,
+): string | null {
+  if (!sessionId) return null;
+  const base = path.basename(targetFile).toLowerCase();
+  if (!GUARDED_CONFIG_BASENAMES.has(base) && !/^tsconfig\..+\.json$/i.test(base)) {
+    return null;
+  }
+  const verdict = getLastCompileVerdict(sessionId);
+  if (!verdict || verdict.ok || !verdict.typeErrors) return null;
+  if (Date.now() - verdict.atMs > COMPILE_VERDICT_TTL_MS) return null;
+  if (typeof justification === 'string' && /\bTS(?:18\d{3}|[56]\d{3})\b/i.test(justification)) {
+    return null;
+  }
+  return `Refused: editing ${base} is blocked while the session has active TypeScript errors — fix the reported source files instead (or provide a Justification naming a TS config error code like TS18003).`;
 }
 
 /** Last N lines / chars of combined script output — the tail is where
@@ -5548,7 +5769,7 @@ export function isValidPackageRange(range: string): boolean {
   // No `: / ; $ ` " ' ( )` — no URLs, `file:`, `git:`, no shell
   // metachars. Spaces are NOT forbidden: they separate comparators
   // inside one range (`>=18 <19`, `^18 || ^19`).
-  if (/[:/;$\`"'(]/.test(range)) return false;
+  if (/[:/;$`"'(]/.test(range)) return false;
   for (const alt of range.split('||')) {
     const comparators = alt.trim().split(/\s+/).filter(Boolean);
     if (comparators.length === 0) return false;
@@ -5586,7 +5807,15 @@ export function normalizePackageSpecs(input: unknown): { valid: string[]; invali
   const invalid: string[] = [];
   for (const el of elements) {
     if (typeof el !== 'string') {
-      invalid.push(typeof el === 'undefined' ? 'undefined' : JSON.stringify(el) ?? String(el));
+      let repr = 'undefined';
+      if (typeof el !== 'undefined') {
+        try {
+          repr = JSON.stringify(el) || typeof el;
+        } catch {
+          repr = typeof el;
+        }
+      }
+      invalid.push(repr);
       continue;
     }
     const trimmed = el.trim();
@@ -5613,8 +5842,8 @@ function parseVersion(v: string): ParsedVersion | null {
   const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?/.exec(v.trim());
   if (!m) return null;
   return {
-    nums: [Number(m[1]), m[2] === undefined ? 0 : Number(m[2]), m[3] === undefined ? 0 : Number(m[3])],
-    pre: m[4] ?? null,
+    nums: [Number(m[1]), !m[2] ? 0 : Number(m[2]), !m[3] ? 0 : Number(m[3])],
+    pre: m[4] || null,
   };
 }
 function cmpVersion(a: ParsedVersion, b: ParsedVersion): number {
@@ -5638,7 +5867,7 @@ function satisfiesComparatorSet(installed: string, set: string): boolean {
   for (const raw of set.trim().split(/\s+/).filter(Boolean)) {
     const m = /^(>=|<=|>|<|=|\^|~)?(.+)$/.exec(raw);
     if (!m) return false;
-    const op = m[1] ?? '';
+    const op = m[1] || '';
     const spec = m[2];
     if (/^(latest|next|beta|alpha|canary|dev|experimental)$/i.test(spec)) return false;
     if (/^(https?:|git\+|git:|file:|github:)/i.test(spec)) return false;
@@ -5647,7 +5876,7 @@ function satisfiesComparatorSet(installed: string, set: string): boolean {
     // components must match.
     const parts = spec.split('.');
     const given = parts.map((p) => (p === 'x' || p === 'X' || p === '*' ? null : Number(p)));
-    if (given.some((g) => g === null || Number.isNaN(g as number))) {
+    if (given.some((g) => g === null || Number.isNaN(g))) {
       // Wildcard form: every non-wildcard component must match.
       for (let i = 0; i < given.length; i++) {
         if (given[i] !== null && inst.nums[i] !== given[i]) return false;
@@ -5746,7 +5975,9 @@ async function packageLockMatchesPackageJson(pkgPath: string, lockPath: string):
   const lockPackages = isRecord(lock.packages) ? lock.packages : null;
   if (lockPackages) {
     const root = lockPackages[''];
-    if (!isRecord(root)) return false;
+    if (!isRecord(root)) {
+      return Object.keys(pkgDeps).length === 0 && Object.keys(lockPackages).length === 0;
+    }
     const lockDeps: Record<string, unknown> = {};
     for (const section of ['dependencies', 'devDependencies']) {
       const rec = root[section];
@@ -5948,7 +6179,7 @@ export async function missingReactScaffold(projectDir: string): Promise<string[]
     try {
       const head = (await fs.readFile(f, 'utf-8')).slice(0, 8192);
       if (/\bfrom\s+['"]react['"]/.test(head) || /require\(\s*['"]react['"]\)/.test(head) || /react\/jsx-runtime/.test(head)) {
-        return missingScaffoldFiles(projectDir);
+        return await missingScaffoldFiles(projectDir);
       }
     } catch {
       /* unreadable file — ignore it */
@@ -5978,6 +6209,95 @@ async function missingScaffoldFiles(projectDir: string): Promise<string[]> {
 export function reactScaffoldGateMessage(action: 'build' | 'test' | 'install' | 'compile' | 'lint'): string {
   const again = action === 'compile' ? 'compile again.' : action === 'lint' ? 'lint again.' : 'try again.';
   return `Cannot ${action} — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and ${again}`;
+}
+
+export type EnsureDepsInstalledResult =
+  | { success: true; skipped?: boolean; message: string }
+  | { success: false; message: string; output?: string };
+
+/**
+ * F2 (run_build / run_tests auto-install): install declared npm dependencies in
+ * `projectDir` when missing, M6-skipping when `package-lock.json` matches
+ * `package.json` and all declared dependencies are already present on disk.
+ * Always passes `--ignore-scripts --prefix <projectDir>` (same security posture
+ * as `install_applet_dependencies`). Exported for tests.
+ */
+export async function ensureDepsInstalled(
+  projectDir: string,
+  sessionId?: string,
+): Promise<EnsureDepsInstalledResult> {
+  const pkgPath = path.join(projectDir, 'package.json');
+  const lockPath = path.join(projectDir, 'package-lock.json');
+
+  let declaredNames: string[] = [];
+  try {
+    const pkgForDeps: unknown = JSON.parse(await fs.readFile(pkgPath, 'utf-8')) as unknown;
+    if (isRecord(pkgForDeps)) {
+      for (const section of ['dependencies', 'devDependencies']) {
+        const rec = pkgForDeps[section];
+        if (isRecord(rec)) declaredNames.push(...Object.keys(rec));
+      }
+    }
+  } catch {
+    declaredNames = [];
+  }
+
+  const nodeModulesPresent = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+  const allDeclaredPresent = declaredNames.length === 0
+    ? true
+    : nodeModulesPresent && (await Promise.all(
+      declaredNames.map((n) =>
+        fs.stat(path.join(projectDir, 'node_modules', ...n.split('/'))).then((s) => s.isDirectory()).catch(() => false),
+      ),
+    )).every(Boolean);
+
+  if (allDeclaredPresent && (await packageLockMatchesPackageJson(pkgPath, lockPath))) {
+    return {
+      success: true,
+      skipped: true,
+      message: `Dependencies already installed in ${projectDir} (package-lock.json matches package.json) — skipping npm install.`,
+    };
+  }
+
+  await ensureScaffoldForInstall(projectDir, sessionId ?? 'session');
+
+  const verifyDepsInstall = async (): Promise<string | null> => {
+    const declaredAfter = [...(await readDeclaredPackageNames(projectDir, ['dependencies', 'devDependencies']))];
+    const depsChecks = await verifyInstalledPackages(projectDir, declaredAfter);
+    const depsMissing = depsChecks.filter((c) => !c.present);
+    return depsMissing.length > 0
+      ? `npm install reported success but ${depsMissing.map((m) => m.name).join(', ')} is not present in ${projectDir}/node_modules.`
+      : null;
+  };
+
+  try {
+    await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', projectDir], { cwd: projectDir, timeout: 120000 });
+    const depsError = await verifyDepsInstall();
+    if (depsError) return { success: false, message: depsError };
+    invalidateProjectCheckCache(projectDir);
+    invalidateTscRunCache(projectDir);
+    return { success: true, message: `Installed package.json dependencies in ${projectDir}.` };
+  } catch (firstErr: unknown) {
+    const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
+    const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
+    const firstOutput = `${firstStdout}\n${firstStderr}\n${firstMessage}`;
+    if (!/ERESOLVE|Could not resolve dependency|peer dep/i.test(firstOutput)) {
+      return { success: false, message: `npm install failed: ${firstMessage}`, output: firstStderr || firstStdout || firstMessage };
+    }
+    try {
+      await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', projectDir], { cwd: projectDir, timeout: 120000 });
+      const depsError = await verifyDepsInstall();
+      if (depsError) return { success: false, message: depsError };
+      invalidateProjectCheckCache(projectDir);
+      invalidateTscRunCache(projectDir);
+      return { success: true, message: `Installed dependencies with --legacy-peer-deps in ${projectDir}.` };
+    } catch (legacyErr: unknown) {
+      const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+      const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : '';
+      return { success: false, message: `npm install failed: ${message}`, output: stderr || message };
+    }
+  }
 }
 
 /** Run the session project's test/build script. Exported for tests and
@@ -6013,22 +6333,33 @@ export async function runProjectScript(
     }
     return { success: false, message: `Cannot run ${kind} — package.json could not be read: ${err instanceof Error ? err.message : String(err)}`, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
   }
-  const runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+  let runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+  if ('noScript' in runner) {
+    return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
+  }
+  const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+  let autoInstalled = false;
+  if (!hasLocalNodeModules || 'noRunner' in runner) {
+    const inst = await ensureDepsInstalled(projectDir, execCtx?.sessionId);
+    if (!inst.success) {
+      return {
+        success: false,
+        message: `Cannot run ${kind} — automatic install failed: ${inst.message}`,
+        output: tailProjectScriptOutput(inst.output ?? ''),
+        exitCode: -1,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    if (!inst.skipped) autoInstalled = true;
+    if ('noRunner' in runner) {
+      runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+    }
+  }
   if ('noScript' in runner) {
     return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
   }
   if ('noRunner' in runner) {
     return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
-  }
-  const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
-  if (!hasLocalNodeModules) {
-    return {
-      success: false,
-      message: `Cannot run ${kind} — this session project has no node_modules. Run install_applet_dependencies first to install the project's dependencies, then re-run run_${kind === 'test' ? 'tests' : 'build'}.`,
-      output: '',
-      exitCode: -1,
-      durationMs: Date.now() - startedAt,
-    };
   }
   const timeoutMs = opts?.timeoutMs ?? (kind === 'test' ? RUN_TESTS_TIMEOUT_MS : RUN_BUILD_TIMEOUT_MS);
   const commandLabel = `${runner.command} ${runner.argv.join(' ')}`.trim();
@@ -6065,14 +6396,33 @@ export async function runProjectScript(
     ? ` (${counts.passed !== undefined ? `${String(counts.passed)} passed` : ''}${counts.passed !== undefined && counts.failed !== undefined ? ', ' : ''}${counts.failed !== undefined ? `${String(counts.failed)} failed` : ''})`
     : '';
   const timeoutNote = timedOut ? ` — timed out after ${String(timeoutMs)}ms` : '';
+  const autoInstallNote = autoInstalled ? ' (dependencies auto-installed)' : '';
+
+  let repeatedFailure = false;
+  if (success) {
+    if (kind === 'build') {
+      clearCompileFailureTracking(projectDir);
+      if (execCtx?.sessionId) {
+        recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+      }
+    }
+  } else if (!timedOut && RUN_SCRIPT_TYPE_ERROR_RE.test(combined)) {
+    if (execCtx?.sessionId) {
+      recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: true, atMs: Date.now() });
+    }
+    repeatedFailure = noteCompileFailure(projectDir, combined, { fromVerify: true });
+  }
+  const repeatNote = repeatedFailure ? REPEATED_COMPILE_FAILURE_NOTE : '';
+
   return {
     success,
-    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}`,
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${autoInstallNote}${timeoutNote}${repeatNote}`,
     output: tailProjectScriptOutput(combined.trim()),
     exitCode,
     durationMs,
     command: commandLabel,
     ...counts,
+    ...(repeatedFailure ? { repeatedFailure: true } : {}),
   };
 }
 
@@ -6082,9 +6432,10 @@ export async function executeServerTool(
   onAction?: (action: string) => void,
   execCtx?: ToolExecutionContext
 ): Promise<unknown> {
-  // Tool args arrive from the model as untyped JSON — narrow once here;
-  // every use below reads a typed field off `toolArgs`.
-  const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
+  // Tool args arrive from the model as untyped JSON — canonicalize aliases
+  // & string booleans once here; every case below reads `toolArgs`.
+  const canonArgs = canonicalizeToolArgs(name, args);
+  const toolArgs: Record<string, unknown> = isRecord(canonArgs) ? canonArgs : {};
   if (onAction) {
     const packageNames = strArrayField(toolArgs, 'PackageNames') ?? [strField(toolArgs, 'packageName')].filter((s): s is string => typeof s === 'string');
     const actionMap: Record<string, string> = {
@@ -6219,8 +6570,9 @@ export async function executeServerTool(
       case 'fileWrite': {
         const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
         const code = toolArgs.CodeContent !== undefined ? toolArgs.CodeContent : toolArgs.content;
-        if (!rawTarget) return { error: "TargetFile is required" };
-        if (typeof code !== 'string') return { error: "CodeContent string is required" };
+        const receivedKeys = Object.keys(toolArgs).join(', ') || '(none)';
+        if (!rawTarget) return { error: `TargetFile is required (received args: ${receivedKeys})` };
+        if (typeof code !== 'string') return { error: `CodeContent string is required (received args: ${receivedKeys})` };
 
         const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -6254,6 +6606,8 @@ export async function executeServerTool(
         // project (same rule as the HTTP file-write route; a genuinely new
         // session id is first-use-claimed for the caller here).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
+        const writeConfigRefusal = configEditRefusalForTypeErrors(relative, execCtx?.sessionId, strField(toolArgs, 'Justification') ?? strField(toolArgs, 'justification'));
+        if (writeConfigRefusal) return { error: writeConfigRefusal };
 
         // H43 (round-2): the Overwrite flag was declared in the schema but
         // ignored — every write silently replaced the file. Refuse when the
@@ -6315,7 +6669,8 @@ export async function executeServerTool(
         const replacementText = strField(toolArgs, 'ReplacementContent') ?? strField(toolArgs, 'newText');
 
         if (!rawTarget || targetText === undefined || replacementText === undefined) {
-          return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
+          const receivedKeys = Object.keys(toolArgs).join(', ') || '(none)';
+          return { error: `Missing required arguments: TargetFile, TargetContent, and ReplacementContent (received args: ${receivedKeys})` };
         }
 
         // Qwen Code edit rule (also the Aider rule in aiderEditFormat.ts):
@@ -6358,6 +6713,8 @@ export async function executeServerTool(
         if (modelRepoSourceWriteDenied(relative, execCtx) || modelRepoSourceWriteDenied(requested, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
         // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
+        const replaceConfigRefusal = configEditRefusalForTypeErrors(relative, execCtx?.sessionId, strField(toolArgs, 'Justification') ?? strField(toolArgs, 'justification'));
+        if (replaceConfigRefusal) return { error: replaceConfigRefusal };
 
         let content = await fs.readFile(abs, 'utf-8');
         // H44 (round-2): StartLine/EndLine were declared in the schema but
@@ -6444,7 +6801,8 @@ export async function executeServerTool(
         const rawTarget = strField(toolArgs, 'TargetFile');
         const chunks: unknown = toolArgs.ReplacementChunks || [];
         if (!rawTarget || !Array.isArray(chunks)) {
-          return { error: "TargetFile and ReplacementChunks array are required" };
+          const receivedKeys = Object.keys(toolArgs).join(', ') || '(none)';
+          return { error: `Missing required arguments: TargetFile and ReplacementChunks array are required (received args: ${receivedKeys})` };
         }
 
         // R1 H3: same session re-root as replace_file_content above.
@@ -6472,6 +6830,8 @@ export async function executeServerTool(
         if (modelRepoSourceWriteDenied(relative, execCtx) || modelRepoSourceWriteDenied(requested, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
         // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
+        const multiConfigRefusal = configEditRefusalForTypeErrors(relative, execCtx?.sessionId, strField(toolArgs, 'Justification') ?? strField(toolArgs, 'justification'));
+        if (multiConfigRefusal) return { error: multiConfigRefusal };
 
         let content = await fs.readFile(abs, 'utf-8');
         for (let i = 0; i < chunks.length; i++) {
@@ -7104,7 +7464,7 @@ export async function executeServerTool(
               stringPackages = [...rechecked.valid];
               derivedInstall = true;
             } else {
-              const bad = rechecked.invalid[0] ?? invalidSpecs[0] ?? derived[0];
+              const bad = rechecked.invalid[0] || invalidSpecs[0] || derived[0] || '';
               return { error: `Invalid package name '${bad}'. Send one package per PackageNames element, e.g. PackageNames: ['react-router-dom@6.22.3', 'lucide-react@^0.344.0'] — never two package names in one string.` };
             }
           } else if (invalidSpecs.length > 0) {
@@ -7388,7 +7748,11 @@ export async function executeServerTool(
         const projectDir = owned.dir;
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
-        if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        if (tsFiles.length === 0) {
+          clearCompileFailureTracking(projectDir);
+          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+          return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        }
         // BVF §1 step 4: hard gate at the entry, before either checker
         // branch — a React session with no package.json cannot compile
         // meaningfully. Same canonical message as the §3 step-2 fail-fast
@@ -7435,6 +7799,11 @@ export async function executeServerTool(
             const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
             const unlisted = checkRes.unlistedDependencies ?? [];
             const shown = checkRes.issues.slice(0, 5).map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('; ');
+            const hasTypeErrors = checkRes.issues.some((i) => /^TS\d+/.test(i.code) || i.category === 'type-error');
+            if (execCtx?.sessionId) {
+              recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
+            }
+            const repeated = noteCompileFailure(projectDir, output);
             // 2026-12-06: the generic message hid WHICH import/file
             // failed, so the model retried the install with the wrong (or
             // no) package names. Name the failures in the message itself
@@ -7444,11 +7813,17 @@ export async function executeServerTool(
             const installHint = unlisted.length > 0
               ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then compile again.`
               : '';
+            const repeatNote = repeated ? REPEATED_COMPILE_FAILURE_NOTE : '';
             return {
               success: false,
-              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}`,
+              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}${repeatNote}`,
               output,
+              ...(repeated ? { repeatedFailure: true } : {}),
             };
+          }
+          clearCompileFailureTracking(projectDir);
+          if (execCtx?.sessionId) {
+            recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
           }
           // L8: zero files checked is "nothing to check", not a clean
           // verification of zero files.
@@ -7472,13 +7847,26 @@ export async function executeServerTool(
         const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
         const cachedTsc = tscRunCache.get(projectDir);
         if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
-          return cachedTsc.success
-            ? { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output }
-            : { success: false, message: 'Build failed with TypeScript/compilation errors', output: cachedTsc.output };
+          if (cachedTsc.success) {
+            clearCompileFailureTracking(projectDir);
+            if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+            return { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output };
+          }
+          const hasTypeErrors = RUN_SCRIPT_TYPE_ERROR_RE.test(cachedTsc.output) || /error\s+TS\d+/i.test(cachedTsc.output);
+          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
+          const repeated = noteCompileFailure(projectDir, cachedTsc.output);
+          return {
+            success: false,
+            message: `Build failed with TypeScript/compilation errors${repeated ? REPEATED_COMPILE_FAILURE_NOTE : ''}`,
+            output: cachedTsc.output,
+            ...(repeated ? { repeatedFailure: true } : {}),
+          };
         }
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
           setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
+          clearCompileFailureTracking(projectDir);
+          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
         } catch (compErr: unknown) {
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
@@ -7499,10 +7887,14 @@ export async function executeServerTool(
             };
           }
           setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
+          const hasTypeErrors = RUN_SCRIPT_TYPE_ERROR_RE.test(output) || /error\s+TS\d+/i.test(output);
+          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
+          const repeated = noteCompileFailure(projectDir, output);
           return {
             success: false,
-            message: "Build failed with TypeScript/compilation errors",
+            message: `Build failed with TypeScript/compilation errors${repeated ? REPEATED_COMPILE_FAILURE_NOTE : ''}`,
             output,
+            ...(repeated ? { repeatedFailure: true } : {}),
           };
         }
       }
@@ -7656,7 +8048,6 @@ export async function executeServerTool(
       }
 
       case 'delete_file': {
-        const toolArgs = args as Record<string, unknown>;
         const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || (typeof toolArgs.filePath === 'string' && toolArgs.filePath) || '';
         // R4 N1: a bare delete re-roots into the session like the bare
         // writes do (R3 N2) — the old call unlinked the repo-root file
@@ -7681,7 +8072,6 @@ export async function executeServerTool(
       }
 
       case 'delete_dir': {
-        const toolArgs = args as Record<string, unknown>;
         const rawTarget = typeof toolArgs.DirectoryPath === 'string' ? toolArgs.DirectoryPath : '';
         const { abs, relative, isSecret } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -7723,7 +8113,6 @@ export async function executeServerTool(
       }
 
       case 'move': {
-        const toolArgs = args as Record<string, unknown>;
         const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || (typeof toolArgs.sourcePath === 'string' && toolArgs.sourcePath) || '';
         const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || (typeof toolArgs.destinationPath === 'string' && toolArgs.destinationPath) || '';
         // Secret guard (bug-hunt HIGH, fixed 2026-12-02): move used to
@@ -7970,7 +8359,6 @@ export async function executeServerTool(
       }
 
       case 'verify_live_preview': {
-        const toolArgs = args as Record<string, unknown>;
         const port = Number(process.env.PORT) || 3000;
         const defaultPath = execCtx?.sessionId
           ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
@@ -7998,6 +8386,14 @@ export async function executeServerTool(
             return { ...reactCheck, pages: [] };
           }
           const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
+          // F5: gate preview on the in-process TypeScript check + stale dist check
+          // so broken TS or stale dist/ never passes preview_live_verify.
+          const previewSessionDir = resolvePreviewSessionDir(rawTarget, execCtx);
+          const typeGate = previewSessionDir ? await gatePreviewOnTypeCheck(previewSessionDir) : null;
+          if (typeGate && typeGate.typeErrors.length > 0) {
+            main.jsSyntaxErrors.push(...typeGate.typeErrors);
+            main.ok = false;
+          }
           // R3 F-02: a local-JS syntax error now fails main.ok in EVERY
           // mode (checkPreviewPage), so single-page builds no longer
           // pass with a broken external .js. SEO + performance only

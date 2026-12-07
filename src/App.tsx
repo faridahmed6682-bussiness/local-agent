@@ -37,7 +37,9 @@ import {
   LayoutDashboard,
   Volume2,
   Phone,
-  ChevronRight
+  ChevronRight,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { chatWithAI, fetchTurnStatus, attachToRunningTurn, KeyMetadata, type TurnStreamCallbacks } from './lib/gemini';
@@ -311,6 +313,22 @@ export default function App() {
   const [actionSteps, setActionSteps] = useState<ActionStep[]>([]);
   const [modifiedFiles, setModifiedFiles] = useState<string[]>([]);
   const [showCodePreview, setShowCodePreview] = useState(false);
+  const [isSplitPreviewFullscreen, setIsSplitPreviewFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!showCodePreview && isSplitPreviewFullscreen) {
+      setIsSplitPreviewFullscreen(false);
+    }
+  }, [showCodePreview, isSplitPreviewFullscreen]);
+
+  useEffect(() => {
+    if (!isSplitPreviewFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsSplitPreviewFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => { window.removeEventListener('keydown', onKeyDown); };
+  }, [isSplitPreviewFullscreen]);
   const [showToolsModal, setShowToolsModal] = useState(false);
   const [showGitHubModal, setShowGitHubModal] = useState(false);
   const [showFirebaseModal, setShowFirebaseModal] = useState(false);
@@ -3078,10 +3096,16 @@ export default function App() {
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-            className="w-full sm:w-1/2 max-sm:absolute max-sm:inset-y-0 max-sm:right-0 border-l border-slate-800 bg-slate-950 flex flex-col z-20 shadow-2xl"
+            className={cn(
+              "bg-slate-950 flex flex-col shadow-2xl",
+              isSplitPreviewFullscreen
+                ? "fixed inset-0 z-50 w-full h-full"
+                : "w-full sm:w-1/2 max-sm:absolute max-sm:inset-y-0 max-sm:right-0 border-l border-slate-800 z-20"
+            )}
           >
             {/* Live Preview Header — R1 S05 L4: scrolls horizontally on
                 narrow screens instead of clipping its controls. */}
+            {!isSplitPreviewFullscreen && (
             <div className="h-16 border-b border-slate-800 flex items-center justify-between px-4 sm:px-6 bg-slate-900/80 backdrop-blur-md flex-shrink-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               <div className="flex items-center gap-2.5 overflow-hidden mr-2">
                 <Globe className="w-4 h-4 text-indigo-400 flex-shrink-0" />
@@ -3248,6 +3272,19 @@ export default function App() {
                   <ExternalLink className="w-4 h-4" />
                 </button>
 
+                {/* Full Screen Preview Button */}
+                <button
+                  onClick={() => {
+                    setPreviewTab('canvas');
+                    setIsSplitPreviewFullscreen(true);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
+                  title="Full Screen Preview"
+                  aria-label="Full Screen Preview"
+                >
+                  <Maximize2 className="w-4 h-4" />
+                </button>
+
                 {/* Close Preview */}
                 <button 
                   onClick={() => { setShowCodePreview(false); }} 
@@ -3259,15 +3296,44 @@ export default function App() {
                 </button>
               </div>
             </div>
+            )}
+
+            {isSplitPreviewFullscreen && (
+              <div className="fixed top-3 right-3 z-[60] flex items-center gap-1 rounded-full bg-[#18191d]/90 backdrop-blur-md border border-slate-700/80 p-1 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => { setPreviewKey(k => k + 1); }}
+                  className="p-1.5 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer"
+                  title="Reload Preview"
+                  aria-label="Reload Preview"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setIsSplitPreviewFullscreen(false); }}
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-100 hover:text-white bg-slate-800/80 hover:bg-slate-700 rounded-full transition-colors cursor-pointer"
+                  title="Exit Full Screen Preview (Esc)"
+                  aria-label="Exit Full Screen Preview"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>Exit</span>
+                </button>
+              </div>
+            )}
 
             {/* Preview Frame Body — R1 S05 H1: same safe-centring fix as
                 CoderView (m-auto + max-w-full caps the 391px frame to the
                 container instead of clipping its left edge at 360px). */}
             <div className={cn(
               "flex-1 overflow-auto flex transition-all",
-              previewTab === 'code' ? "bg-[#0d1117] p-4" : previewDevice === 'mobile' ? "bg-slate-900/60 p-6" : "bg-white"
+              previewTab === 'code' && !isSplitPreviewFullscreen
+                ? "bg-[#0d1117] p-4"
+                : previewDevice === 'mobile' && !isSplitPreviewFullscreen
+                  ? "bg-slate-900/60 p-6"
+                  : "bg-white"
             )}>
-              {previewTab === 'code' ? (
+              {previewTab === 'code' && !isSplitPreviewFullscreen ? (
                 <div className="w-full h-full bg-[#0b0f19] border border-slate-800/80 rounded-2xl p-4 font-mono text-xs overflow-auto select-text shadow-inner flex flex-col">
                   <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-800 flex-shrink-0">
                     <div className="flex items-center gap-2">
@@ -3291,7 +3357,7 @@ export default function App() {
                     {currentSessionHtml || "<!-- এখনো কোনো ওয়েবসাইট বা PWA কোড জেনারেট হয়নি -->"}
                   </pre>
                 </div>
-              ) : previewDevice === 'mobile' ? (
+              ) : previewDevice === 'mobile' && !isSplitPreviewFullscreen ? (
                 <div className="w-[375px] max-w-full m-auto h-[720px] rounded-[38px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
                   {/* Phone Speaker Notch */}
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-5 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
