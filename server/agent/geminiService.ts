@@ -3020,6 +3020,11 @@ export async function runOmoCoordinate(
   // timeout is reported honestly — never as "ISSUES FOUND".
   const baselineDir = await resolveBaselineProjectDir(execCtx?.sessionId);
   const baseline = await runReviewerBaselineTsc(baselineDir);
+  const planMentionsTs = /\.(?:ts|tsx)\b|\breact\b|\btypescript\b/i.test(`${task}\n${planText ?? ''}`);
+  const hasExistingWebFiles = baselineDir
+    ? await fs.readdir(baselineDir).then((entries) => entries.some((e) => /\.(?:html?|css|js|jsx|mjs)$/i.test(e))).catch(() => false)
+    : false;
+  const isNewTsProjectPreEdit = baseline.status === 'skipped' && planMentionsTs && !hasExistingWebFiles;
   const hasLocalNodeModules = baselineDir ? await fs
     .stat(path.join(baselineDir, 'node_modules'))
     .then((s) => s.isDirectory())
@@ -3027,12 +3032,21 @@ export async function runOmoCoordinate(
   const verifyToolsList = hasLocalNodeModules
     ? 'compile_applet + lint_applet + run_build + run_tests'
     : 'compile_applet + lint_applet (this Sandpack/browser project has no local node_modules, so do NOT call run_build, run_tests, or run_command npm run build)';
-  const reviewerOutput = `${baseline.output} Post-edit verification will re-run ${verifyToolsList} before final report.`;
+  const revLabel = isNewTsProjectPreEdit
+    ? 'Reviewer pre-edit baseline skipped — new React/TS project (files not written yet)'
+    : baseline.label;
+  const revDetail = isNewTsProjectPreEdit
+    ? 'Session folder has no files yet before coders run; post-edit check will verify all new .ts/.tsx files.'
+    : baseline.detail;
+  const revBaseOutput = isNewTsProjectPreEdit
+    ? 'Pre-edit baseline skipped — this is a new React/TypeScript project with no files on disk yet before parallel coders write them.'
+    : baseline.output;
+  const reviewerOutput = `${revBaseOutput} Post-edit verification will re-run ${verifyToolsList} before final report.`;
   execCtx?.onAgentStep?.({
     id: revStepId,
     kind: 'qc',
-    label: baseline.label,
-    detail: baseline.detail.slice(0, 220),
+    label: revLabel,
+    detail: revDetail.slice(0, 220),
     output: reviewerOutput.slice(0, 1000),
     status: 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - revStart) / 1000).toFixed(1))),

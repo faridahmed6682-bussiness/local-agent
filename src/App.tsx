@@ -1100,7 +1100,14 @@ export default function App() {
   const normalizeSettledSteps = (steps: ActionStep[] | undefined, succeeded: boolean): ActionStep[] =>
     (steps ?? []).map((s) =>
       s.status === 'running'
-        ? { ...s, status: succeeded ? 'done' : 'error', isError: !succeeded }
+        ? {
+            ...s,
+            status: succeeded ? 'done' : 'error',
+            isError: !succeeded,
+            ...(!succeeded && !s.output && !s.details
+              ? { output: 'Turn ended or timed out before this step completed.' }
+              : {}),
+          }
         : s,
     );
 
