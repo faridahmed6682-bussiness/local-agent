@@ -367,6 +367,9 @@ export interface ChatOnceOptions {
    * call is retried once without it before moving to the next model.
    */
   reasoningEffort?: PlanningEffort;
+  /** Optional per-attempt timeout bound (ms) forwarded to the embedded router
+   * when fallback keys or models remain in the chain. */
+  perAttemptTimeoutMs?: number;
 }
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
@@ -431,6 +434,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         ownerKey: opts.ownerKey,
         googleSub: opts.googleSub ?? undefined,
         signal,
+        ...(opts.perAttemptTimeoutMs ? { perAttemptTimeoutMs: opts.perAttemptTimeoutMs } : {}),
       }));
     } finally {
       clearTimeout(timer);

@@ -328,17 +328,19 @@ function parsePartFileList(raw: string, sessionId?: string): string[] {
  * covered without ballooning one part (H13): files are dealt contiguously
  * (mention/cohesion order preserved) instead of folding extras into the
  * last part. */
-function balanceParts(parts: BuildPart[], count: number): BuildPart[] {
-  if (parts.length <= count) return parts;
+function balanceParts(parts: BuildPart[], count: number, forceRebalance = false): BuildPart[] {
+  if (!forceRebalance && parts.length <= count) return parts;
   const allFiles = parts.flatMap((p) => p.files);
-  // Deal the files so ALL `count` parts stay non-empty (a ceil-sized
+  const targetCount = Math.min(count, allFiles.length);
+  if (targetCount <= 0) return parts;
+  // Deal the files so ALL `targetCount` parts stay non-empty (a ceil-sized
   // chunk would collapse 6 files into 3 parts of 2, breaking the cap
   // the proofs assert): first `rem` parts take base + 1, the rest base.
-  const base = Math.floor(allFiles.length / count);
-  const rem = allFiles.length % count;
+  const base = Math.floor(allFiles.length / targetCount);
+  const rem = allFiles.length % targetCount;
   const kept: BuildPart[] = [];
   let at = 0;
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < targetCount; i++) {
     const size = base + (i < rem ? 1 : 0);
     const files = allFiles.slice(at, at + size);
     at += size;
@@ -724,6 +726,8 @@ export type CoderFn = (opts: {
   googleSub?: string | null;
   maxTokens: number;
   timeoutMs: number;
+  signal?: AbortSignal;
+  perAttemptTimeoutMs?: number;
 }) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
   /**
    * Pool id / provider of the key the coder ACTUALLY used — the
@@ -756,6 +760,8 @@ const defaultCoderFn: CoderFn = (opts) =>
     googleSub: opts.googleSub,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+    perAttemptTimeoutMs: opts.perAttemptTimeoutMs ?? Math.min(45_000, Math.max(15_000, Math.floor(opts.timeoutMs / 2))),
   });
 
 export const CODER_SYSTEM = [
@@ -1497,115 +1503,14 @@ export async function runParallelCoders(opts: {
     // either way. Log RSS/heap once before spawning and once per coder
     // spawn, so the next heavy turn's peak is visible in the log.
     logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders: ${parts.map((p) => p.title).join(' | ')}`);
-    // Launch ALL workers together — this is the parallelism (not serial rounds).
-    const settled = await Promise.allSettled(
-      parts.map(async (part, i) => {
-        logMemoryUsage(`parallel-build session=${opts.sessionId} coder ${String(i + 1)}/${String(n)} spawn part=${part.title}`);
-        const s = Date.now();
-        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
-        const { text, model, usage, keyId, provider } = await coderFn({
-          system: CODER_SYSTEM,
-          user: userPrompt,
-          // Coders WRITE code, so they run on the CODING chain (Hydrogen
-          // first — user decision 2026-12-02; tool calling stays cheap).
-          // The cheap chain is only the retry fallback (see below).
-          chain: codingChain(),
-          pinKeyId: keys[i].id,
-          // Key-pin follow-up (2026-12-01): pin by the leased key's
-          // fingerprint as well as its pool id — the id is positional
-          // for env keys, so only the fingerprint proves the leased key
-          // is the key actually used by the call. The router tries the
-          // fingerprinted key first, then rotates on 429 as before.
-          pinKeyFingerprint: keyFingerprint(keys[i].key),
-          leaseHolder,
-          ownerKey: runOwnerKey,
-          googleSub: runGoogleSub,
-          // H13: the cap scales with part size — a flat 8000 truncated
-          // any part over ~2 files deterministically.
-          maxTokens: parallelCoderMaxTokensForPart(part.files.length),
-          timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
-        });
-        return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
-      }),
-    );
 
-    // Per-agent usage: record each coder's tokens on the turn ledger (the
-    // old code destructured only {text, model} and dropped usage entirely).
-    // Provider-reported when present; otherwise a character-count estimate
-    // labelled as such. A rejected call reports nothing — never invented.
-    const ledger = opts.usageLedger;
-    if (ledger) {
-      settled.forEach((s, i) => {
-        if (s.status !== 'fulfilled') return;
-        const v = s.value;
-        const u = v.usage;
-        addLlmStep(ledger, {
-          kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
-          promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
-          completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
-          // Slice 1: provider-reported cached input tokens, when the
-          // provider reported them (never estimated).
-          cachedTokens: u?.cached_tokens,
-          estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
-          // Phase 7: the pool key id pinned for this coder — the ledger
-          // shows which key each coder's tokens were spent on. A coder
-          // that reports the key it actually used (Antigravity) wins
-          // over the assigned key.
-          keyName: v.keyId ?? keys[i].id,
-          ...(keys[i].group ? { groupName: keys[i].group } : {}),
-        });
-      });
-    }
-
-    // Stop: never write files after the user stopped the turn (same
-    // round-boundary semantics as the main loops — in-flight calls finish,
-    // but their output is discarded, never merged).
-    if (opts.isCancelled?.()) {
-      // M16: the launch steps above were emitted `running` — close each
-      // one as cancelled so the UI stops spinning on work that was
-      // discarded (the result itself records status 'skipped').
-      parts.forEach((part, i) => {
-        emitCoderStep(
-          i,
-          `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
-          'error',
-          withGroup(`Cancelled before merge — coder output discarded.\n${renderCompletionOutput(i, 1)}`, keys[i]?.group),
-          Math.max(0.1, (Date.now() - startedAt) / 1000),
-        );
-      });
-      return {
-        ...empty,
-        cancelled: true,
-        skippedFiles: parts.flatMap((p) => p.files),
-        endedAt: Date.now(),
-        parts: parts.map((part, i) => {
-          const item = settled[i];
-          return {
-            title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
-            ...(keys[i].group ? { groupName: keys[i].group } : {}),
-            model: item.status === 'fulfilled' ? item.value.model : 'unknown',
-            status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
-            promptTokens: 0, completionTokens: 0, estimated: false,
-          };
-        }),
-      };
-    }
-
-    // Deterministic merge, part order, each file exactly once.
-    // (writtenSet/failedSet live above, with the Show-details renderers.)
+    // Snapshot previous index.html and prepare merge helpers BEFORE Pass 1 so
+    // disjoint coders can merge and update UI immediately as each finishes.
     const writtenFiles: string[] = [];
-    const partResults: ParallelCoderPartResult[] = [];
+    const partResults: ParallelCoderPartResult[] = new Array(n);
     let previewUrl: string | undefined;
     let deployedHtml: string | undefined;
-    // The index page's own content, as written (kept from the merge, not
-    // re-read from disk).
     let indexContent: string | undefined;
-    // L1: snapshot the PREVIOUS session index.html BEFORE any part writes.
-    // Each .html part now lands in its own file (deployHtmlFile takes a
-    // filename), so no part overwrites the index — the snapshot is only a
-    // fallback for when no part writes index.html at all, so the preview
-    // still shows the entry point. The snapshot is re-deployed below in
-    // that case (best-effort; files on disk stay correct).
     let previousIndexContent: string | undefined;
     try {
       const prevPath = opts.sessionId
@@ -1615,40 +1520,45 @@ export async function runParallelCoders(opts: {
     } catch { /* no previous index — nothing to restore */ }
 
     const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-
-    // Session-target mapping (2026-12-02 live failure, dashboard build):
-    // coder files are website files for THIS session, so they belong under
-    // projects/<sessionId>/ — the only place the preview/verify read, and
-    // the only place a paired turn may write (S18 modelRepoSourceWriteDenied
-    // refuses bare src/... writes for non-legacy pairings, and bare src/...
-    // otherwise pollutes the repo root). Files already under projects/ are
-    // left as-is. Session id sanitized like the L1 snapshot above.
-    // (Single rule: exported sessionFileTarget, also used by the main
-    // agent's fallback nudges in apiOrchestrator.ts.)
     const sessionTargetFile = (f: string): string => sessionFileTarget(f, opts.sessionId);
-    // M33: the session's own entry point — only THIS exact target sets
-    // indexContent (the old /(^|\/)index\.html$/ suffix also matched
-    // src/index.html and projects/docs/index.html, and the preview
-    // redeploy then wrote that content as the session's index.html).
     const safeSession = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const sessionIndexTarget = safeSession ? `projects/${safeSession}/index.html` : 'projects/index.html';
 
-    // Merge one coder's output into the workspace. A file already written
-    // by an earlier attempt is skipped — write_to_file refuses an existing
-    // file without Overwrite, and a file written once must not be
-    // re-written. Returns whether at least one NEW file was written plus
-    // the first concrete merge error (write denial / read failure) so the
-    // caller can report the real cause instead of the parser diagnosis.
-    // `filesOverride` (H13 truncated retry) merges only the listed files.
+    // Run-scoped cancellation/deadline signal + periodic elapsed-time progress
+    // ticks on still-running steps so long builds never look frozen.
+    const runAbort = new AbortController();
+    const activeCoders = new Set<number>(parts.map((_, i) => i));
+    const checkRunAborted = (): void => {
+      if (runAbort.signal.aborted) return;
+      if (opts.isCancelled?.()) {
+        runAbort.abort(new DOMException('Cancelled by user', 'AbortError'));
+        return;
+      }
+      if (opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs) {
+        runAbort.abort(new DOMException('Turn deadline reached', 'AbortError'));
+      }
+    };
+    checkRunAborted();
+    const cancelWatchTimer = setInterval(checkRunAborted, 500);
+    cancelWatchTimer.unref?.();
+    const heartbeatTimer = setInterval(() => {
+      if (activeCoders.size === 0 || opts.isCancelled?.()) return;
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      for (const idx of activeCoders) {
+        emitCoderStep(
+          idx,
+          coderLaunchLabel(idx),
+          'running',
+          withGroup(`${renderFileSummary(idx)} (${String(elapsedSec)}s elapsed)`, keys[idx]?.group),
+        );
+      }
+    }, 15_000);
+    heartbeatTimer.unref?.();
+
     const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
-      // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
-      // EXISTING file instead of rewriting it whole. Whole-file blocks win
-      // when both formats cover the same file. An edit whose SEARCH text is
-      // missing or ambiguous fails that file (exact-match only, per Aider —
-      // no fuzzy apply), and the main agent finishes it.
       const aiderByFile = new Map<string, AiderEdit[]>();
       for (const e of parseAiderEdits(text, part.files)) {
         const list = aiderByFile.get(e.file) ?? [];
@@ -1656,27 +1566,10 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
-      // L14: count only files THIS merge call actually wrote
-      // (writtenSet additions in this call). The old label counted
-      // `part.files` minus failures — a file an earlier part already
-      // wrote (skipped via writtenSet above) was still credited to
-      // this part, so one file written once counted for two coders.
       const writtenBefore = writtenSet.size;
-      // R1 M3: TWO error channels. `writeError` is a DETERMINISTIC write
-      // denial (S18 ownership / protected path / write refusal) — the
-      // same writes would be denied again, so the part is NOT retried
-      // (M26). `retryableError` is a CONTENT failure (Aider SEARCH miss
-      // / ambiguous, read failure) — a retry with the failure named in
-      // the hint can fix its SEARCH text, so the part IS retried. The
-      // old code funnelled both into writeError, which excluded the
-      // parts most likely to benefit from the one retry.
       let writeError: string | undefined;
       let retryableError: string | undefined;
       const perFileErrors: Record<string, string> = {};
-      // PAR-M2: files whose write was DENIED deterministically (a
-      // non-retryable recordError) — the retry excludes exactly these
-      // files, never the whole part. A file with no content in the
-      // output (parse miss) is NOT in this list: it is retryable.
       const deterministicErrorFiles: string[] = [];
       const recordError = (f: string, msg: string, retryable = false): void => {
         perFileErrors[f] = msg;
@@ -1690,19 +1583,10 @@ export async function runParallelCoders(opts: {
       for (const f of files) {
         const fileState = perFileStateByPart[i].get(f);
         if (writtenSet.has(f)) {
-          // Another part already wrote this file — it IS done on disk,
-          // just not by this coder (L14: never credit it to this part).
           if (fileState && fileState.status !== 'done') {
             fileState.status = 'done';
             fileState.note = 'written by another coder';
-            // L3: a file that failed on a prior attempt carries a stale
-            // error — done clears it.
             delete fileState.error;
-            // L2: every done file carries a line count — this part did
-            // not write the file, so count the lines of the content on
-            // disk (falling back to this attempt's own parsed copy when
-            // the disk read fails); a done file without a count is a
-            // spec gap.
             try {
               const onDisk = await fs.readFile(path.join(process.cwd(), sessionTargetFile(f)), 'utf-8');
               fileState.lines = onDisk.split('\n').length;
@@ -1714,25 +1598,10 @@ export async function runParallelCoders(opts: {
           continue;
         }
         let content = parsed.get(f);
-        // R1 M3: an Aider apply overwrites the file it just patched — the
-        // write below must carry Overwrite: true for it. Without the flag
-        // the H43 exists-refusal rejects the write, so EVERY Aider edit
-        // to an existing file died at the write step even when the SEARCH
-        // text matched (the retryable split was untestable end-to-end and
-        // the Aider path was dead in production). Whole-file output keeps
-        // the refusal (a coder must not clobber an existing file by
-        // re-printing it); the executor's ownership / protected / secret
-        // guards still run for both.
         let fromAider = false;
         if (content === undefined) {
-          // H15: parseAiderEdits already resolved the path to the exact
-          // allowed file (case-insensitive + basename fallback); the
-          // stripped form is only a legacy fallback.
           const edits = aiderByFile.get(f) ?? aiderByFile.get(f.replace(/^[/\\]+/, ''));
           if (edits?.length) {
-            // H15: "create this file" — an empty SEARCH means the file is
-            // NEW, so a view_file miss is baseContent = '', not a failure.
-            // Only a non-empty SEARCH on an unreadable file fails.
             const hasCreateEdit = edits.some((e) => e.search === '');
             let baseContent: string | null = null;
             let readFailed = false;
@@ -1756,9 +1625,6 @@ export async function runParallelCoders(opts: {
                 content = applyAiderEdits(baseContent ?? '', edits);
                 fromAider = true;
               } catch (e) {
-                // M28: an apply failure (SEARCH text missing/ambiguous) is
-                // NOT a read failure — report it as what it is. R1 M3:
-                // a SEARCH miss is a content failure, retry-eligible.
                 content = undefined;
                 recordError(f, `Aider edit failed for ${f}: ${e instanceof Error ? e.message : 'SEARCH text not found'}`, true);
               }
@@ -1767,10 +1633,6 @@ export async function runParallelCoders(opts: {
         }
         if (content === undefined) {
           failedSet.add(f);
-          // Show details: a file the coder never produced stays
-          // `pending` and is named missing at completion — EXCEPT when
-          // producing it was attempted and failed (Aider read/apply),
-          // which is `failed` with the error, never silently dropped.
           const attemptError = perFileErrors[f];
           if (fileState && attemptError !== undefined) {
             fileState.status = 'failed';
@@ -1779,10 +1641,6 @@ export async function runParallelCoders(opts: {
           }
           continue;
         }
-        // Show details: content is available — the file is `writing`
-        // now, before its write lands (not only after all files are
-        // written). The retry reuses this same emit, so a retried file
-        // shows as `writing` again on the same step.
         if (fileState) fileState.status = 'writing';
         emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i, f));
         try {
@@ -1813,13 +1671,9 @@ export async function runParallelCoders(opts: {
               previewUrl = resObj.previewUrl;
               deployedHtml = typeof resObj.deployedHtml === 'string' ? resObj.deployedHtml : undefined;
             }
-            // `done` only now — the write actually landed on disk.
             if (fileState) {
               fileState.status = 'done';
               fileState.lines = content.split('\n').length;
-              // L3: clear a prior attempt's error — a file that failed
-              // on attempt 1 and is written by the retry is done, and
-              // a done file carries no error.
               delete fileState.error;
             }
             emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
@@ -1834,8 +1688,6 @@ export async function runParallelCoders(opts: {
           emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
         }
       }
-      // L14: files this merge call actually wrote (writtenSet
-      // additions), not files another part already wrote.
       const wroteCount = writtenSet.size - writtenBefore;
       const activeGroupName = groupNameOverride ?? keys[i]?.group;
       emitCoderStep(
@@ -1850,81 +1702,220 @@ export async function runParallelCoders(opts: {
       return { wroteAny, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
-    // Pass 1 — merge every coder's first attempt (coding chain).
-    const wroteAnyByPart: boolean[] = [];
-    const retryableErrorByPart: Array<string | undefined> = [];
-    const perFileErrorsByPart: Array<Record<string, string>> = [];
-    const deterministicErrorFilesByPart: Array<string[]> = [];
-    const lastTextByPart: Array<string | null> = [];
-    for (let i = 0; i < n; i++) {
-      const part = parts[i];
-      const key = keys[i];
-      const s = settled[i];
-      const fulfilled = s.status === 'fulfilled' ? s.value : null;
-      const durationMs = fulfilled ? fulfilled.endedAt - fulfilled.startedAt : 0;
-      const base: ParallelCoderPartResult = {
-        title: part.title, files: part.files, keyId: fulfilled?.keyId ?? key.id, provider: fulfilled?.provider ?? key.provider,
-        ...(key.group ? { groupName: key.group } : {}),
-        model: fulfilled ? fulfilled.model : 'unknown',
-        status: 'failed', durationMs,
-        startedAt: fulfilled ? fulfilled.startedAt : startedAt,
-        endedAt: fulfilled ? fulfilled.endedAt : Date.now(),
-        promptTokens: fulfilled ? (fulfilled.usage?.prompt_tokens ?? estimateTokens(fulfilled.userPrompt)) : 0,
-        completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : 0,
-        estimated: fulfilled ? !fulfilled.usage : false,
-      };
-      if (s.status === 'rejected') {
-        const reason: unknown = s.reason;
-        const reasonMsg = reason instanceof Error
-          ? reason.message
-          : typeof reason === 'string'
-            ? reason
-            : 'coder call failed';
-        for (const f of part.files) failedSet.add(f);
-        lastTextByPart.push(null);
-        wroteAnyByPart.push(false);
-        retryableErrorByPart.push(undefined);
-        perFileErrorsByPart.push({});
-        deterministicErrorFilesByPart.push([]);
-        partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
-        // The coder produced nothing, so every file stays `pending` and
-        // is named missing in the completion output — never shown done.
-        emitCoderStep(
-          i,
-          `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
-          'error',
-          withGroup(`Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`, key.group),
-          Math.max(0.1, durationMs / 1000),
-        );
-        continue;
-      }
-      lastTextByPart.push(s.value.text);
-      const merged = await mergePart(i, s.value.text, 1, durationMs);
-      const wroteAny = merged.wroteAny;
-      wroteAnyByPart.push(wroteAny);
-      retryableErrorByPart.push(merged.retryableError);
-      perFileErrorsByPart.push(merged.perFileErrors);
-      deterministicErrorFilesByPart.push(merged.deterministicErrorFiles);
-      if (!wroteAny) {
-        // Server-side log: key id + model + diagnosis only — never key
-        // values or the coder's full output.
-        console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint}`);
-      }
-      // M28: join the DISTINCT per-file reasons (a write denial on one
-      // file must not hide behind another file's parser diagnosis).
-      const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
-      partResults.push({
-        ...base,
-        status: wroteAny ? 'done' : 'failed',
-        ...(wroteAny ? {} : {
-          failureReason: firstReasons.length > 0
-            ? firstReasons.join('; ')
-            : (merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint),
-          ...(Object.keys(merged.perFileErrors).length > 0 ? { perFileReasons: merged.perFileErrors } : {}),
-          rawPreview: s.value.text.slice(0, 500),
-        }),
-      });
+    interface WorkerCallOutput {
+      text: string;
+      model: string;
+      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
+      keyId?: string;
+      provider?: string;
+      userPrompt: string;
+      startedAt: number;
+      endedAt: number;
     }
+
+    const settled: Array<PromiseSettledResult<WorkerCallOutput>> = new Array(n);
+    const wroteAnyByPart: boolean[] = new Array(n).fill(false);
+    const retryableErrorByPart: Array<string | undefined> = new Array(n);
+    const perFileErrorsByPart: Array<Record<string, string>> = Array.from({ length: n }, () => ({}));
+    const deterministicErrorFilesByPart: Array<string[]> = Array.from({ length: n }, () => []);
+    const lastTextByPart: Array<string | null> = new Array(n).fill(null);
+
+    // Gate overlapping parts on earlier overlapping parts so part-0 ownership
+    // stays deterministic (Scenario G), while disjoint parts merge immediately!
+    const partTargetSets = parts.map((p) => new Set(p.files.map((f) => sessionTargetFile(f))));
+    const overlapDeps: number[][] = parts.map((_, i) => {
+      const deps: number[] = [];
+      for (let j = 0; j < i; j++) {
+        for (const t of partTargetSets[i]) {
+          if (partTargetSets[j].has(t)) {
+            deps.push(j);
+            break;
+          }
+        }
+      }
+      return deps;
+    });
+    const mergeDoneResolvers: Array<() => void> = [];
+    const mergeDonePromises = parts.map(
+      (_, i) =>
+        new Promise<void>((resolve) => {
+          mergeDoneResolvers[i] = resolve;
+        }),
+    );
+    let mergeChain: Promise<void> = Promise.resolve();
+    const withMergeLock = <T>(fn: () => Promise<T>): Promise<T> => {
+      const next = mergeChain.then(fn, fn);
+      mergeChain = next.then(() => undefined, () => undefined);
+      return next;
+    };
+
+    try {
+      // Launch ALL workers together and merge each part as soon as it finishes
+      // (after any earlier overlapping part has finished its merge).
+      await Promise.all(
+        parts.map(async (part, i) => {
+          logMemoryUsage(`parallel-build session=${opts.sessionId} coder ${String(i + 1)}/${String(n)} spawn part=${part.title}`);
+          const s = Date.now();
+          const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
+          try {
+            const callRes = await coderFn({
+              system: CODER_SYSTEM,
+              user: userPrompt,
+              chain: codingChain(),
+              pinKeyId: keys[i].id,
+              pinKeyFingerprint: keyFingerprint(keys[i].key),
+              leaseHolder,
+              ownerKey: runOwnerKey,
+              googleSub: runGoogleSub,
+              maxTokens: parallelCoderMaxTokensForPart(part.files.length),
+              timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+              signal: runAbort.signal,
+            });
+            const value: WorkerCallOutput = { ...callRes, userPrompt, startedAt: s, endedAt: Date.now() };
+            settled[i] = { status: 'fulfilled', value };
+          } catch (reason: unknown) {
+            settled[i] = { status: 'rejected', reason };
+          } finally {
+            activeCoders.delete(i);
+          }
+
+          try {
+            if (overlapDeps[i].length > 0) {
+              await Promise.all(overlapDeps[i].map((j) => mergeDonePromises[j]));
+            }
+            await withMergeLock(async () => {
+              const key = keys[i];
+              const item = settled[i];
+              const fulfilled = item.status === 'fulfilled' ? item.value : null;
+              const durationMs = fulfilled ? fulfilled.endedAt - fulfilled.startedAt : Date.now() - s;
+              const base: ParallelCoderPartResult = {
+                title: part.title,
+                files: part.files,
+                keyId: fulfilled?.keyId ?? key.id,
+                provider: fulfilled?.provider ?? key.provider,
+                ...(key.group ? { groupName: key.group } : {}),
+                model: fulfilled ? fulfilled.model : 'unknown',
+                status: 'failed',
+                durationMs,
+                startedAt: fulfilled ? fulfilled.startedAt : s,
+                endedAt: fulfilled ? fulfilled.endedAt : Date.now(),
+                promptTokens: fulfilled ? (fulfilled.usage?.prompt_tokens ?? estimateTokens(fulfilled.userPrompt)) : 0,
+                completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : 0,
+                estimated: fulfilled ? !fulfilled.usage : false,
+              };
+              if (opts.isCancelled?.()) {
+                partResults[i] = { ...base, status: 'skipped' };
+                emitCoderStep(
+                  i,
+                  `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
+                  'error',
+                  withGroup(`Cancelled before merge — coder output discarded.\n${renderCompletionOutput(i, 1)}`, key.group),
+                  Math.max(0.1, (Date.now() - startedAt) / 1000),
+                );
+                return;
+              }
+              if (item.status === 'rejected') {
+                const reason: unknown = item.reason;
+                const reasonMsg = reason instanceof Error
+                  ? reason.message
+                  : typeof reason === 'string'
+                    ? reason
+                    : 'coder call failed';
+                for (const f of part.files) failedSet.add(f);
+                lastTextByPart[i] = null;
+                wroteAnyByPart[i] = false;
+                retryableErrorByPart[i] = undefined;
+                perFileErrorsByPart[i] = {};
+                deterministicErrorFilesByPart[i] = [];
+                partResults[i] = { ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' };
+                emitCoderStep(
+                  i,
+                  `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
+                  'error',
+                  withGroup(`Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`, key.group),
+                  Math.max(0.1, durationMs / 1000),
+                );
+                opts.sendEvent?.({
+                  type: 'action',
+                  action: `⚠️ Parallel coder ${String(i + 1)}/${String(n)} failed (${part.title})`,
+                });
+                return;
+              }
+              lastTextByPart[i] = item.value.text;
+              const merged = await mergePart(i, item.value.text, 1, durationMs);
+              const wroteAny = merged.wroteAny;
+              wroteAnyByPart[i] = wroteAny;
+              retryableErrorByPart[i] = merged.retryableError;
+              perFileErrorsByPart[i] = merged.perFileErrors;
+              deterministicErrorFilesByPart[i] = merged.deterministicErrorFiles;
+              if (!wroteAny) {
+                console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint}`);
+              }
+              const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
+              partResults[i] = {
+                ...base,
+                status: wroteAny ? 'done' : 'failed',
+                ...(wroteAny ? {} : {
+                  failureReason: firstReasons.length > 0
+                    ? firstReasons.join('; ')
+                    : (merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint),
+                  ...(Object.keys(merged.perFileErrors).length > 0 ? { perFileReasons: merged.perFileErrors } : {}),
+                  rawPreview: item.value.text.slice(0, 500),
+                }),
+              };
+              const partDoneCount = part.files.filter((f) => writtenSet.has(f)).length;
+              opts.sendEvent?.({
+                type: 'action',
+                action: wroteAny
+                  ? `✅ Parallel coder ${String(i + 1)}/${String(n)} finished (${String(partDoneCount)}/${String(part.files.length)} files)`
+                  : `⚠️ Parallel coder ${String(i + 1)}/${String(n)} wrote 0/${String(part.files.length)} files — checking retry`,
+              });
+            });
+          } finally {
+            mergeDoneResolvers[i]();
+          }
+        }),
+      );
+
+      const ledger = opts.usageLedger;
+      if (ledger) {
+        settled.forEach((s, i) => {
+          if (s.status !== 'fulfilled') return;
+          const v = s.value;
+          const u = v.usage;
+          addLlmStep(ledger, {
+            kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
+            promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
+            completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+            cachedTokens: u?.cached_tokens,
+            estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
+            keyName: v.keyId ?? keys[i].id,
+            ...(keys[i].group ? { groupName: keys[i].group } : {}),
+          });
+        });
+      }
+
+      if (opts.isCancelled?.()) {
+        return {
+          ...empty,
+          cancelled: true,
+          writtenFiles,
+          skippedFiles: parts.flatMap((p, i) => (partResults[i]?.status === 'done' ? [] : p.files)),
+          endedAt: Date.now(),
+          parts: parts.map((part, i) => {
+            const item = settled[i];
+            const prev = partResults[i];
+            if (prev) return prev;
+            return {
+              title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
+              ...(keys[i].group ? { groupName: keys[i].group } : {}),
+              model: item?.status === 'fulfilled' ? item.value.model : 'unknown',
+              status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
+              promptTokens: 0, completionTokens: 0, estimated: false,
+            };
+          }),
+        };
+      }
 
     // Retry (2026-12-02 live failure): a coder that wrote NOTHING gets
     // exactly ONE more attempt — on the CHEAP chain (the coding chain is
@@ -2023,6 +2014,7 @@ export async function runParallelCoders(opts: {
             googleSub: runGoogleSub,
             maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+            signal: runAbort.signal,
           });
           return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
         }),
@@ -2168,18 +2160,22 @@ export async function runParallelCoders(opts: {
       } catch { /* ignore — preview only */ }
     }
 
-    return {
-      ran: true,
-      cancelled: false,
-      parts: partResults,
-      writtenFiles,
-      failedFiles: [...failedSet],
-      skippedFiles: [],
-      previewUrl,
-      deployedHtml,
-      startedAt,
-      endedAt: Date.now(),
-    };
+      return {
+        ran: true,
+        cancelled: false,
+        parts: partResults,
+        writtenFiles,
+        failedFiles: [...failedSet],
+        skippedFiles: [],
+        previewUrl,
+        deployedHtml,
+        startedAt,
+        endedAt: Date.now(),
+      };
+    } finally {
+      clearInterval(cancelWatchTimer);
+      clearInterval(heartbeatTimer);
+    }
   } finally {
     // Phase 6: every lease this run holds is released here — even when a
     // coder throws, the run is cancelled mid-merge, or the merge itself
@@ -2269,27 +2265,49 @@ export async function tryRunParallelBuild(opts: {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
   const parts = splitPlanIntoParts(opts.planText, PARALLEL_CODERS_MAX, opts.sessionId);
   if (!parts || parts.length < 2) return null;
+  const totalFiles = parts.reduce((sum, p) => sum + p.files.length, 0);
+  const maxPartFiles = Math.max(...parts.map((p) => p.files.length));
+  const minPartFiles = Math.min(...parts.map((p) => p.files.length));
+  const needsRebalance = maxPartFiles >= 7 || (maxPartFiles >= 6 && maxPartFiles - minPartFiles >= 3);
+  const desiredCoders = (parts.length < PARALLEL_CODERS_MAX && (needsRebalance || totalFiles >= 12))
+    ? Math.min(PARALLEL_CODERS_MAX, Math.max(parts.length, Math.ceil(totalFiles / 5)))
+    : parts.length;
   // Phase 6: one holder for the whole run — assignDistinctKeys leases
   // under it, runParallelCoders releases under it in its finally.
   const leaseHolder = parallelBuildLeaseHolder(opts.sessionId);
   // R1 M2: assign only the queuing pairing's keys (+ shared env keys).
   // 2026-12-06: without the uid the pool is invisible to the coders.
   const runGoogleSub = opts.googleSub ?? opts.execCtx.googleSub ?? null;
-  const keys = await assignDistinctKeys(parts.length, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null), runGoogleSub);
+  const keys = await assignDistinctKeys(desiredCoders, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null), runGoogleSub);
   if (keys.length < 2) {
     // A run that never starts must not hold leases until the TTL.
     await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
     return null;
   }
-  // Fewer keys than parts: deal the files evenly across the kept parts
-  // (H13) instead of folding dropped parts into the last one.
-  const useParts = parts.length > keys.length ? balanceParts(parts, keys.length) : parts;
+  // Fewer keys than parts (or heavily skewed parts): deal files evenly
+  // across the active coder pool so no single coder stalls on 10+ files.
+  const useParts = parts.length > keys.length
+    ? balanceParts(parts, keys.length)
+    : (needsRebalance || keys.length > parts.length)
+      ? balanceParts(parts, keys.length, true)
+      : parts;
   // M31: coders get the plan's design section (not a blind 3000-char
   // prefix). Per-file contracts are NOT appended here: runParallelCoders
   // appends THIS part's contracts to each coder's prompt (PAR-H1) — a
   // shared architecture carrying every part's contracts leaks cross-part
   // files into each coder's prompt.
   const architecture = opts.architecture || extractArchitecture(opts.planText);
+  opts.sendEvent?.({ type: 'agent_status', agent: 'planner', status: 'done' });
+  opts.sendEvent?.({
+    type: 'agent_status',
+    agent: 'parallel-coder',
+    status: 'working',
+    detail: `${String(useParts.length)} coders`,
+  });
+  opts.sendEvent?.({
+    type: 'action',
+    action: `⚡ Launching ${String(useParts.length)} parallel coders across ${String(totalFiles)} files...`,
+  });
   const result = await runParallelCoders({
     task: opts.task,
     architecture,
@@ -2306,6 +2324,17 @@ export async function tryRunParallelBuild(opts: {
     leaseHolder,
     googleSub: runGoogleSub,
   });
+  if (result.ran) {
+    const pcStatus = result.cancelled || (result.writtenFiles.length === 0 && result.failedFiles.length > 0)
+      ? 'failed'
+      : 'done';
+    opts.sendEvent?.({
+      type: 'agent_status',
+      agent: 'parallel-coder',
+      status: pcStatus,
+      detail: `${String(result.writtenFiles.length)} files`,
+    });
+  }
   if (result.ran && !result.cancelled) {
     markParallelBuildDone(opts.sessionId);
     opts.execCtx.parallelBuildRan = true;

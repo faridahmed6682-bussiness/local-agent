@@ -1,6 +1,7 @@
 import { ActionStep, KeyMetadata } from '../types/secrets';
 import { getLocalKeys, getPreferOnlyCustomKeys, getLastSuccessfulKeyId, setLastSuccessfulKeyId } from './secretsManager';
 import { getFreshGoogleIdToken } from './useGoogleAuth';
+import { DEFAULT_SSE_INACTIVITY_TIMEOUT_MS } from './streamReattach';
 
 export type { KeyMetadata };
 
@@ -113,6 +114,10 @@ export interface ChatAIOptions {
   liveTabs?: Array<{ id: string; url?: string }>;
   /** Which of liveTabs is the active (visible) one in the Browser tab. */
   activeLiveTabId?: string;
+  /** Maximum quiet interval (ms) waiting for any SSE chunk (including : ping)
+   * before treating the connection as silently dropped and triggering stream
+   * re-attach. Defaults to DEFAULT_SSE_INACTIVITY_TIMEOUT_MS (45s). */
+  streamInactivityTimeoutMs?: number;
 }
 
 export interface TurnStreamCallbacks {
@@ -167,11 +172,61 @@ async function consumeTurnSseResponse(
     throw new Error('Streaming not supported or failed to obtain response stream reader.');
   }
 
+  const inactivityMs = options?.streamInactivityTimeoutMs ?? DEFAULT_SSE_INACTIVITY_TIMEOUT_MS;
   const decoder = new TextDecoder();
   let buffer = '';
   let accumulatedText = initialText;
   let latestImageUrl: string | undefined = initialImageUrl;
   let sawDone = false;
+
+  const readChunkWithWatchdog = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (inactivityMs <= 0) {
+      return reader.read();
+    }
+    return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        options?.signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void reader.cancel().catch(() => {});
+        reject(
+          new Error(
+            `The reply stream stalled after ${String(Math.round(inactivityMs / 1000))}s with no data (reply stream ended) — re-attaching.`,
+          ),
+        );
+      }, inactivityMs);
+      if (options?.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      reader.read().then(
+        (chunk) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(chunk);
+        },
+        (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  };
 
   const processEvent = (event: SseEvent) => {
     switch (event.type) {
@@ -331,7 +386,7 @@ async function consumeTurnSseResponse(
   };
 
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readChunkWithWatchdog();
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });

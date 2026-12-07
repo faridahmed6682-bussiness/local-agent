@@ -25,9 +25,12 @@ export function streamBreakReattachDelayMs(attempt: number): number {
   return 2000;
 }
 
+/** Default client SSE inactivity timeout (3x the 15s server heartbeat). */
+export const DEFAULT_SSE_INACTIVITY_TIMEOUT_MS = 45_000;
+
 /** True for the "reply stream ended with no done event" family of errors. */
 export function isStreamBreakError(message: string): boolean {
-  return /no done event|reply stream ended/i.test(message);
+  return /no done event|reply stream ended|stream stalled/i.test(message);
 }
 
 /** True when the turn has settled — the UI can render it from a snapshot. */

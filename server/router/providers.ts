@@ -86,6 +86,12 @@ export interface RouterChatRequest {
    * provider call — same as before).
    */
   signal?: AbortSignal;
+  /**
+   * Optional per-attempt HTTP timeout bound (ms) when multiple keys or
+   * fallback models remain in the failover chain — prevents one hung
+   * upstream request from consuming the caller's entire budget.
+   */
+  perAttemptTimeoutMs?: number;
 }
 
 const PROVIDER_ENDPOINTS: Record<RouterProvider, string> = {

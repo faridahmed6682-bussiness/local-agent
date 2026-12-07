@@ -6145,7 +6145,14 @@ The server will execute it immediately and send back the result so you can conti
         const toolResult = cachedResult ?? nativePrefetched.get(nativeCallIdx) ?? await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (!cachedResult && notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(toolName, parsedArgs, toolResult)) {
+          planCompleted = true;
+          if (teamEnabled && !teamPlannerDone) {
+            teamPlannerDone = true;
+            sendEvent({ type: 'agent_status', agent: 'planner', status: 'done' });
+            sendEvent({ type: 'agent_status', agent: 'coder', status: 'working' });
+          }
+        }
         // R4 M-1: mutation is decided by toolCallMutation — file tools
         // count only on success (R3 F-01), shell commands on real
         // filesystem changes regardless of exit code.
@@ -6269,7 +6276,14 @@ The server will execute it immediately and send back the result so you can conti
         const toolResult = cachedResult ?? textPrefetched.get(textCallIdx) ?? await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) {
+          planCompleted = true;
+          if (teamEnabled && !teamPlannerDone) {
+            teamPlannerDone = true;
+            sendEvent({ type: 'agent_status', agent: 'planner', status: 'done' });
+            sendEvent({ type: 'agent_status', agent: 'coder', status: 'working' });
+          }
+        }
         // R4 M-1: mutation is decided by toolCallMutation (see the
         // native-calls branch above).
         if (toolCallMutation(tc.name, toolResult, tc.args).mutated) {
@@ -6952,6 +6966,11 @@ export async function runGeminiAgentLoop(
   // loop now has the same server-side plan-first guard as the OpenAI loop,
   // so a stray file write is refused even here.)
   const browserWorkMode = Boolean(systemOptions.browserWork);
+  const geminiTeamEnabled = allowTools && requiresImplementation && !browserWorkMode;
+  let geminiTeamPlannerDone = planCompleted;
+  if (geminiTeamEnabled && !geminiTeamPlannerDone) {
+    sendEvent({ type: 'agent_status', agent: 'planner', status: 'working' });
+  }
   // STEP 15 (a): total rounds across key rotations are capped at 16
   // BASE rounds plus up to 6 repair rounds (see the OpenAI loop's
   // note — R3 F-05 corrected the old "16 rounds total" wording).
@@ -7322,7 +7341,14 @@ export async function runGeminiAgentLoop(
         noteGeminiToolFailure(call.name, toolResult, callArgs);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (!cachedResult && notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(call.name, callArgs, toolResult)) {
+          planCompleted = true;
+          if (geminiTeamEnabled && !geminiTeamPlannerDone) {
+            geminiTeamPlannerDone = true;
+            sendEvent({ type: 'agent_status', agent: 'planner', status: 'done' });
+            sendEvent({ type: 'agent_status', agent: 'coder', status: 'working' });
+          }
+        }
         // R4 M-1 + L-2: mutation is decided by toolCallMutation — file
         // tools count only on success (R3 F-01), shell commands on real
         // filesystem changes regardless of exit code, and deletes/moves
@@ -7484,7 +7510,14 @@ export async function runGeminiAgentLoop(
         noteGeminiToolFailure(tc.name, toolResult, tc.args);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) {
+          planCompleted = true;
+          if (geminiTeamEnabled && !geminiTeamPlannerDone) {
+            geminiTeamPlannerDone = true;
+            sendEvent({ type: 'agent_status', agent: 'planner', status: 'done' });
+            sendEvent({ type: 'agent_status', agent: 'coder', status: 'working' });
+          }
+        }
         // R4 M-1 + L-2: mutation is decided by toolCallMutation
         // (see the functionCalls branch above).
         const tcMutation = toolCallMutation(tc.name, toolResult, tc.args);
@@ -7834,7 +7867,6 @@ export async function runGeminiAgentLoop(
   // `coder: done` here still clears any strip state from a previous
   // attempt on the same turn. (No teamEnabled here — this loop has no
   // team-status variable, so the team gate is inlined.)
-  const geminiTeamEnabled = allowTools && requiresImplementation && !browserWorkMode;
   if (geminiTeamEnabled && isTurnCancelledFor(execCtx)) sendEvent({ type: 'agent_status', agent: 'coder', status: 'failed', detail: 'Stopped' });
   if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {

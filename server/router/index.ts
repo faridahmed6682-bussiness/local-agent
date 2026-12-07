@@ -622,7 +622,15 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // keyedProviders empty + poolReadFailed throws there.)
   let attemptedAnyKey = false;
   let poolSkippedModel = false;
-  for (const chainModel of ordered) {
+  const throwIfCallerAborted = (): void => {
+    if (!req.signal?.aborted) return;
+    throw req.signal.reason instanceof Error
+      ? req.signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  };
+  for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
+    if (attemptedAnyKey) throwIfCallerAborted();
+    const chainModel = ordered[modelIdx];
     model = chainModel;
     const provider = providerOfModel(model);
     let keysForModel: Awaited<ReturnType<typeof listRouterKeys>>;
@@ -666,7 +674,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     const orderedKeys = pinned
       ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
-    for (const key of orderedKeys) {
+    for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
+      if (attemptedAnyKey) throwIfCallerAborted();
+      const key = orderedKeys[keyIdx];
       attemptedAnyKey = true;
       noteModelAttempt(model, key.id);
       // A20 (L103): reserve one daily use BEFORE sending — the
@@ -681,8 +691,13 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
         continue;
       }
+      const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
+      const attemptTimeoutMs =
+        hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
+          ? Math.min(120000, Math.max(5000, req.perAttemptTimeoutMs))
+          : 120000;
       try {
-        const res = await callProvider(provider, model, req, key.key);
+        const res = await callProvider(provider, model, req, key.key, attemptTimeoutMs);
         if (res.ok) {
           recordModelSuccess(model);
           await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
@@ -721,6 +736,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // boundary; recordModelFailure / recordRouterKeyFailure above
         // already scrub at their own stores.
         lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(errText).slice(0, 200)}`);
+        throwIfCallerAborted();
         // Model unavailable for every key — stop burning keys on it.
         if (res.status === 404 || res.status === 400) { break; }
         // 429 / 5xx / other: try the next key, SAME model.

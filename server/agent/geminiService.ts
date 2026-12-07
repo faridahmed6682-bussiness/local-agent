@@ -22,7 +22,6 @@ import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.t
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, ownerMatches, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
 import { canonicalizePath } from "./pathSafety.ts";
-import { canonicalizeToolArgs } from "./agentLoop.ts";
 import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 import { recordLesson } from "./lessons.ts";
@@ -64,12 +63,6 @@ export interface ToolExecutionContext {
    * caller's own Firestore pool keys (+ shared env keys). Null = signed
    * out — pool keys stay invisible (fail-closed), never another user's. */
   googleSub?: string | null;
-  /** The turn's raw user prompt, set by the agent loops from
-   * rawUserPrompt. Read ONLY by the Railway destructive gate in
-   * server/mcp/tools.ts (via McpTurnContext.userMessage): a
-   * destructive Railway tool runs only when the user's own words in
-   * this turn explicitly asked for it — never model output. */
-  userMessage?: string | null;
   /** Page origin the user is on (sent by the frontend with the chat
    * request) — S4 visual QA resolves the live-preview screenshot URL
    * against it, since the remote browser worker cannot load a relative
@@ -127,14 +120,6 @@ export interface ToolExecutionContext {
   liveViewCount?: number;
   /** Browser driving actions (goto/click/type/press_key) used this turn. */
   browserDriveSteps?: number;
-  /** F1 (shop repair loop, 2026-12-06): identical compile_applet
-   * failures this turn (same normalised error output twice in a row).
-   * executeToolWithLiveEvents counts them here so both agent loops'
-   * repair-budget gates can charge them against the repair budget —
-   * an in-loop compile failure otherwise costs zero budget while the
-   * model burns rounds re-running the same failing check. Cleared
-   * implicitly: execCtx is rebuilt per turn. */
-  repeatedCompileFailures?: number;
   /** Cancel check for long polls (browse_job): the orchestrator sets this
    * to () => isTurnCancelled(sessionId), so a background browse job stops
    * polling the moment the user stops the turn instead of hanging 10 min. */
@@ -229,18 +214,6 @@ export function strField(value: unknown, key: string): string | undefined {
   if (!isRecord(value)) return undefined;
   const field: unknown = value[key];
   return typeof field === 'string' ? field : undefined;
-}
-
-/**
- * F3: the keys a tool call actually arrived with, for missing-args
- * errors — keys only, never values (a value could be file contents).
- * Naming the received keys makes the next variant-spelling failure
- * diagnosable from the error alone instead of a silent "missing".
- */
-function receivedArgKeys(value: unknown): string {
-  if (!isRecord(value)) return '(none)';
-  const keys = Object.keys(value);
-  return keys.length > 0 ? keys.join(', ') : '(none)';
 }
 
 /** The named number field of an unknown value, or `undefined` when absent / not a number. */
@@ -508,7 +481,7 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
 
 const writeToFileTool: FunctionDeclaration = {
   name: "write_to_file",
-  description: "Use this tool to create new files. The file and any parent directories will be created for you if they do not already exist. Write files in one complete, pristine block. To replace an existing file, set Overwrite: true — without it the write is refused; set Append: true to add to the end of an existing file instead.",
+  description: "Use this tool to create new files. The file and any parent directories will be created for you if they do not already exist. Write files in one complete, pristine block.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -964,13 +937,13 @@ const lintAppletTool: FunctionDeclaration = {
 
 const runTestsTool: FunctionDeclaration = {
   name: "run_tests",
-  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. If the project's dependencies are not installed yet, they are installed automatically first (the same --ignore-scripts install as install_applet_dependencies); a failed install is reported honestly. Reports honestly when the project has no test script or no tests.",
+  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Reports honestly when the project has no test script or no tests. Skip for Sandpack React/Vite session projects without local node_modules (use compile_applet and lint_applet instead).",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
 const runBuildTool: FunctionDeclaration = {
   name: "run_build",
-  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. If the project's dependencies are not installed yet, they are installed automatically first (the same --ignore-scripts install as install_applet_dependencies); a failed install is reported honestly. Reports honestly when the project has no build script.",
+  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. Reports honestly when the project has no build script. Skip for Sandpack React/Vite session projects without local node_modules (use compile_applet and lint_applet instead).",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
@@ -2899,7 +2872,7 @@ export async function runOmoCoordinate(
   // them at the same time on distinct keys. "PARTS: none" (single file, or
   // parts that cannot be independent) keeps the turn on the serial path.
   let planText: string | null = null;
-  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. Keep a React context provider (e.g. src/context/ShopContext.tsx) in the SAME part as every component that consumes it, and spell out the shared context type (every field name + type) in ARCHITECTURE: so all parts agree on it. For a fresh React/TypeScript build the PARTS split MUST also include the scaffold files (package.json, vite.config.ts, tsconfig.json, index.html, src/main.tsx, src/index.css) as their own part — a build without them cannot compile. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
+  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 balanced independent parts that can be built in parallel (aim for 2-5 files per part; never pile 7+ files into one part while another has 1-2). Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. For a fresh React/TypeScript build the PARTS split MUST also include the scaffold files (package.json, vite.config.ts, tsconfig.json, index.html, src/main.tsx, src/index.css) as Part 1, while placing types/data/components/pages evenly across Parts 2-4. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
     const { text, model, usage } = await chatOnce({
       system: OMO_PLANNER_SYSTEM,
@@ -3042,7 +3015,7 @@ export async function runOmoCoordinate(
     .catch(() => false) : false;
   const verifyToolsList = hasLocalNodeModules
     ? 'compile_applet + lint_applet + run_build + run_tests'
-    : 'compile_applet + lint_applet + run_build + run_tests (deps auto-install first when node_modules is missing; do NOT use run_command npm run build, which bypasses the auto-install)';
+    : 'compile_applet + lint_applet (this Sandpack/browser project has no local node_modules, so do NOT call run_build, run_tests, or run_command npm run build)';
   const reviewerOutput = `${baseline.output} Post-edit verification will re-run ${verifyToolsList} before final report.`;
   execCtx?.onAgentStep?.({
     id: revStepId,
@@ -5189,115 +5162,6 @@ async function sessionHasReactSignal(tsFiles: string[]): Promise<boolean> {
   return false;
 }
 
-/**
- * F5 (shop-fix): resolve the session dir a verify_live_preview target
- * belongs to, from the target path first and execCtx.sessionId second
- * (same derivation verifySandpackReactProject uses). Null when no
- * session can be resolved — the caller then skips the type gate.
- */
-export function resolvePreviewSessionDir(
-  rawTarget: string,
-  execCtx?: ToolExecutionContext
-): { rel: string; abs: string } | null {
-  let targetPathname = rawTarget;
-  try {
-    if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) {
-      targetPathname = new URL(rawTarget).pathname;
-    }
-  } catch { /* keep rawTarget */ }
-  const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)(?:\/|$)/);
-  const sessionDirRel = dirMatch
-    ? `projects/${dirMatch[1]}`
-    : execCtx?.sessionId
-      ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-      : null;
-  if (!sessionDirRel) return null;
-  const sessionDirAbs = path.resolve(process.cwd(), sessionDirRel);
-  if (!isPathInside(path.resolve(process.cwd(), 'projects'), sessionDirAbs)) return null;
-  return { rel: sessionDirRel, abs: sessionDirAbs };
-}
-
-export interface PreviewTypeGateResult {
-  /** True when the session holds .tsx/.ts sources, i.e. the gate ran. */
-  ran: boolean;
-  /** Type/import/staleness issues, in /projects/<session>/… URL form —
-   * the caller folds these into jsSyntaxErrors so they fail the check. */
-  typeErrors: Array<{ url: string; error: string }>;
-}
-
-/**
- * F5 (shop-fix): gate verify_live_preview on the in-process type check.
- * checkPreviewPage only fetches static files from disk, so a project
- * whose build fails with TS errors (the shop's 25 errors: products
- * typed {}, promoCode/cartDiscount missing from ShopContextValue)
- * still verified as "Preview OK" on the stale files on disk — the
- * Sandpack path never ran because the project has a build script
- * (VER-H1). When the session holds .tsx/.ts sources, run
- * checkProjectImportsAndTypes (already imported; cached per dir+mtime,
- * M9/H7) and fold its issues into the preview verdict. No sources →
- * the gate does not run and plain HTML/JS sessions are untouched.
- * Secondary: when dist/index.html exists and any source file is newer
- * than it, the served build predates the current code — that is a
- * stale build, not a verified preview.
- */
-export async function gatePreviewOnTypeCheck(
-  sessionDir: { rel: string; abs: string }
-): Promise<PreviewTypeGateResult> {
-  const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
-  const sourceFiles: string[] = [];
-  let newestSourceMtimeMs = 0;
-  const walk = async (dir: string, prefix: string): Promise<void> => {
-    if (sourceFiles.length >= 80) return;
-    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (sourceFiles.length >= 80) break;
-      if (entry.name.startsWith('.')) continue;
-      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (isSecretRelativePath(`${sessionDir.rel}/${rel}`)) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full, rel);
-      } else if (entry.isFile() && /\.(tsx|ts)$/i.test(entry.name)) {
-        sourceFiles.push(rel);
-        const st = await fs.stat(full).catch(() => null);
-        if (st) newestSourceMtimeMs = Math.max(newestSourceMtimeMs, st.mtimeMs);
-      }
-    }
-  };
-  await walk(sessionDir.abs, '');
-  if (sourceFiles.length === 0) return { ran: false, typeErrors: [] };
-
-  const typeErrors: Array<{ url: string; error: string }> = [];
-  const checkRes = await checkProjectImportsAndTypes(sessionDir.abs);
-  for (const issue of checkRes.issues) {
-    const loc = issue.line ? `:${String(issue.line)}` : '';
-    typeErrors.push({
-      url: `/${sessionDir.rel}/${issue.file}${loc}`,
-      error: `[${issue.code}] ${issue.message}`,
-    });
-  }
-  // M14: a crashed type-check must not read as a clean verification —
-  // record that TypeScript was not verified.
-  if (checkRes.typeCheckError) {
-    typeErrors.push({
-      url: `/${sessionDir.rel}`,
-      error: `Type-check could not run (${checkRes.typeCheckError}) — TypeScript was not verified`,
-    });
-  }
-  // Secondary: dist/index.html older than a source file means the last
-  // build predates the current code. Only when dist exists — a project
-  // never built has no dist to be stale against.
-  const distStat = await fs.stat(path.join(sessionDir.abs, 'dist', 'index.html')).catch(() => null);
-  if (distStat && newestSourceMtimeMs > distStat.mtimeMs) {
-    typeErrors.push({
-      url: `/${sessionDir.rel}/dist/index.html`,
-      error: 'Stale build: a source file changed after the last build (dist/index.html is older than the current sources) — rebuild before verifying the preview',
-    });
-  }
-  return { ran: true, typeErrors };
-}
-
 async function verifySandpackReactProject(
   rawTarget: string,
   execCtx?: ToolExecutionContext
@@ -5533,11 +5397,8 @@ async function verifySandpackReactProject(
  *   the HEAD (TOOL_RESULT_MAX_CHARS), so a head-only output would hide
  *   the failure.
  * - exitCode -1 means the command never started (no script is NOT an
- *   error: it returns success:true; missing node_modules triggers ONE
- *   automatic install first (F2: ensureDepsInstalled — the same
- *   --ignore-scripts + --prefix install as install_applet_dependencies,
- *   under the same owner gate), and only a failed install fails,
- *   honestly, naming the install error). */
+ *   error: it returns success:true; no node_modules is a failure naming
+ *   install_applet_dependencies — the tool never auto-installs). */
 export const RUN_TESTS_TIMEOUT_MS = 120_000;
 export const RUN_BUILD_TIMEOUT_MS = 180_000;
 export const RUN_SCRIPT_TAIL_LINES = 40;
@@ -5558,18 +5419,7 @@ export interface ProjectScriptResult {
   passed?: number;
   failed?: number;
   noScript?: boolean;
-  /** F1: true on the 2nd identical type-error failure onwards (see
-   * RUN_SCRIPT_TYPE_ERROR_RE) — the loops charge it against the
-   * repair budget, same as compile_applet's repeatedFailure. */
-  repeatedFailure?: boolean;
 }
-
-/** F1 (verify-path arming): a runProjectScript failure arms the
- * guard only when its output names TypeScript type errors — tsc
- * `error TS…` lines or the in-process checker `[TS…]` shape. A test
- * assertion failure, a vite/esbuild bundling error, or any other
- * generic script failure does not arm it. Exported for tests. */
-export const RUN_SCRIPT_TYPE_ERROR_RE = /(?:error TS\d+|\[TS\d+\])/;
 
 /** Last N lines / chars of combined script output — the tail is where
  * failures live. Exported for tests. */
@@ -5896,14 +5746,7 @@ async function packageLockMatchesPackageJson(pkgPath: string, lockPath: string):
   const lockPackages = isRecord(lock.packages) ? lock.packages : null;
   if (lockPackages) {
     const root = lockPackages[''];
-    if (!isRecord(root)) {
-      // F2: a zero-dep lockfile has no '' root entry (npm writes
-      // `"packages": {}` for it) — it matches iff package.json also
-      // declares no deps. A project WITH deps must never match a
-      // rootless lockfile: without the root entry its dep set cannot
-      // be verified.
-      return Object.keys(pkgDeps).length === 0;
-    }
+    if (!isRecord(root)) return false;
     const lockDeps: Record<string, unknown> = {};
     for (const section of ['dependencies', 'devDependencies']) {
       const rec = root[section];
@@ -5960,199 +5803,6 @@ function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
     if (oldest !== undefined) tscRunCache.delete(oldest);
   }
   tscRunCache.set(key, entry);
-}
-
-// F1 (shop repair loop, 2026-12-06): identical-failure detection for
-// compile_applet + the last-compile verdict behind the config-edit
-// guard. The live shop failure was 25 identical type errors; the loop
-// detector only fires on the SAME tool-call batch 5x (agentLoop.ts),
-// and varying write contents (20 lines, then 19) reset it — so three
-// tsconfig.json rewrites sailed through while the errors never
-// changed. The executor is the one place that sees every compile
-// verdict, so the comparison lives here: the normalised output hash
-// is compared with the previous failure for the same project dir, and
-// a repeat is flagged on the result for the loops to charge against
-// the repair budget (execCtx.repeatedCompileFailures).
-/** The note injected into a compile_applet result when its errors are
- * identical to the previous check — the model's last edit changed
- * nothing about the failure, so repeating it burns a round. */
-export const REPEATED_COMPILE_FAILURE_NOTE =
-  'Same errors as the previous check — your last edit changed nothing. Do not repeat it; edit the source files named in the errors.';
-
-/** Normalise a compile failure output for comparison: trim, drop
- * blank lines, sort (tsc / checker ordering is stable, but a sort
- * makes the hash order-independent), keep duplicates (counts matter).
- * Exported for tests. */
-export function normaliseCompileOutput(output: string): string {
-  return output.split('\n').map((l) => l.trim()).filter((l) => l.length > 0).sort().join('\n');
-}
-
-/** FNV-1a hash of the normalised compile output (hex). Exported for tests. */
-export function hashCompileOutput(output: string): string {
-  const text = normaliseCompileOutput(output);
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
-}
-
-interface CompileFailureEntry {
-  hash: string;
-  repeats: number;
-  /** True once the verify path (runProjectScript) has observed this
-   * hash — the first verify sighting of a failure already armed via
-   * compile_applet is a re-arm, not a repeat (see noteCompileFailure). */
-  verifySeen?: boolean;
-}
-/** Audit #5: bounded like the tsc cache — a 32-entry capped FIFO. */
-const COMPILE_FAILURE_MAX_ENTRIES = 32;
-const compileFailureByProject = new Map<string, CompileFailureEntry>();
-/** Test reset for the identical-failure tracker. Exported for tests. */
-export function clearCompileFailureTracking(): void {
-  compileFailureByProject.clear();
-}
-
-/**
- * Record a tracked compile failure for `projectDir` and report
- * whether its normalised output is identical to the previous tracked
- * failure for the same dir (2nd identical failure onwards). Callers
- * track only failures that name source files (in-process checker
- * failures, tsc failures) — scaffold-gate / timeout / crashed-check
- * failures name no files, so the "edit the named files" note would
- * be a lie for them; noteCompileOutcome clears the stored hash for
- * those instead. Exported for tests.
- *
- * `fromVerify` (verify-path arming, 2026-12-06): the first verify
- * sighting of a hash already armed via compile_applet is a RE-ARM,
- * not a repeat — the model has had no repair round since the compile
- * verdict, so charging it would bill one failure twice. It only
- * marks the entry (verifySeen); a LATER verify sighting of the same
- * hash — after a repair round — is a repeat and returns true.
- */
-export function noteCompileFailure(projectDir: string, output: string, opts?: { fromVerify?: boolean }): boolean {
-  const key = path.resolve(projectDir);
-  const hash = hashCompileOutput(output);
-  const prev = compileFailureByProject.get(key);
-  if (prev && prev.hash === hash) {
-    if (opts?.fromVerify && !prev.verifySeen) {
-      prev.verifySeen = true;
-      return false;
-    }
-    prev.repeats += 1;
-    return true;
-  }
-  if (!compileFailureByProject.has(key) && compileFailureByProject.size >= COMPILE_FAILURE_MAX_ENTRIES) {
-    const oldest = compileFailureByProject.keys().next().value;
-    if (oldest !== undefined) compileFailureByProject.delete(oldest);
-  }
-  compileFailureByProject.set(key, { hash, repeats: 0, verifySeen: opts?.fromVerify ?? false });
-  return false;
-}
-
-/**
- * One call per compile_applet verdict: records the last-compile
- * verdict for the session (the config-edit guard's input) and runs
- * the identical-failure tracker. Returns true on the 2nd identical
- * tracked failure onwards. `trackRepeat` is true only for failures
- * that name source files; every other outcome (success, gate,
- * timeout, crashed check) clears the stored hash — a failure after
- * one of those is not a repeat of the previous check. `fromVerify`
- * marks a verdict armed from the runProjectScript verify path
- * (run_build/run_tests): the first verify sighting of an already
- * compile-armed failure re-arms instead of charging (see
- * noteCompileFailure).
- */
-function noteCompileOutcome(
-  projectDir: string,
-  sessionId: string | undefined,
-  ok: boolean,
-  typeErrors: boolean,
-  output: string | undefined,
-  trackRepeat: boolean,
-  fromVerify = false,
-): boolean {
-  const key = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (key) recordCompileVerdict(key, { ok, typeErrors, atMs: Date.now() });
-  if (ok || !trackRepeat || !output) {
-    compileFailureByProject.delete(path.resolve(projectDir));
-    return false;
-  }
-  return noteCompileFailure(projectDir, output, { fromVerify });
-}
-
-/** The last compile_applet verdict for one session — the hard
- * config-edit guard's input. `typeErrors` is true only when the
- * failure actually named type errors (a scaffold-gate / timeout /
- * crashed-check failure is not one). */
-export interface LastCompileVerdict {
-  ok: boolean;
-  typeErrors: boolean;
-  atMs: number;
-}
-/** A verdict older than one turn budget is stale: without a turn id
- * the executor cannot tell a fresh turn from the one that failed, so
- * a stale verdict must not block a legitimate config edit in a later
- * turn. Mirrors TURN_MAX_MS (verifyEscalation.ts) without importing
- * it (this module must stay importable from the loops' budget code). */
-export const COMPILE_VERDICT_TTL_MS = 10 * 60 * 1000;
-const COMPILE_VERDICT_MAX_ENTRIES = 50;
-const lastCompileVerdictBySession = new Map<string, LastCompileVerdict>();
-/** Exported for tests. */
-export function recordCompileVerdict(sessionKey: string, verdict: LastCompileVerdict): void {
-  if (!lastCompileVerdictBySession.has(sessionKey) && lastCompileVerdictBySession.size >= COMPILE_VERDICT_MAX_ENTRIES) {
-    const oldest = lastCompileVerdictBySession.keys().next().value;
-    if (oldest !== undefined) lastCompileVerdictBySession.delete(oldest);
-  }
-  lastCompileVerdictBySession.set(sessionKey, verdict);
-}
-/** Exported for tests. */
-export function getLastCompileVerdict(sessionKey: string): LastCompileVerdict | null {
-  return lastCompileVerdictBySession.get(sessionKey) ?? null;
-}
-/** Test reset for the verdict store. Exported for tests. */
-export function clearCompileVerdicts(): void {
-  lastCompileVerdictBySession.clear();
-}
-
-/** TS error codes that name the config file itself (the only
- * justification that lifts the config-edit guard during type-error
- * repair): TS5055 (cannot write file — would overwrite input),
- * TS6046 (bad option value), TS18003 (no inputs found), TS18002
- * (config file error), TS5083 (cannot read file). */
-export const CONFIG_ERROR_CODE_RE = /\bTS(?:5055|6046|18003|18002|5083)\b/;
-
-/**
- * F1 hard guard (optional slice item): refuse a write/edit of a
- * session config file (tsconfig.json / vite.config.ts / package.json
- * inside projects/<session>/) while the session's last compile
- * verdict is a type-error failure — the live failure mode was the
- * model silencing 25 type errors by rewriting tsconfig.json three
- * times. Returns the refusal message, or null when the edit is
- * allowed: not a session config, no (fresh) type-error verdict, or
- * the call justifies itself by naming a config error code
- * (Justification / Reason / Description arg). The guard never fires
- * before any compile ran (scaffold writes) and never on a success.
- * Exported for tests.
- */
-export function configEditRefusalForTypeErrors(
-  relativePath: string,
-  sessionId: string | undefined,
-  justification: string | undefined,
-  nowMs: number = Date.now(),
-): string | null {
-  const norm = (relativePath || '').replace(/\\/g, '/');
-  const base = path.posix.basename(norm).toLowerCase();
-  if (!SESSION_WRITABLE_CONFIG_FILES.has(base)) return null;
-  if (!/^projects\/[A-Za-z0-9_-]+\/.+/.test(norm)) return null;
-  const key = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (!key) return null;
-  const verdict = getLastCompileVerdict(key);
-  if (!verdict || verdict.ok || !verdict.typeErrors) return null;
-  if (nowMs - verdict.atMs > COMPILE_VERDICT_TTL_MS) return null;
-  if (justification && CONFIG_ERROR_CODE_RE.test(justification)) return null;
-  return `Refused: the last compile for this session failed with type errors, and editing ${base} cannot fix type errors — fix the source files named in the errors instead (see the repair brief). Config edits during type-error repair are forbidden unless the error itself names the config file; if it does, name its TS code (TS5055/TS6046/TS18003 etc.) in the Justification argument and retry.`;
 }
 
 async function tscRunFingerprint(projectDir: string, files: string[]): Promise<string> {
@@ -6330,152 +5980,6 @@ export function reactScaffoldGateMessage(action: 'build' | 'test' | 'install' | 
   return `Cannot ${action} — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and ${again}`;
 }
 
-/** Result of ensureDepsInstalled: the install_applet_dependencies tool
- * shape — `{ success: true, ... }` on a landed (or skipped) install,
- * `{ success: false, error }` on a failed one. Callers that run a
- * script surface the error honestly in their own result shape. */
-export type EnsureDepsInstalledResult =
-  | { success: true; skipped?: boolean; message: string; stdout?: string }
-  | { success: false; error: string; stderr?: string };
-
-/** F2 (2026-12-06) — shared dependency installer. Extracted from the
- * install_applet_dependencies tool case so the tool and the run path
- * can never drift apart again (the M6 skip reads the declared dep
- * list once, and handles the zero-dep case — see below — instead of
- * the old read-inside-the-if shape; everything else is verbatim).
- * BEHAVIOUR CHANGE (documented, not a weakening): runProjectScript
- * now calls this when a run finds no usable node_modules, instead of
- * failing with "run install_applet_dependencies first" — a resumed session (files
- * restored, node_modules ephemeral by design) used to hard-fail
- * run_build/run_tests until the model remembered to install first.
- * The install itself is unchanged: M6 skip when node_modules +
- * lockfile + every declared dep are already present, --ignore-scripts
- * + --prefix confinement (no lifecycle scripts run as the server
- * user), post-install verification that every declared dep landed
- * under this dir's node_modules, --legacy-peer-deps retry only on a
- * peer-dependency conflict, and tsc/project-check cache invalidation
- * after a verified install. A failed install still fails honestly —
- * the "honest failure" property moves one step later, to after an
- * install was actually attempted. `ownedDir` is the session project
- * dir (for cache invalidation when installDir is a subdirectory of
- * it, e.g. a cloned repo); it defaults to installDir. Exported for
- * tests. */
-export async function ensureDepsInstalled(
-  installDir: string,
-  sessionId: string,
-  ownedDir?: string,
-): Promise<EnsureDepsInstalledResult> {
-  const sessionDir = ownedDir ?? installDir;
-  // M6: skip a full reinstall when node_modules is already there
-  // and package-lock.json matches package.json — a repeated call
-  // used to pay a full dependency resolution + download every time.
-  // Audit #4: the lockfile match alone does not prove the packages
-  // are actually on disk — a partial/corrupt node_modules (a
-  // deleted dep folder, an interrupted install) satisfied the old
-  // skip and could never be repaired through this tool. Every
-  // declared direct dependency/devDependency must resolve to a
-  // directory under node_modules before skipping; any missing dep
-  // runs the real install.
-  const nodeModulesPresent = await fs.stat(path.join(installDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
-  // Declared direct deps (dependencies + devDependencies). Read once:
-  // the M6 skip below needs the list, and the zero-dep case needs to
-  // know the list is empty (not unreadable).
-  let declaredNames: string[] | null = null;
-  try {
-    const pkgForDeps: unknown = JSON.parse(await fs.readFile(path.join(installDir, 'package.json'), 'utf-8')) as unknown;
-    if (isRecord(pkgForDeps)) {
-      declaredNames = [];
-      for (const section of ['dependencies', 'devDependencies']) {
-        const rec = pkgForDeps[section];
-        if (isRecord(rec)) declaredNames.push(...Object.keys(rec));
-      }
-    }
-  } catch { declaredNames = null; }
-  let declaredDepsPresent = false;
-  if (declaredNames !== null && declaredNames.length === 0) {
-    // F2: a project with no declared deps has nothing to be on disk
-    // — `npm install` for it writes package-lock.json but creates
-    // NO node_modules, so requiring node_modules here would pay a
-    // redundant install on every call and M6 could never skip.
-    declaredDepsPresent = true;
-  } else if (declaredNames !== null && nodeModulesPresent) {
-    declaredDepsPresent = await Promise.all(declaredNames.map((n) =>
-      fs.stat(path.join(installDir, 'node_modules', ...n.split('/'))).then((s) => s.isDirectory()).catch(() => false),
-    )).then((flags) => flags.every(Boolean));
-  }
-  // With deps, "on disk" means node_modules is present; with zero
-  // declared deps there is nothing to be on disk, so the lockfile
-  // match below is the whole proof.
-  const depsOnDisk = nodeModulesPresent || (declaredNames !== null && declaredNames.length === 0);
-  if (depsOnDisk && declaredDepsPresent && (await packageLockMatchesPackageJson(path.join(installDir, 'package.json'), path.join(installDir, 'package-lock.json')))) {
-    return { success: true, skipped: true, message: `Dependencies already installed in ${installDir} (node_modules present and package-lock.json matches package.json) — skipping npm install.` };
-  }
-  // BVF scaffold guarantee (§3 step 1, shared with §1 step 3):
-  // this runs bare `npm install` and escapes to the repo root
-  // identically when there is no package.json — ensure the install
-  // dir owns one first (same shared helper as
-  // install_applet_package). --prefix pins npm to the install dir
-  // even if the write races/fails.
-  await ensureScaffoldForInstall(installDir, sessionId);
-  // Post-install verification (BVF §3 step 1): exit 0 alone is not
-  // success — every declared dependency must be present under this
-  // dir's node_modules, or the install did not land here.
-  const verifyDepsInstall = async (): Promise<string | null> => {
-    // Same dep set as the M6 skip above (dependencies +
-    // devDependencies): peerDependencies are NOT auto-installed by
-    // npm under --legacy-peer-deps, so they must not fail this check.
-    const declaredAfter = [...(await readDeclaredPackageNames(installDir, ['dependencies', 'devDependencies']))];
-    const depsChecks = await verifyInstalledPackages(installDir, declaredAfter);
-    const depsMissing = depsChecks.filter((c) => !c.present);
-    return depsMissing.length > 0
-      ? `npm install reported success but ${depsMissing.map((m) => m.name).join(', ')} is not present in ${installDir}/node_modules — the install did not land in this session project. Check that ${installDir}/package.json exists and re-run install_applet_dependencies.`
-      : null;
-  };
-  const invalidateAfterInstall = (): void => {
-    // BVF compile (plan §3 step 3a): a successful install changed
-    // node_modules under installDir, so drop the cached check
-    // verdicts for it (and the session dir, when installDir is a
-    // subdirectory of it) — otherwise the next compile/lint
-    // replays the pre-install result.
-    invalidateProjectCheckCache(installDir);
-    invalidateTscRunCache(installDir);
-    if (installDir !== sessionDir) {
-      invalidateProjectCheckCache(sessionDir);
-      invalidateTscRunCache(sessionDir);
-    }
-  };
-  try {
-    const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
-    const depsError = await verifyDepsInstall();
-    if (depsError) return { success: false, error: depsError };
-    invalidateAfterInstall();
-    return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
-  } catch (firstErr: unknown) {
-    // M6: the second full install with --legacy-peer-deps only
-    // helps for an actual peer-dependency conflict — retry only
-    // when the first failure's output names one; anything else
-    // fails fast instead of paying a second 120 s install.
-    const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
-    const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
-    const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
-    const firstOutput = `${firstStdout}\n${firstStderr}\n${firstMessage}`;
-    if (!/ERESOLVE|Could not resolve dependency|peer dep/i.test(firstOutput)) {
-      return { success: false, error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
-    }
-    try {
-      const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
-      const depsError = await verifyDepsInstall();
-      if (depsError) return { success: false, error: depsError };
-      invalidateAfterInstall();
-      return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
-    } catch (legacyErr: unknown) {
-      const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
-      const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : undefined;
-      return { success: false, error: `npm install failed: ${message}`, stderr };
-    }
-  }
-}
-
 /** Run the session project's test/build script. Exported for tests and
  * for verifyBuiltSite (apiOrchestrator.ts). Returns `{ error }` for
  * owner / session refusals (same shape as run_command), otherwise a
@@ -6509,56 +6013,22 @@ export async function runProjectScript(
     }
     return { success: false, message: `Cannot run ${kind} — package.json could not be read: ${err instanceof Error ? err.message : String(err)}`, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
   }
-  // F2: a missing node_modules must not hard-fail the run — install
-  // first (shared ensureDepsInstalled, same owner gate as this
-  // function — the install inherits the owner control, no new
-  // privilege). `autoInstalled` is reported in the final message so
-  // the orchestrator can tell an install happened before the run.
-  let autoInstalled = false;
-  const installDepsOrFail = async (): Promise<{ error: string } | null> => {
-    const installed = await ensureDepsInstalled(projectDir, execCtx?.sessionId ?? 'session');
-    if (!installed.success) {
-      return { error: `Cannot run ${kind} — automatic install of this session project's dependencies failed: ${installed.error}` };
-    }
-    if (!installed.skipped) autoInstalled = true;
-    return null;
-  };
-  let runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+  const runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
   if ('noScript' in runner) {
     return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
   }
   if ('noRunner' in runner) {
-    // F2: a missing local runner binary (vitest/jest/vite) usually
-    // means the deps were never installed — the resolver fails
-    // BEFORE the node_modules check below, so install once here and
-    // re-resolve. A --watch script never takes this branch: its
-    // message names --watch, not a missing install, so it still
-    // fails honestly below. A binary still missing after a
-    // successful install also fails honestly with the re-resolved
-    // message (it names install_applet_dependencies for the user).
-    if (runner.message.includes('is not installed in this session project')) {
-      const installFailure = await installDepsOrFail();
-      if (installFailure) {
-        return { success: false, message: installFailure.error, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
-      }
-      runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
-      if ('noScript' in runner) {
-        return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
-      }
-    }
-    if ('noRunner' in runner) {
-      return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
-    }
+    return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
   }
   const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
   if (!hasLocalNodeModules) {
-    // F2 (the :6015 site): the project has a runnable script but no
-    // node_modules — auto-install once, then run. Only a failed
-    // install fails, honestly, naming the install error.
-    const installFailure = await installDepsOrFail();
-    if (installFailure) {
-      return { success: false, message: installFailure.error, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
-    }
+    return {
+      success: false,
+      message: `Cannot run ${kind} — this session project has no node_modules. Run install_applet_dependencies first to install the project's dependencies, then re-run run_${kind === 'test' ? 'tests' : 'build'}.`,
+      output: '',
+      exitCode: -1,
+      durationMs: Date.now() - startedAt,
+    };
   }
   const timeoutMs = opts?.timeoutMs ?? (kind === 'test' ? RUN_TESTS_TIMEOUT_MS : RUN_BUILD_TIMEOUT_MS);
   const commandLabel = `${runner.command} ${runner.argv.join(' ')}`.trim();
@@ -6595,36 +6065,14 @@ export async function runProjectScript(
     ? ` (${counts.passed !== undefined ? `${String(counts.passed)} passed` : ''}${counts.passed !== undefined && counts.failed !== undefined ? ', ' : ''}${counts.failed !== undefined ? `${String(counts.failed)} failed` : ''})`
     : '';
   const timeoutNote = timedOut ? ` — timed out after ${String(timeoutMs)}ms` : '';
-  // F2: say so when the run only happened because deps were
-  // auto-installed first — the orchestrator (and the user) must be
-  // able to tell an install happened before the run.
-  const autoInstalledNote = autoInstalled ? ' (dependencies auto-installed before the run)' : '';
-  const scriptOutput = tailProjectScriptOutput(combined.trim());
-  // F1 (verify-path arming, 2026-12-06): the repair loop verifies via
-  // run_build/run_tests, not compile_applet — a type-error failure
-  // here must arm the same verdict + repeat tracking, or the
-  // following repair round runs with no armed guard and the model can
-  // thrash tsconfig.json again. Only type-error failures arm it (a
-  // test assertion failure or a bundling error is not a type error);
-  // a timeout never arms it (the check did not complete). A failure
-  // already armed via compile_applet is a re-arm, not a repeat —
-  // noteCompileOutcome's fromVerify path marks the first verify
-  // sighting instead of charging it, so one failure never consumes
-  // budget twice. A 2nd identical verify failure injects the repeat
-  // note + flag, same as compile_applet.
-  let repeatedVerifyFailure = false;
-  if (!success && !timedOut && RUN_SCRIPT_TYPE_ERROR_RE.test(scriptOutput)) {
-    repeatedVerifyFailure = noteCompileOutcome(projectDir, execCtx?.sessionId, false, true, scriptOutput, true, true);
-  }
   return {
     success,
-    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}${autoInstalledNote}${repeatedVerifyFailure ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
-    output: scriptOutput,
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}`,
+    output: tailProjectScriptOutput(combined.trim()),
     exitCode,
     durationMs,
     command: commandLabel,
     ...counts,
-    ...(repeatedVerifyFailure ? { repeatedFailure: true } : {}),
   };
 }
 
@@ -6636,15 +6084,7 @@ export async function executeServerTool(
 ): Promise<unknown> {
   // Tool args arrive from the model as untyped JSON — narrow once here;
   // every use below reads a typed field off `toolArgs`.
-  // F3: normalise FIRST — canonicalizeToolArgs (agentLoop.ts) promotes
-  // every variant spelling (lowercase keys, camelCase aliases, "true"
-  // strings for the booleans) to the schema's primary key, so every case
-  // below reads the primary key only and there is ONE alias table. A
-  // record that already uses the primary keys comes back unchanged.
-  const toolArgs: Record<string, unknown> = canonicalizeToolArgs(
-    name,
-    isRecord(args) ? args : {},
-  ) as Record<string, unknown>;
+  const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
   if (onAction) {
     const packageNames = strArrayField(toolArgs, 'PackageNames') ?? [strField(toolArgs, 'packageName')].filter((s): s is string => typeof s === 'string');
     const actionMap: Record<string, string> = {
@@ -6656,15 +6096,15 @@ export async function executeServerTool(
       'rename_symbol': `Renaming symbol ${strField(toolArgs, 'Symbol') || ''} to ${strField(toolArgs, 'NewName') || ''}...`,
       'move_file': `Moving ${strField(toolArgs, 'SourcePath') || 'file'} with import updates...`,
       'find_by_name': `Finding files matching "${strField(toolArgs, 'Pattern') || ''}"...`,
-      'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || 'file'}...`,
-      'fileRead': `Reading ${strField(toolArgs, 'AbsolutePath') || 'file'}...`,
-      'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
-      'fileWrite': `Writing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
-      'replace_file_content': `Editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
-      'fileEdit': `Editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath') || 'file'}...`,
+      'fileRead': `Reading ${strField(toolArgs, 'filePath') || strField(toolArgs, 'AbsolutePath') || 'file'}...`,
+      'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
+      'fileWrite': `Writing ${strField(toolArgs, 'filePath') || strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'replace_file_content': `Editing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
+      'fileEdit': `Editing ${strField(toolArgs, 'filePath') || strField(toolArgs, 'TargetFile') || 'file'}...`,
       'multi_replace_file_content': `Batch editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
-      'list_dir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || '.'}...`,
-      'listDir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || '.'}...`,
+      'list_dir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.'}...`,
+      'listDir': `Listing directory ${strField(toolArgs, 'dirPath') || strField(toolArgs, 'DirectoryPath') || '.'}...`,
       'run_command': `Running: ${strField(toolArgs, 'CommandLine') || strField(toolArgs, 'command') || ''}...`,
       'manage_task': `Managing background task (${strField(toolArgs, 'Action') || ''})...`,
       'bash': `Running: ${strField(toolArgs, 'command') || strField(toolArgs, 'CommandLine') || ''}...`,
@@ -6678,7 +6118,7 @@ export async function executeServerTool(
       'run_build': `Running project build...`,
       'restart_dev_server': `Refreshing dev server...`,
       'restartServer': `Refreshing dev server...`,
-      'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || ''}...`,
+      'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || ''}...`,
       'delete_dir': `Deleting directory ${strField(toolArgs, 'DirectoryPath') || ''}...`,
       'move': `Moving ${strField(toolArgs, 'SourcePath') || ''} to ${strField(toolArgs, 'DestinationPath') || ''}...`,
       'git_status': `Checking git status...`,
@@ -6742,7 +6182,7 @@ export async function executeServerTool(
     switch (name) {
       case 'view_file':
       case 'fileRead': {
-        const targetPath = strField(toolArgs, 'AbsolutePath');
+        const targetPath = strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath');
         if (!targetPath) return { error: "Path is required" };
         // R3 N2: reads re-root bare targets into the session exactly like
         // writes do — a bare `index.html` view must read the session's
@@ -6777,10 +6217,10 @@ export async function executeServerTool(
 
       case 'write_to_file':
       case 'fileWrite': {
-        const rawTarget = strField(toolArgs, 'TargetFile');
-        const code = toolArgs.CodeContent;
-        if (!rawTarget) return { error: `TargetFile is required (received args: ${receivedArgKeys(toolArgs)})` };
-        if (typeof code !== 'string') return { error: `CodeContent string is required (received args: ${receivedArgKeys(toolArgs)})` };
+        const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
+        const code = toolArgs.CodeContent !== undefined ? toolArgs.CodeContent : toolArgs.content;
+        if (!rawTarget) return { error: "TargetFile is required" };
+        if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
         const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -6798,17 +6238,6 @@ export async function executeServerTool(
             : "'projects/'";
           return { error: `Protected file: writing to ${requested} is prohibited — it is a protected system file. Write inside ${sessionHint}.` };
         }
-        // F1 hard guard: a session config write during type-error
-        // repair is refused — the live failure mode was silencing type
-        // errors by rewriting tsconfig.json. Reads the session's last
-        // compile verdict; a Justification naming a config error code
-        // (TS5055/TS6046/TS18003 etc.) lifts it.
-        const configRefusal = configEditRefusalForTypeErrors(
-          relative,
-          execCtx?.sessionId,
-          strField(toolArgs, 'Justification') || strField(toolArgs, 'Reason') || strField(toolArgs, 'Description') || undefined,
-        );
-        if (configRefusal) return { error: configRefusal };
         // R3 S06 F01: repo source outside projects/ is owner-only — a
         // second pairing's agent may not write server/agent/*.ts, src/* or
         // the manifest through tools (same rule as the HTTP file-write
@@ -6881,12 +6310,12 @@ export async function executeServerTool(
 
       case 'replace_file_content':
       case 'fileEdit': {
-        const rawTarget = strField(toolArgs, 'TargetFile');
-        const targetText = strField(toolArgs, 'TargetContent');
-        const replacementText = strField(toolArgs, 'ReplacementContent');
+        const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
+        const targetText = strField(toolArgs, 'TargetContent') ?? strField(toolArgs, 'oldText');
+        const replacementText = strField(toolArgs, 'ReplacementContent') ?? strField(toolArgs, 'newText');
 
         if (!rawTarget || targetText === undefined || replacementText === undefined) {
-          return { error: `Missing required arguments: TargetFile, TargetContent, and ReplacementContent (received args: ${receivedArgKeys(toolArgs)})` };
+          return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
         }
 
         // Qwen Code edit rule (also the Aider rule in aiderEditFormat.ts):
@@ -6921,15 +6350,6 @@ export async function executeServerTool(
             : "'projects/'";
           return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
-        // F1 hard guard: same rule as write_to_file above — a session
-        // config edit during type-error repair is refused unless the
-        // call justifies itself with a config error code.
-        const configEditRefusal = configEditRefusalForTypeErrors(
-          relative,
-          execCtx?.sessionId,
-          strField(toolArgs, 'Justification') || strField(toolArgs, 'Reason') || strField(toolArgs, 'Description') || undefined,
-        );
-        if (configEditRefusal) return { error: configEditRefusal };
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
         // R5 MERGE-FIX: also check the path as requested — the R5 N1
@@ -7024,7 +6444,7 @@ export async function executeServerTool(
         const rawTarget = strField(toolArgs, 'TargetFile');
         const chunks: unknown = toolArgs.ReplacementChunks || [];
         if (!rawTarget || !Array.isArray(chunks)) {
-          return { error: `TargetFile and ReplacementChunks array are required (received args: ${receivedArgKeys(toolArgs)})` };
+          return { error: "TargetFile and ReplacementChunks array are required" };
         }
 
         // R1 H3: same session re-root as replace_file_content above.
@@ -7045,15 +6465,6 @@ export async function executeServerTool(
             : "'projects/'";
           return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
-        // F1 hard guard: same rule as write_to_file / replace_file_content
-        // — a session config edit during type-error repair is refused
-        // unless the call justifies itself with a config error code.
-        const multiConfigRefusal = configEditRefusalForTypeErrors(
-          relative,
-          execCtx?.sessionId,
-          strField(toolArgs, 'Justification') || strField(toolArgs, 'Reason') || strField(toolArgs, 'Description') || undefined,
-        );
-        if (multiConfigRefusal) return { error: multiConfigRefusal };
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
         // R5 MERGE-FIX: also check the path as requested (same R5 N1
@@ -7134,7 +6545,7 @@ export async function executeServerTool(
       }
 
       case 'list_dir': {
-        const dirArg = strField(toolArgs, 'DirectoryPath');
+        const dirArg = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath');
         const dir = dirArg || '.';
         // R5 N2: REVERSAL of the R4 N2 scope limit — an explicit bare
         // directory name re-roots into the session too. The R4 comment
@@ -7862,11 +7273,105 @@ export async function executeServerTool(
         } catch {
           return { error: `install_applet_dependencies: directory '${rawDir}' does not exist.` };
         }
-        // F2: the install itself lives in ensureDepsInstalled (shared
-        // with runProjectScript's auto-install, so the tool and the
-        // run path can never drift apart) — this case keeps only
-        // the ownership / confinement / existence gates above.
-        return await ensureDepsInstalled(installDir, execCtx?.sessionId ?? 'session', owned.dir);
+        // M6: skip a full reinstall when node_modules is already there
+        // and package-lock.json matches package.json — a repeated call
+        // used to pay a full dependency resolution + download every time.
+        // Audit #4: the lockfile match alone does not prove the packages
+        // are actually on disk — a partial/corrupt node_modules (a
+        // deleted dep folder, an interrupted install) satisfied the old
+        // skip and could never be repaired through this tool. Every
+        // declared direct dependency/devDependency must resolve to a
+        // directory under node_modules before skipping; any missing dep
+        // runs the real install.
+        const nodeModulesPresent = await fs.stat(path.join(installDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+        let declaredDepsPresent = false;
+        if (nodeModulesPresent) {
+          try {
+            const pkgForDeps: unknown = JSON.parse(await fs.readFile(path.join(installDir, 'package.json'), 'utf-8')) as unknown;
+            if (isRecord(pkgForDeps)) {
+              const names: string[] = [];
+              for (const section of ['dependencies', 'devDependencies']) {
+                const rec = pkgForDeps[section];
+                if (isRecord(rec)) names.push(...Object.keys(rec));
+              }
+              declaredDepsPresent = await Promise.all(names.map((n) =>
+                fs.stat(path.join(installDir, 'node_modules', ...n.split('/'))).then((s) => s.isDirectory()).catch(() => false),
+              )).then((flags) => flags.every(Boolean));
+            }
+          } catch { declaredDepsPresent = false; }
+        }
+        if (nodeModulesPresent && declaredDepsPresent && (await packageLockMatchesPackageJson(path.join(installDir, 'package.json'), path.join(installDir, 'package-lock.json')))) {
+          return { success: true, skipped: true, message: `Dependencies already installed in ${installDir} (node_modules present and package-lock.json matches package.json) — skipping npm install.` };
+        }
+        // BVF scaffold guarantee (§3 step 1, shared with §1 step 3):
+        // this runs bare `npm install` and escapes to the repo root
+        // identically when there is no package.json — ensure the install
+        // dir owns one first (same shared helper as
+        // install_applet_package). --prefix pins npm to the install dir
+        // even if the write races/fails.
+        await ensureScaffoldForInstall(installDir, execCtx?.sessionId ?? 'session');
+        // Post-install verification (BVF §3 step 1): exit 0 alone is not
+        // success — every declared dependency must be present under this
+        // dir's node_modules, or the install did not land here.
+        const verifyDepsInstall = async (): Promise<string | null> => {
+          // Same dep set as the M6 skip above (dependencies +
+          // devDependencies): peerDependencies are NOT auto-installed by
+          // npm under --legacy-peer-deps, so they must not fail this check.
+          const declaredAfter = [...(await readDeclaredPackageNames(installDir, ['dependencies', 'devDependencies']))];
+          const depsChecks = await verifyInstalledPackages(installDir, declaredAfter);
+          const depsMissing = depsChecks.filter((c) => !c.present);
+          return depsMissing.length > 0
+            ? `npm install reported success but ${depsMissing.map((m) => m.name).join(', ')} is not present in ${installDir}/node_modules — the install did not land in this session project. Check that ${installDir}/package.json exists and re-run install_applet_dependencies.`
+            : null;
+        };
+        try {
+          const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+          const depsError = await verifyDepsInstall();
+          if (depsError) return { error: depsError };
+          // BVF compile (plan §3 step 3a): a successful install changed
+          // node_modules under installDir, so drop the cached check
+          // verdicts for it (and the session dir, when installDir is a
+          // subdirectory of it) — otherwise the next compile/lint
+          // replays the pre-install result.
+          invalidateProjectCheckCache(installDir);
+          invalidateTscRunCache(installDir);
+          if (installDir !== owned.dir) {
+            invalidateProjectCheckCache(owned.dir);
+            invalidateTscRunCache(owned.dir);
+          }
+          return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
+        } catch (firstErr: unknown) {
+          // M6: the second full install with --legacy-peer-deps only
+          // helps for an actual peer-dependency conflict — retry only
+          // when the first failure's output names one; anything else
+          // fails fast instead of paying a second 120 s install.
+          const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
+          const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
+          const firstOutput = `${firstStdout}\n${firstStderr}\n${firstMessage}`;
+          if (!/ERESOLVE|Could not resolve dependency|peer dep/i.test(firstOutput)) {
+            return { error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
+          }
+          try {
+            const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+            const depsError = await verifyDepsInstall();
+            if (depsError) return { error: depsError };
+            // BVF compile (plan §3 step 3a): same invalidation as the
+            // first-attempt success above — the install changed
+            // node_modules, so the cached verdicts must go.
+            invalidateProjectCheckCache(installDir);
+            invalidateTscRunCache(installDir);
+            if (installDir !== owned.dir) {
+              invalidateProjectCheckCache(owned.dir);
+              invalidateTscRunCache(owned.dir);
+            }
+            return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
+          } catch (legacyErr: unknown) {
+            const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+            const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : undefined;
+            return { error: `npm install failed: ${message}`, stderr };
+          }
+        }
       }
 
       case 'compile_applet': {
@@ -7883,12 +7388,7 @@ export async function executeServerTool(
         const projectDir = owned.dir;
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
-        if (tsFiles.length === 0) {
-          // F1: a no-files check is a passing verdict — it clears any
-          // stored failure hash / type-error verdict for the session.
-          noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, undefined, false);
-          return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
-        }
+        if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
         // BVF §1 step 4: hard gate at the entry, before either checker
         // branch — a React session with no package.json cannot compile
         // meaningfully. Same canonical message as the §3 step-2 fail-fast
@@ -7898,9 +7398,6 @@ export async function executeServerTool(
         // in-process check is the second layer if the entry gate is ever
         // bypassed.)
         if (await missingReactScaffold(projectDir)) {
-          // F1: a scaffold-gate failure names no source files — not a
-          // type-error verdict, and it clears the repeat tracker.
-          noteCompileOutcome(projectDir, execCtx?.sessionId, false, false, undefined, false);
           return { success: false, message: reactScaffoldGateMessage('compile'), output: '' };
         }
         const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
@@ -7928,9 +7425,6 @@ export async function executeServerTool(
           // verification — say so instead of claiming TypeScript passed.
           if (checkRes.typeCheckError) {
             const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
-            // F1: a crashed check names no verifiable errors — not a
-            // type-error verdict, and it clears the repeat tracker.
-            noteCompileOutcome(projectDir, execCtx?.sessionId, false, false, output || checkRes.typeCheckError, false);
             return {
               success: false,
               message: `Build check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
@@ -7950,32 +7444,20 @@ export async function executeServerTool(
             const installHint = unlisted.length > 0
               ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then compile again.`
               : '';
-            // F1: a failure naming source-file diagnostics IS a
-            // type-error verdict (an unlisted-dependency-only failure is
-            // an install problem, not a type error). A 2nd identical
-            // failure injects the repeat note + flag for the loops'
-            // repair-budget gate.
-            const hasTypeErrors = checkRes.issues.some((i) => i.category !== 'unlisted-dependency');
-            const repeated = noteCompileOutcome(projectDir, execCtx?.sessionId, false, hasTypeErrors, output, true);
             return {
               success: false,
-              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}${repeated ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
+              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}`,
               output,
-              ...(repeated ? { repeatedFailure: true } : {}),
             };
           }
           // L8: zero files checked is "nothing to check", not a clean
           // verification of zero files.
           if (checkRes.filesChecked === 0) {
-            // F1: passing verdict — clears the repeat tracker / verdict.
-            noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, undefined, false);
             return { success: true, message: 'Nothing to check — the project has no checkable source files (only config/tool files).', stdout: '' };
           }
           // M14: only claim TypeScript was verified when the type-check
           // actually ran (no .ts/.tsx files means it did not).
           const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
-          // F1: passing verdict — clears the repeat tracker / verdict.
-          noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, undefined, false);
           return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})`, stdout: '' };
         }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
@@ -7990,29 +7472,13 @@ export async function executeServerTool(
         const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
         const cachedTsc = tscRunCache.get(projectDir);
         if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
-          if (cachedTsc.success) {
-            // F1: passing verdict — clears the repeat tracker / verdict.
-            noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, cachedTsc.output, false);
-            return { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output };
-          }
-          // F1: a cached tsc failure is still a fresh observation of
-          // the same errors — a 2nd identical failure injects the
-          // repeat note + flag. A tsc failure with no `error TS` line
-          // (e.g. TS5055, a config error) is not a type-error verdict,
-          // so the config-edit guard stays off it.
-          const cachedRepeated = noteCompileOutcome(projectDir, execCtx?.sessionId, false, /error TS\d+/.test(cachedTsc.output), cachedTsc.output, true);
-          return {
-            success: false,
-            message: `Build failed with TypeScript/compilation errors${cachedRepeated ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
-            output: cachedTsc.output,
-            ...(cachedRepeated ? { repeatedFailure: true } : {}),
-          };
+          return cachedTsc.success
+            ? { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output }
+            : { success: false, message: 'Build failed with TypeScript/compilation errors', output: cachedTsc.output };
         }
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
           setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
-          // F1: passing verdict — clears the repeat tracker / verdict.
-          noteCompileOutcome(projectDir, execCtx?.sessionId, true, false, stdout.trim(), false);
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
         } catch (compErr: unknown) {
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
@@ -8025,9 +7491,6 @@ export async function executeServerTool(
           // retry re-runs the check. Detection via execTimedOut, which
           // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
           if (execTimedOut(compErr)) {
-            // F1: a timeout names no errors — not a type-error verdict,
-            // and it clears the repeat tracker.
-            noteCompileOutcome(projectDir, execCtx?.sessionId, false, false, output, false);
             return {
               success: false,
               message: 'tsc timed out after 30s',
@@ -8036,14 +7499,10 @@ export async function executeServerTool(
             };
           }
           setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
-          // F1: 2nd identical tsc failure injects the repeat note +
-          // flag (see the cached branch above for the verdict rule).
-          const repeated = noteCompileOutcome(projectDir, execCtx?.sessionId, false, /error TS\d+/.test(output), output, true);
           return {
             success: false,
-            message: `Build failed with TypeScript/compilation errors${repeated ? ` ${REPEATED_COMPILE_FAILURE_NOTE}` : ''}`,
+            message: "Build failed with TypeScript/compilation errors",
             output,
-            ...(repeated ? { repeatedFailure: true } : {}),
           };
         }
       }
@@ -8197,9 +7656,8 @@ export async function executeServerTool(
       }
 
       case 'delete_file': {
-        // F3: reads the canonicalised outer toolArgs (no shadowing) —
-        // TargetFile already covers the filePath/path variants.
-        const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || '';
+        const toolArgs = args as Record<string, unknown>;
+        const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || (typeof toolArgs.filePath === 'string' && toolArgs.filePath) || '';
         // R4 N1: a bare delete re-roots into the session like the bare
         // writes do (R3 N2) — the old call unlinked the repo-root file
         // (index.html, the Vite entry, is a valid bare target) while the
@@ -8223,7 +7681,7 @@ export async function executeServerTool(
       }
 
       case 'delete_dir': {
-        // F3: reads the canonicalised outer toolArgs (no shadowing).
+        const toolArgs = args as Record<string, unknown>;
         const rawTarget = typeof toolArgs.DirectoryPath === 'string' ? toolArgs.DirectoryPath : '';
         const { abs, relative, isSecret } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -8265,10 +7723,9 @@ export async function executeServerTool(
       }
 
       case 'move': {
-        // F3: reads the canonicalised outer toolArgs (no shadowing) —
-        // SourcePath/DestinationPath already cover the camelCase variants.
-        const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || '';
-        const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || '';
+        const toolArgs = args as Record<string, unknown>;
+        const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || (typeof toolArgs.sourcePath === 'string' && toolArgs.sourcePath) || '';
+        const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || (typeof toolArgs.destinationPath === 'string' && toolArgs.destinationPath) || '';
         // Secret guard (bug-hunt HIGH, fixed 2026-12-02): move used to
         // bypass every secret guard — a model could move .secrets.json /
         // router-keys.json out into projects/ and read them. Both ends go
@@ -8541,22 +7998,6 @@ export async function executeServerTool(
             return { ...reactCheck, pages: [] };
           }
           const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
-          // F5 (shop-fix): the HTTP shape-check above is blind to TS
-          // errors — it fetches static files from disk, so a project
-          // whose build fails (the shop's 25 TS errors) still verified
-          // as "Preview OK" on stale files. The Sandpack path already
-          // type-checks, so the gate only applies on this fall-through
-          // (projects with node_modules or a build script): when the
-          // session holds .tsx/.ts sources, fold the type-check issues
-          // into jsSyntaxErrors and fail the check.
-          const previewSessionDir = resolvePreviewSessionDir(rawTarget, execCtx);
-          if (previewSessionDir) {
-            const typeGate = await gatePreviewOnTypeCheck(previewSessionDir);
-            if (typeGate.ran && typeGate.typeErrors.length > 0) {
-              main.jsSyntaxErrors.push(...typeGate.typeErrors);
-              main.ok = false;
-            }
-          }
           // R3 F-02: a local-JS syntax error now fails main.ok in EVERY
           // mode (checkPreviewPage), so single-page builds no longer
           // pass with a broken external .js. SEO + performance only
@@ -8705,7 +8146,7 @@ export async function executeServerTool(
       }
 
       case 'read_multiple_files': {
-        // F3: reads the canonicalised outer toolArgs (no shadowing).
+        const toolArgs = args as Record<string, unknown>;
         const paths: string[] = Array.isArray(toolArgs.FilePaths)
           ? toolArgs.FilePaths.filter((p): p is string => typeof p === 'string').slice(0, 10)
           : [];
@@ -8737,7 +8178,7 @@ export async function executeServerTool(
       }
 
       case 'compute_file_diff': {
-        // F3: reads the canonicalised outer toolArgs (no shadowing).
+        const toolArgs = args as Record<string, unknown>;
         const rawTarget = typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : '';
         if (!rawTarget) return { error: 'TargetFile is required' };
         // R4 N5: a bare diff re-roots into the session like the bare
@@ -8774,7 +8215,7 @@ export async function executeServerTool(
       }
 
       case 'debug_error_analysis': {
-        // F3: reads the canonicalised outer toolArgs (no shadowing).
+        const toolArgs = args as Record<string, unknown>;
         return await runDebugErrorAnalysis(
           typeof toolArgs.ErrorMessage === 'string' ? toolArgs.ErrorMessage : undefined,
           typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : undefined,
