@@ -1534,7 +1534,7 @@ export async function runParallelCoders(opts: {
         runAbort.abort(new DOMException('Cancelled by user', 'AbortError'));
         return;
       }
-      if (opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs) {
+      if (process.env.DISABLE_TURN_TIMEOUT !== 'true' && opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs) {
         runAbort.abort(new DOMException('Turn deadline reached', 'AbortError'));
       }
     };

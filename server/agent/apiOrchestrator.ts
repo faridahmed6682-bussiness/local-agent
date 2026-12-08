@@ -395,6 +395,23 @@ export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string
   return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId) || (!!execCtx.turnId && cancelledTurnIds.has(execCtx.turnId));
 }
 
+/**
+ * Determines whether the turn-level wall-clock time limit (TURN_MAX_MS)
+ * is enforced.
+ * User request: "১০ মিনিটের টার্ন সময সীমা কোন থাকবে না, যতক্ষণ কাজ শেষ করতে লাগে কাজ করতে থাকবে"
+ * In live operation, turn time limits are disabled so builds, background coders,
+ * and verifications run to completion without being cut off.
+ * Timeouts remain active in automated test suites (NODE_ENV === 'test') or when
+ * explicitly enabled via ENABLE_TURN_TIMEOUT='true' or caller-supplied turnDeadlineMs.
+ */
+export function isTurnTimeLimitEnforced(execCtx?: ToolExecutionContext): boolean {
+  if (process.env.DISABLE_TURN_TIMEOUT === 'true') return false;
+  if (process.env.ENABLE_TURN_TIMEOUT === 'true') return true;
+  if (process.env.NODE_ENV === 'test') return true;
+  if (execCtx?.turnDeadlineMs !== undefined) return true;
+  return false;
+}
+
 // H4: per-round abort wiring — one AbortSignal that fires on (a) a
 // wall-clock timeout (default 120 s) or (b) the user stopping the turn
 // (Stop / Take over / client disconnect). Loops pass this signal into the
@@ -2535,7 +2552,7 @@ export async function executeToolWithLiveEvents(
   // that already spent its 10 minutes must not start new work. A tool
   // already running is left alone; there is no Promise.race timeout
   // here, which would leave in-flight work running (the ERR-L2 pattern).
-  if (execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs) {
+  if (isTurnTimeLimitEnforced(execCtx) && execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs) {
     return { error: 'Turn time budget spent (10 min) — tool call not started.' };
   }
   const mapped = mapToolToActionStep(callName, argsObj);
@@ -4372,7 +4389,7 @@ export async function verifyBuiltSite(
   // run (its build/test/visual steps would overrun the 10-min cap). A
   // timeout here is NOT deterministic: no repair round is spent on it.
   const deadlineSpent = (): { ok: boolean; brief: string; deterministicFailure: boolean } | null =>
-    execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs
+    isTurnTimeLimitEnforced(execCtx) && execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs
       ? { ok: false, brief: 'verification stopped — turn time budget spent (10 min)', deterministicFailure: false }
       : null;
   try {
@@ -5324,8 +5341,13 @@ export async function streamOpenAICompatible(
     ? checkpoint.turnStartedAtMs
     : Date.now();
   // ORC-L3: thread the turn deadline through execCtx so tools and verify
-  // can refuse new work past it (see ToolExecutionContext.turnDeadlineMs).
-  execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
+  // can refuse new work past it when enforced.
+  // Note: For live user turns, turn time limits are disabled so tasks run to completion.
+  if (isTurnTimeLimitEnforced(execCtx)) {
+    execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
+  } else {
+    delete execCtx.turnDeadlineMs;
+  }
   let repairCapStop: RepairBudgetCheck | null = null;
   /** The single gate for dispatching one more repair round — all three
    * bounds (rounds + tokens + wall clock) plus the escalation desync
@@ -5338,7 +5360,7 @@ export async function streamOpenAICompatible(
    * a wasted repair attempt even though no verify round dispatched it. */
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
       { nowMs: Date.now(), deterministicFailure },
     );
   /** Record a cap hit: live event now, clear note in the delivered text
@@ -5464,7 +5486,7 @@ export async function streamOpenAICompatible(
     // the declared type.
     const repairStopped = repairCapStop as RepairBudgetCheck | null;
     if (repairStopped) break;
-    if (Date.now() - turnStartedAtMs >= TURN_MAX_MS) {
+    if (isTurnTimeLimitEnforced(execCtx) && Date.now() - turnStartedAtMs >= TURN_MAX_MS) {
       const detail = `turn time budget spent (${String(Math.floor((Date.now() - turnStartedAtMs) / 1000))}s of ${String(TURN_MAX_MS / 1000)}s used)`;
       // VER-M2(b): record the time cap as the repair stop so the post-loop
       // final check can skip its re-verify (a re-verify after the time cap
@@ -6799,15 +6821,20 @@ export async function runGeminiAgentLoop(
     ? checkpoint.turnStartedAtMs
     : Date.now();
   // ORC-L3: thread the turn deadline through execCtx so tools and verify
-  // can refuse new work past it (see ToolExecutionContext.turnDeadlineMs).
-  execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
+  // can refuse new work past it when enforced.
+  // Note: For live user turns, turn time limits are disabled so tasks run to completion.
+  if (isTurnTimeLimitEnforced(execCtx)) {
+    execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
+  } else {
+    delete execCtx.turnDeadlineMs;
+  }
   let repairCapStop: RepairBudgetCheck | null = null;
   // F1: identical compile failures count against the repair budget too
   // (execCtx.repeatedCompileFailures, charged in
   // executeToolWithLiveEvents) — same rule as the OpenAI loop's gate.
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
       { nowMs: Date.now(), deterministicFailure },
     );
   const noteRepairCap = (check: RepairBudgetCheck, brief: string): void => {
@@ -6994,7 +7021,7 @@ export async function runGeminiAgentLoop(
     // the declared type.
     const repairStopped = repairCapStop as RepairBudgetCheck | null;
     if (repairStopped) break;
-    if (Date.now() - turnStartedAtMs >= TURN_MAX_MS) {
+    if (isTurnTimeLimitEnforced(execCtx) && Date.now() - turnStartedAtMs >= TURN_MAX_MS) {
       const detail = `turn time budget spent (${String(Math.floor((Date.now() - turnStartedAtMs) / 1000))}s of ${String(TURN_MAX_MS / 1000)}s used)`;
       // VER-M2(b): record the time cap as the repair stop so the post-loop
       // final check can skip its re-verify (a re-verify after the time cap
