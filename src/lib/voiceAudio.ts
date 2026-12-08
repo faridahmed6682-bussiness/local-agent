@@ -151,14 +151,14 @@ export function computeRmsLevel(input: Float32Array): number {
 
 // ---- PCM playback (one source at a time, exactly-once onended) -----------
 
-/** Sequential PCM16 playback on the shared context. Chunks queue in order;
- * stop() halts the current source and drops the queue. Every source's
- * onended fires its advance exactly once (app fix: TTS exactly-once). */
+/** Gapless sample-accurate PCM16 playback on the shared context. Chunks are
+ * scheduled back-to-back using ctx.currentTime + nextStartTime so streamed
+ * speech plays smoothly without gaps or clicks. stop() halts and disconnects
+ * all active sources immediately (barge-in / end-of-call). */
 export class PcmPlayer {
   private readonly ctx: AudioContext;
-  private queue: Array<{ pcm: Int16Array; sampleRate: number }> = [];
-  private current: AudioBufferSourceNode | null = null;
-  private pumping = false;
+  private readonly activeSources = new Set<AudioBufferSourceNode>();
+  private nextStartTime = 0;
 
   constructor(ctx: AudioContext) {
     this.ctx = ctx;
@@ -166,62 +166,53 @@ export class PcmPlayer {
 
   play(pcm: Int16Array, sampleRate: number): void {
     if (pcm.length === 0) return;
-    this.queue.push({ pcm, sampleRate });
-    this.pump();
-  }
-
-  get isPlaying(): boolean {
-    return this.current !== null || this.queue.length > 0;
-  }
-
-  stop(): void {
-    this.queue = [];
-    // Audit A20 L87: pumping must reset here too — a wedge left it true
-    // and every later play() returned early forever.
-    this.pumping = false;
-    const src = this.current;
-    this.current = null;
-    if (src) {
-      try { src.stop(); } catch { /* already stopped */ }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
     }
-  }
-
-  private pump(): void {
-    if (this.pumping || this.current !== null) return;
-    const next = this.queue.shift();
-    if (!next) return;
-    this.pumping = true;
-    // Audit A20 L87: createBuffer throws on a bad sample rate — the old
-    // code set pumping = true first with no try/catch, so one bad chunk
-    // wedged playback for the page lifetime (queue growing unboundedly).
-    // Drop the bad chunk, reset, and keep pumping the rest.
     let buffer: AudioBuffer;
     try {
-      buffer = this.ctx.createBuffer(1, next.pcm.length, next.sampleRate);
+      buffer = this.ctx.createBuffer(1, pcm.length, sampleRate);
     } catch {
-      this.pumping = false;
-      this.pump();
+      // Bad sample rate or disposed context — drop this chunk without wedging playback.
       return;
     }
-    buffer.getChannelData(0).set(toFloat32(next.pcm));
+    buffer.getChannelData(0).set(toFloat32(pcm));
     const src = this.ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(this.ctx.destination);
-    this.current = src;
-    let ended = false;
+    this.activeSources.add(src);
     src.onended = () => {
-      if (ended) return;
-      ended = true;
-      if (this.current === src) this.current = null;
-      this.pumping = false;
-      this.pump();
+      this.activeSources.delete(src);
+      try { src.disconnect(); } catch { /* already disconnected */ }
+      if (this.activeSources.size === 0 && this.ctx.currentTime >= this.nextStartTime) {
+        this.nextStartTime = 0;
+      }
     };
+    const now = this.ctx.currentTime;
+    // Schedule slightly ahead when starting fresh/underrunning so audio hardware doesn't clip.
+    const startAt = this.nextStartTime > now + 0.005 ? this.nextStartTime : now + 0.015;
+    this.nextStartTime = startAt + buffer.duration;
     try {
-      src.start();
+      src.start(startAt);
     } catch {
-      this.current = null;
-      this.pumping = false;
-      this.pump();
+      this.activeSources.delete(src);
+      try { src.disconnect(); } catch { /* ignore */ }
+      this.nextStartTime = 0;
+    }
+  }
+
+  get isPlaying(): boolean {
+    return this.activeSources.size > 0;
+  }
+
+  stop(): void {
+    this.nextStartTime = 0;
+    const sources = Array.from(this.activeSources);
+    this.activeSources.clear();
+    for (const src of sources) {
+      src.onended = null;
+      try { src.stop(); } catch { /* already stopped */ }
+      try { src.disconnect(); } catch { /* already disconnected */ }
     }
   }
 }
@@ -254,6 +245,7 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
   private stream: MediaStream | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private silentGainNode: GainNode | null = null;
   // ScriptProcessor is deprecated but kept deliberately: it is the mic
   // fallback for WebViews without AudioWorklet (see startMic).
   // eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -274,6 +266,10 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       // in-app browser mic behaviour is UNVERIFIED — degrade, don't crash).
       throw new Error('MIC_UNAVAILABLE');
     }
+    // Create/unlock the shared AudioContext synchronously inside the user tap
+    // gesture BEFORE awaiting getUserMedia, otherwise mobile browsers block
+    // AudioContext startup and playback arrives silently.
+    const ctx = getSharedAudioContext();
     let stream: MediaStream;
     try {
       stream = await mediaDevices.getUserMedia({
@@ -286,7 +282,9 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       throw new Error('MIC_UNAVAILABLE');
     }
     this.stream = stream;
-    const ctx = getSharedAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
     const source = ctx.createMediaStreamSource(stream);
     this.sourceNode = source;
 
@@ -309,8 +307,10 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
         URL.revokeObjectURL(url);
       }
       const node = new AudioWorkletNode(ctx, 'live-call-mic');
-      node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-        handleFloat(ev.data);
+      node.port.onmessage = (ev: MessageEvent<unknown>) => {
+        if (ev.data instanceof Float32Array) {
+          handleFloat(ev.data);
+        }
       };
       source.connect(node);
       // Worklet nodes need a (silent) output connection to keep processing.
@@ -319,6 +319,7 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       node.connect(silent);
       silent.connect(ctx.destination);
       this.workletNode = node;
+      this.silentGainNode = silent;
     } catch {
       // ScriptProcessor fallback for WebViews without AudioWorklet —
       // deprecated, but the only capture path there.
@@ -335,15 +336,25 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       node.connect(silent);
       silent.connect(ctx.destination);
       this.scriptNode = node;
+      this.silentGainNode = silent;
     }
   }
 
   stopMic(): void {
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+    }
+    if (this.scriptNode) {
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
+      this.scriptNode.onaudioprocess = null;
+    }
     try { this.workletNode?.disconnect(); } catch { /* already disconnected */ }
     try { this.scriptNode?.disconnect(); } catch { /* already disconnected */ }
+    try { this.silentGainNode?.disconnect(); } catch { /* already disconnected */ }
     try { this.sourceNode?.disconnect(); } catch { /* already disconnected */ }
     this.workletNode = null;
     this.scriptNode = null;
+    this.silentGainNode = null;
     this.sourceNode = null;
     if (this.stream) {
       // Every exit path stops the tracks (app fix: mic-leak).
@@ -353,7 +364,8 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
   }
 
   playAudio(pcm16: Int16Array, sampleRate: number): void {
-    if (!this.player) this.player = new PcmPlayer(getSharedAudioContext());
+    const ctx = getSharedAudioContext();
+    if (!this.player) this.player = new PcmPlayer(ctx);
     this.player.play(pcm16, sampleRate);
   }
 

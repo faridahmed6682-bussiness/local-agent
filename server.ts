@@ -10,7 +10,7 @@ import { promisify } from 'util';
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
-import { checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
 import { formatMemoryUsage, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
@@ -35,7 +35,7 @@ import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsReg
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
-import { canRestoreServerKeys, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
+import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession } from './server/agent/sessionOwnership.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
@@ -49,6 +49,7 @@ import {
   getAllModelsByTask,
   getTaskModelPreferences,
   setTaskModelPreference,
+  listProviderKeys,
   type TaskKind,
 } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
@@ -859,6 +860,24 @@ export async function startServer() {
   app.get('/api/auth/me', (req, res) => {
     const pairingId = resolvePairingId(req);
     res.json({ pairingId, isOwner: pairingId !== null && isOwnerPairing(pairingId) });
+  });
+  // Local / Termux session bootstrap: only active when neither server-lock
+  // nor Google sign-in is configured. Mints the same-origin nexus_pair_id
+  // cookie required by WS routes (/api/voice/live) and claims owner on first
+  // local visit when no owner pairing exists yet.
+  app.post('/api/auth/local-session', (req, res) => {
+    if (getServerAuthToken() !== null || isGoogleSignInConfigured()) {
+      return res.status(403).json({
+        success: false,
+        error: 'Local session bootstrap is disabled when server auth or Google sign-in is configured.',
+      });
+    }
+    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
+    const pairingId = setPairingIdCookie(req, res);
+    try {
+      if (getOwnerPairingIds().length === 0) registerPairing(pairingId);
+    } catch { /* registry write failed — session cookie still set */ }
+    res.json({ success: true, pairingId, isOwner: isOwnerPairing(pairingId) });
   });
   app.post('/api/auth/unpair', (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
@@ -4931,6 +4950,7 @@ service cloud.firestore {
       // transcriptions must not burn the owner's Groq keys. Env keys
       // stay shared (server-wide by design).
       const owner = ownerKeyForPairing(resolvePairingId(req));
+      const googleSub = await googleSubForRequest(req);
       const groqKeys: string[] = [];
       const seenGroq = new Set<string>();
       const addGroqKey = (k: string) => {
@@ -4939,10 +4959,11 @@ service cloud.firestore {
       };
       for (const k of (process.env.GROQ_API_KEYS || '').split(',')) addGroqKey(k);
       addGroqKey(process.env.GROQ_API_KEY || '');
-      for (const k of await loadSecrets()) {
+      for (const k of await loadSecrets(googleSub ?? undefined)) {
         if (k.provider === 'groq' && k.isActive
-          && isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null }, owner)) addGroqKey(k.apiKey);
+          && isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, owner, googleSub)) addGroqKey(k.apiKey);
       }
+      for (const k of await listProviderKeys('groq', owner, { googleSub })) addGroqKey(k);
       if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       const audioBody: unknown = req.body;
       if (!(audioBody instanceof Buffer) || audioBody.length === 0) return res.status(400).json({ error: 'No audio received.' });
@@ -4968,7 +4989,7 @@ service cloud.firestore {
           // Network/timeout failure — record it (60 s cooldown, like
           // any other provider failure) and try the next key.
           // SEC-M3: transcription used to be invisible to key accounting.
-          await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }).catch(() => { /* accounting must never fail the transcription */ });
+          await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }, googleSub).catch(() => { /* accounting must never fail the transcription */ });
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
           continue;
         }
@@ -4976,7 +4997,7 @@ service cloud.firestore {
         if (r.ok) {
           // SEC-M3: a transcription is a real Groq use — record it so
           // the daily-budget gate and the Keys tab see voice traffic.
-          await recordKeySuccess('groq', groqKey).catch(() => { /* accounting must never fail the transcription */ });
+          await recordKeySuccess('groq', groqKey, {}, googleSub).catch(() => { /* accounting must never fail the transcription */ });
           return res.json({
             text: isRecord(j) && typeof j.text === 'string' ? j.text : '',
             language: isRecord(j) && typeof j.language === 'string' ? j.language : 'bn',
@@ -4988,7 +5009,7 @@ service cloud.firestore {
         // failure (401 disables the key, 429 parks it) so a dead Groq
         // key is not retried on every transcription call.
         const jErr = scrubKeyMaterial(isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '');
-        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }).catch(() => { /* accounting must never fail the transcription */ });
+        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, googleSub).catch(() => { /* accounting must never fail the transcription */ });
         // 429 / 5xx: the key (or Groq) is throttled — try the next key.
         if (r.status === 429 || r.status >= 500) {
           lastError = { status: r.status, message: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` };
@@ -5002,7 +5023,12 @@ service cloud.firestore {
         return res.status(502).json({ error: 'Groq Whisper timed out (30 s failover deadline).' });
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: scrubKeyMaterial(lastError?.message || 'Groq Whisper failed on every configured key.') });
-    } catch (err: unknown) { res.status(500).json({ error: scrubKeyMaterial(errMsg(err)) }); }
+    } catch (err: unknown) {
+      if (isKeyPoolReadFailed(err) || isGoogleIdentityReadError(err)) {
+        return res.status(500).json({ error: scrubKeyMaterial(errMsg(err, 'Could not read your key pool — please try again.')) });
+      }
+      res.status(500).json({ error: scrubKeyMaterial(errMsg(err)) });
+    }
   }));
 
   // ---- Voice reply (free Gemini TTS, Slice 1 of voice calling) -----------

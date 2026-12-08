@@ -162,6 +162,10 @@ export interface LiveCallOptions {
   setupTimeoutMs?: number;
   wakeDelaysMs?: readonly number[];
   sleep?: (ms: number) => Promise<void>;
+  /** Optional session-preparation step run after mic capture starts and before
+   * opening the WebSocket (e.g. establishing a local pairing cookie or
+   * refreshing a Google session cookie). */
+  prepareConnect?: () => Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
 /** Minimal socket surface the client uses — a real WebSocket satisfies it
@@ -314,6 +318,7 @@ export class LiveCallClient {
   private readonly setupTimeoutMs: number;
   private readonly wakeDelaysMs: readonly number[];
   private readonly sleepFn: (ms: number) => Promise<void>;
+  private prepareConnectFn: (() => Promise<{ ok: true } | { ok: false; message: string }>) | null;
 
   private state: LiveCallState = 'idle';
   private socket: LiveSocket | null = null;
@@ -389,6 +394,15 @@ export class LiveCallClient {
     this.setupTimeoutMs = options.setupTimeoutMs ?? LIVE_SETUP_TIMEOUT_MS;
     this.wakeDelaysMs = options.wakeDelaysMs ?? LIVE_WAKE_RETRY_DELAYS_MS;
     this.sleepFn = options.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
+    this.prepareConnectFn = options.prepareConnect ?? null;
+  }
+
+  /** Set (or replace) the pre-connect session check without changing the
+   * constructor signature. */
+  setPrepareConnect(
+    fn: (() => Promise<{ ok: true } | { ok: false; message: string }>) | null,
+  ): void {
+    this.prepareConnectFn = fn;
   }
 
   get currentState(): LiveCallState {
@@ -428,6 +442,25 @@ export class LiveCallClient {
     const audio = this.audio ?? new BrowserLiveCallAudio();
     this.audioImpl = audio;
     if (!(await this.startMic(audio))) return false;
+
+    if (this.prepareConnectFn) {
+      let prep: { ok: true } | { ok: false; message: string };
+      try {
+        prep = await this.prepareConnectFn();
+      } catch {
+        prep = { ok: false, message: LIVE_CONNECT_FAILED_MESSAGE };
+      }
+      if (this.isEnded()) {
+        this.cleanupAudio();
+        this.setState('idle');
+        return false;
+      }
+      if (!prep.ok) {
+        this.cleanupAudio();
+        this.fail(prep.message);
+        return false;
+      }
+    }
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       if (this.isEnded()) {
@@ -623,10 +656,18 @@ export class LiveCallClient {
             return;
           }
           if (msg.type === 'error') {
-            // Server rejected the session before it opened. A full pool
-            // (audit A20 M78) must fail fast — remember it for start().
+            // Server rejected the session before it opened. Non-retryable
+            // conditions (pool-full, auth-required, identity/pool read error,
+            // model-unavailable) fail fast instead of burning wake-retries.
             if (msg.code === 'pool-full') {
               this.poolFullMessage = msg.message || LIVE_POOL_FULL_MESSAGE;
+            } else if (
+              msg.code === 'auth-required' ||
+              msg.code === 'identity-read-failed' ||
+              msg.code === 'pool-read-failed' ||
+              msg.code === 'model-unavailable'
+            ) {
+              this.authFailedMessage = msg.message || LIVE_CONNECT_FAILED_MESSAGE;
             } else if (msg.message) {
               // R1 voice H2: keep the server's specific diagnosis for
               // start()'s final failure — no-keys / keys-unavailable /

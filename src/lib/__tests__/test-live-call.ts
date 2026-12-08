@@ -88,7 +88,9 @@ class FakeSocket implements LiveSocket {
     this.closed = true;
     this.readyState = 3;
     const handler = this.onclose;
-    if (handler) handler(new CloseEvent('close'));
+    if (handler) {
+      handler(typeof CloseEvent !== 'undefined' ? new CloseEvent('close') : ({ code: 1000 } as unknown as CloseEvent));
+    }
   }
 
   emitOpen(): void {
@@ -111,7 +113,9 @@ class FakeSocket implements LiveSocket {
   emitClose(): void {
     this.readyState = 3;
     const handler = this.onclose;
-    if (handler) handler(new CloseEvent('close'));
+    if (handler) {
+      handler(typeof CloseEvent !== 'undefined' ? new CloseEvent('close') : ({ code: 1000 } as unknown as CloseEvent));
+    }
   }
 
   /** Close with an explicit code (e.g. 4401 unauthenticated, 1006
@@ -1188,6 +1192,52 @@ async function main(): Promise<void> {
       assert.deepStrictEqual(previews, [{ url: '/projects/chat-42/index.html', html: '<html/>', sessionId: 'chat-42' }]);
     });
     client.end();
+  }
+
+  // 17. setPrepareConnect rejection cleans up mic immediately and fails fast
+  //     without opening any WebSocket or burning wake-retries.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      sleep: () => Promise.resolve(),
+    });
+    client.setPrepareConnect(async () => ({
+      ok: false,
+      message: 'Sign in with Google first to start a live call, or use push-to-talk.',
+    }));
+    const ok = await client.start();
+    check('prepareConnect failure returns false and fails fast', () => {
+      assert.strictEqual(ok, false);
+      assert.strictEqual(fakes.length, 0);
+      assert.strictEqual(audio.micStopped, true);
+      assert.ok(cb.errors.some((e) => e.message.includes('Sign in with Google first')));
+    });
+  }
+
+  // 18. Non-retryable pre-ready errors (identity-read-failed / model-unavailable)
+  //     fail fast without burning wake-retries, while no-keys still retries.
+  for (const code of ['auth-required', 'identity-read-failed', 'pool-read-failed', 'model-unavailable'] as const) {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      sleep: () => Promise.resolve(),
+    });
+    const started = client.start();
+    await sleep(10);
+    fakes[0].emitMessage({ type: 'error', code, message: `Fatal: ${code}` });
+    const ok = await started;
+    check(`${code} pre-ready error fails fast without wake-retries`, () => {
+      assert.strictEqual(ok, false);
+      assert.strictEqual(fakes.length, 1);
+      assert.ok(cb.errors.some((e) => e.message === `Fatal: ${code}`));
+    });
   }
 
   console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);

@@ -20,6 +20,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Loader2 } from 'lucide-react';
 import { LiveCallClient, type LiveCallState } from '../lib/liveCall';
+import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
 
 export interface VoiceCallControl {
   end: () => void;
@@ -62,11 +63,69 @@ const WAVE_BARS = [0.6, 1, 0.8, 0.9, 0.7];
 
 function stateLabel(state: LiveCallState, detail?: string): string {
   if (state === 'waking') return detail ?? 'Waking up…';
-  if (state === 'connecting') return 'Connecting…';
+  if (state === 'connecting') return detail ?? 'Connecting…';
   if (state === 'listening') return 'Listening… speak now';
   if (state === 'speaking') return 'Speaking…';
   if (state === 'error') return 'Call failed';
   return 'Live call';
+}
+
+/** Ensure the browser has an authenticated session cookie (pairingId cookie or
+ * Google session cookie) before opening the WebSocket to /api/voice/live, since
+ * WebSocket upgrades cannot send Authorization Bearer headers cleanly.
+ * Transient network errors return ok: true so the caller's wake-retry loop
+ * still wakes a sleeping Render worker. */
+async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; message: string }> {
+  try {
+    const meRes = await fetch('/api/auth/me', { credentials: 'include' });
+    if (meRes.ok) {
+      const me = (await meRes.json()) as {
+        pairingId?: string | null;
+        googleUser?: unknown;
+      };
+      if (me?.pairingId || me?.googleUser) {
+        return { ok: true };
+      }
+    }
+    const cfgRes = await fetch('/api/google/config', { credentials: 'include' });
+    const cfg = cfgRes.ok
+      ? ((await cfgRes.json()) as { configured?: boolean })
+      : { configured: false };
+    if (cfg?.configured) {
+      const idToken = await getFreshGoogleIdToken();
+      if (!idToken) {
+        return {
+          ok: false,
+          message: 'Sign in with Google first to start a live call, or use push-to-talk.',
+        };
+      }
+      const signInRes = await fetch('/api/google/signin', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!signInRes.ok) {
+        return {
+          ok: false,
+          message: 'Could not verify your Google session for live calling. Sign in again, or use push-to-talk.',
+        };
+      }
+      return { ok: true };
+    }
+    const localRes = await fetch('/api/auth/local-session', {
+      method: 'POST',
+      credentials: 'include',
+    });
+    if (localRes.status === 403) {
+      return {
+        ok: false,
+        message: 'Live voice needs pairing — pair this browser first, then try the call again.',
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: true };
+  }
 }
 
 export const VoiceCall: React.FC<VoiceCallProps> = ({
@@ -182,6 +241,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         resetCallUi();
       },
     }, { conversationId: boundConversationId });
+    client.setPrepareConnect(ensureBrowserCallSession);
     clientRef.current = client;
     void client.start();
   };

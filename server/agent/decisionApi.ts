@@ -139,12 +139,17 @@ export async function decideWithGemini(opts: {
   timeoutMs?: number;
   apiKey?: string;
   ownerKey?: string;
+  googleSub?: string | null;
 }): Promise<DecisionResult> {
   if (typeof opts.input !== 'string' || !opts.input.trim()) {
     throw new DecisionError('decideWithGemini: non-empty input is required');
   }
   validateQuestions(opts.questions);
-  const keys = opts.apiKey ? [opts.apiKey] : await readGeminiKeysFromStores(opts.ownerKey);
+  const keys = opts.apiKey
+    ? [opts.apiKey]
+    : opts.googleSub
+      ? await readGeminiKeysFromStores(opts.ownerKey, { googleSub: opts.googleSub })
+      : await readGeminiKeysFromStores(opts.ownerKey);
   if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
   const timeoutMs = opts.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS;
   const attempts = keys.slice(0, 2);

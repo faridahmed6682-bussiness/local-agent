@@ -66,7 +66,7 @@ export function createVoiceTurnExecutor(
     const state: MidTaskState | undefined = req.calledAnyTool
       ? { calledAnyTool: true }
       : undefined;
-    const intent = await decideIntent(text, req.history ?? [], state, req.ownerKey);
+    const intent = await decideIntent(text, req.history ?? [], state, req.ownerKey, req.googleSub);
     if (intent === 'casual') return { handled: false };
     // Task: the exact typed-message execution path. pairingId is the
     // owner key, or null for the legacy slot (ownerKeyForPairing maps
@@ -76,6 +76,7 @@ export function createVoiceTurnExecutor(
         messages: [{ role: 'user', parts: [{ text }] }],
         sessionId: req.conversationId,
         pairingId: req.ownerKey === 'legacy' ? null : req.ownerKey,
+        googleSub: req.googleSub ?? null,
       },
       { onEvent: req.onEvent },
     );

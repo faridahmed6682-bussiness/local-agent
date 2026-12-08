@@ -436,7 +436,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
  * Decision 1 is the ONLY decision routed through the Decisions API. */
 export const DECISION_MIN_CONFIDENCE = 0.6;
 
-export async function classifyWithDecision(prompt: string, ownerKey?: string): Promise<'casual' | 'task' | null> {
+export async function classifyWithDecision(prompt: string, ownerKey?: string, googleSub?: string | null): Promise<'casual' | 'task' | null> {
   if (process.env.GEMINI_DECISION_ENABLED === '0' || process.env.GEMINI_DECISION_ENABLED === 'false') return null;
   try {
     const { answers } = await decideWithGemini({
@@ -455,6 +455,7 @@ export async function classifyWithDecision(prompt: string, ownerKey?: string): P
       // R1 M2: the Decision call runs on the caller's own keys (+ shared
       // env keys) — the first pool key is no longer any pairing's key.
       ownerKey,
+      googleSub,
     });
     const answer = answers.intent;
     if (answer.type !== 'choice') return null;
@@ -467,9 +468,7 @@ export async function classifyWithDecision(prompt: string, ownerKey?: string): P
     // F12c: a coded pool/identity read failure is honest infrastructure
     // news, never a "no confident answer" — do not swallow it into null
     // (the caller would then run the chat classifier and swallow it
-    // again as 'task'). Today the Decision path cannot produce one (it
-    // never reads the pool with a googleSub), but the contract must
-    // hold if that changes. Any other failure still returns null.
+    // again as 'task').
     if (isKeyPoolReadFailed(err) || isGoogleIdentityReadError(err)) throw err;
     return null;
   }
@@ -487,7 +486,7 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string, g
   // it returns null and the cheap-model classifier below runs exactly as
   // before — the Decision path can never change the outcome, only skip
   // the chat call when it answers confidently.
-  const fast = await classifyWithDecision(prompt, ownerKey);
+  const fast = await classifyWithDecision(prompt, ownerKey, googleSub);
   if (fast) return fast;
   try {
     const chain = chatChain();

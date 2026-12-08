@@ -726,7 +726,22 @@ export default function App() {
     if (googleAuth.loading || restoreAttemptedRef.current) return;
     restoreAttemptedRef.current = true;
     if (!googleAuth.user) {
-      restoreServerKeysFromLocal().catch(() => {});
+      void (async () => {
+        try {
+          const meRes = await fetch('/api/auth/me', { credentials: 'include' });
+          const me = meRes.ok ? ((await meRes.json()) as { pairingId?: string | null }) : null;
+          if (!me?.pairingId) {
+            const cfgRes = await fetch('/api/google/config', { credentials: 'include' });
+            const cfg = cfgRes.ok ? ((await cfgRes.json()) as { configured?: boolean }) : null;
+            if (cfg && cfg.configured === false) {
+              await fetch('/api/auth/local-session', { method: 'POST', credentials: 'include' });
+            }
+          }
+        } catch {
+          // Best-effort — restoreServerKeysFromLocal handles network retries quietly.
+        }
+        await restoreServerKeysFromLocal().catch(() => {});
+      })();
     }
   }, [googleAuth.loading, googleAuth.user]);
 

@@ -26,6 +26,8 @@ import { recordChatTurn } from './perChatMemory.ts';
 import { bindVoiceConversationId } from './voiceLive.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
+import { isKeyPoolReadFailed } from './userKeyPools.ts';
 
 /** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
  * C4 (2026-12-02): the 2.5 preview TTS models shut down 18 Dec 2026 —
@@ -68,10 +70,14 @@ export interface TtsKeyStore {
   release(apiKey: string, holder: string): Promise<void>;
 }
 
-export const defaultTtsKeyStore: TtsKeyStore = {
-  lease: (key, holder) => leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS),
-  release: (key, holder) => releaseKey('gemini', key, holder),
-};
+export function createScopedTtsKeyStore(ownerUid?: string | null): TtsKeyStore {
+  return {
+    lease: (key, holder) => leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, ownerUid),
+    release: (key, holder) => releaseKey('gemini', key, holder, ownerUid),
+  };
+}
+
+export const defaultTtsKeyStore: TtsKeyStore = createScopedTtsKeyStore();
 
 export interface TtsResult {
   audioBase64: string;
@@ -98,6 +104,8 @@ export interface SpeakOptions {
   /** R1 M2: the calling pairing's owner key — scopes the Gemini pool
    * to the caller's own keys (+ shared env keys). */
   ownerKey?: string;
+  /** Signed-in Firebase Auth uid for per-user Firestore pools & keyState. */
+  googleSub?: string | null;
   /** Test seam: key list override (defaults to the modelChain pool). */
   keys?: string[];
   /** Test seam: fetch implementation (defaults to global fetch). */
@@ -237,7 +245,23 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   const spoken = clean.slice(0, MAX_TTS_CHARS);
   const fetchImpl = opts.fetchImpl ?? fetch;
 
-  const allKeys = opts.keys ?? (await listProviderKeys('gemini', opts.ownerKey));
+  const ownerUid = opts.googleSub ?? undefined;
+  let allKeys: string[];
+  try {
+    allKeys = opts.keys ?? (
+      opts.googleSub
+        ? await listProviderKeys('gemini', opts.ownerKey, { googleSub: opts.googleSub })
+        : await listProviderKeys('gemini', opts.ownerKey)
+    );
+  } catch (err: unknown) {
+    if (isGoogleIdentityReadError(err)) {
+      throw new TtsUpstreamError(500, 'Could not verify sign-in — please try again.');
+    }
+    if (isKeyPoolReadFailed(err)) {
+      throw new TtsUpstreamError(500, 'Could not read your key pool — please try again.');
+    }
+    throw err;
+  }
   if (!allKeys.length) {
     throw new TtsUpstreamError(
       400,
@@ -249,7 +273,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // request's time budget.
   const keys: string[] = [];
   for (const key of allKeys) {
-    if (await isKeyUsable('gemini', key)) keys.push(key);
+    if (await isKeyUsable('gemini', key, ownerUid)) keys.push(key);
   }
   if (!keys.length) {
     throw new TtsUpstreamError(
@@ -266,7 +290,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // Audit A20 M75: one holder per call; each attempt leases its key and
   // releases it right after, so TTS never shares a key with a live call.
   const holder = `tts-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const keyStore = opts.keyStore ?? defaultTtsKeyStore;
+  const keyStore = opts.keyStore ?? (ownerUid ? createScopedTtsKeyStore(ownerUid) : defaultTtsKeyStore);
   outer: for (const model of TTS_MODELS) {
     for (const key of keys) {
       // Audit A20 M76: never start a new attempt past the deadline.
@@ -277,7 +301,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       if (!leased) continue;
       try {
         const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
-        await recordKeySuccess('gemini', key).catch(() => undefined);
+        await recordKeySuccess('gemini', key, {}, ownerUid).catch(() => undefined);
         return result;
       } catch (err: unknown) {
         if (!(err instanceof TtsUpstreamError)) {
@@ -298,12 +322,12 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
             status: err.status,
             retryAfter: err.retryAfter,
             message: err.message,
-          }).catch(() => undefined);
+          }, ownerUid).catch(() => undefined);
           // R2-F05: a 401 means the key itself is invalid — the chat
           // path permanently disables such keys (router Phase 4A), so
           // TTS must too instead of a 24 h park that retries a dead key.
           if (err.status === 401) {
-            await disableKey('gemini', key, INVALID_KEY_MESSAGE).catch(() => undefined);
+            await disableKey('gemini', key, INVALID_KEY_MESSAGE, ownerUid).catch(() => undefined);
           }
         }
         // Other 4xx: bad request, not a bad key — move on unrecorded.
@@ -354,6 +378,8 @@ export interface VoiceSpeakHandlerDeps {
   /** Test seam: the caller's owner key (defaults to the pairing on the
    * request — legacy when there is none). */
   ownerKey?: string;
+  /** Test seam: explicit Firebase Auth uid (defaults to pairing identity). */
+  googleSub?: string | null;
   /** Test seam: per-chat-memory recorder (defaults to recordChatTurn).
    * Audit A20 H35: the handler passes the caller's owner key as the 3rd
    * argument so the merge branch's recordChatTurn accepts the turn for a
@@ -398,8 +424,23 @@ export async function handleVoiceSpeak(
     // R1 M2: the voice turn runs on the caller's own Gemini keys (+
     // shared env keys) — the same owner key is reused below for the
     // per-chat memory record.
-    const ownerKey = deps.ownerKey ?? ownerKeyForPairing(resolvePairingId(req));
-    const result = await speakText(text, { voice, ownerKey });
+    const pairingId = resolvePairingId(req);
+    const ownerKey = deps.ownerKey ?? ownerKeyForPairing(pairingId);
+    let googleSub: string | null = deps.googleSub ?? null;
+    if (deps.googleSub === undefined && pairingId) {
+      try {
+        googleSub = (await getGoogleIdentity(pairingId))?.uid ?? null;
+      } catch (err: unknown) {
+        if (isGoogleIdentityReadError(err)) {
+          res.status(500).json({ error: 'Could not verify sign-in — please try again.' });
+          return;
+        }
+        googleSub = null;
+      }
+    }
+    const result = googleSub
+      ? await speakText(text, { voice, ownerKey, googleSub })
+      : await speakText(text, { voice, ownerKey });
     // Voice turn in per-chat memory (best-effort, never blocks the audio):
     // the orchestrator already records the turn itself, but a casual
     // no-work voice turn records nothing there unless a summary refresh
@@ -430,7 +471,7 @@ export async function handleVoiceSpeak(
     });
   } catch (err: unknown) {
     if (err instanceof TtsUpstreamError) {
-      res.status(err.status === 429 ? 429 : err.status === 400 ? 400 : 502).json({
+      res.status(err.status === 429 ? 429 : err.status === 400 ? 400 : err.status === 500 ? 500 : 502).json({
         // SEC-L10: scrub at the client-facing boundary too — the message
         // is built from upstream text (see upstreamErrorMessage) and
         // from local failures, neither of which may carry key material.

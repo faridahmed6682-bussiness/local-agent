@@ -140,6 +140,9 @@ import { recordChatTurn } from './perChatMemory.ts';
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
 import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
+import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
+import { isKeyPoolReadFailed } from './userKeyPools.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import type { HistoryTurn } from './intentGate.ts';
 
 /** One progress event from an executed voice turn (a parsed SSE event
@@ -159,6 +162,8 @@ export interface VoiceTurnRequest {
   conversationId: string;
   /** Owner key of the caller ('legacy' or the pairing id). */
   ownerKey: string;
+  /** Verified Firebase Auth uid for the caller, or null when signed out. */
+  googleSub?: string | null;
   /** Recent turns of this call, for the mid-task confirmation check. */
   history?: HistoryTurn[];
   /** True once any earlier turn of this call executed a task. */
@@ -451,9 +456,14 @@ export function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage
 // permanently disabled the key via disableKey below. Only a real
 // HTTP-error phrase may now yield a status from the message.
 // ---------------------------------------------------------------------------
-export function classifyLiveError(err: unknown): { status?: number; message: string } {
+const LIVE_MODEL_ERROR_RE =
+  /(?:is\s+not\s+found\s+for\s+api\s+version|not\s+supported\s+for\s+bidiGenerateContent|unsupported\s+model|model[^.\n]{0,60}not\s+found|unknown\s+model|invalid\s+argument)/i;
+const LIVE_KEY_OR_QUOTA_ERROR_RE =
+  /(?:api[_\s]*key|unauthenticated|permission[_\s]*denied|quota|resource[_\s]*exhausted|rate\s*limit|too\s+many\s+requests|billing)/i;
+
+export function classifyLiveError(err: unknown): { status?: number; message: string; isModelError?: boolean } {
   const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
-  const message = typeof e?.message === 'string' && e.message ? e.message : 'Live error';
+  const message = scrubKeyMaterial(typeof e?.message === 'string' && e.message ? e.message : 'Live error');
   let status: number | undefined;
   if (typeof e?.status === 'number') status = e.status;
   else if (typeof e?.code === 'number') status = e.code;
@@ -468,7 +478,13 @@ export function classifyLiveError(err: unknown): { status?: number; message: str
       /\b(401|429|404|500|502|503)\b\s*(unauthorized|too many requests|not found|internal server error|bad gateway|service unavailable)\b/i.exec(message);
     if (m) status = Number(m[1]);
   }
-  return { status, message };
+  const isModelError =
+    status === 404 ||
+    (((status === 1007 || status === 1008 || status === undefined) &&
+      LIVE_MODEL_ERROR_RE.test(message) &&
+      !LIVE_KEY_OR_QUOTA_ERROR_RE.test(message)) ||
+      (status === 400 && /models\/[^\s]*\s+is\s+not\s+found|not\s+supported\s+for\s+bidiGenerateContent/i.test(message)));
+  return { status, message, ...(isModelError ? { isModelError: true } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -490,24 +506,28 @@ export interface LiveKeyStore {
   recordFailure(apiKey: string, status?: number, message?: string | null): Promise<void>;
 }
 
-export const defaultLiveKeyStore: LiveKeyStore = {
-  isUsable: (key) => isKeyUsable('gemini', key),
-  isOverBudget: (key) => isKeyOverDailyBudget('gemini', key),
-  lease: (key, holder) => leaseKey('gemini', key, holder, KEY_LEASE_TTL_MS),
-  release: (key, holder) => releaseKey('gemini', key, holder),
-  reserveDailyUse: (key) => reserveDailyUse('gemini', key),
-  refundDailyUse: (key) => refundDailyUse('gemini', key),
-  recordSuccess: (key, opts) => recordKeySuccess('gemini', key, { alreadyReserved: opts?.alreadyReserved }).then(() => undefined),
-  recordFailure: (key, status, message) =>
-    recordKeyFailure('gemini', key, { status, message })
-      .then(async () => {
-        // R2-F05: a 401 means the key itself is invalid — the chat path
-        // permanently disables such keys (router Phase 4A); a 24 h park
-        // here would keep retrying a dead key every day.
-        if (status === 401) await disableKey('gemini', key, INVALID_KEY_MESSAGE).catch(() => undefined);
-      })
-      .then(() => undefined),
-};
+export function createScopedLiveKeyStore(ownerUid?: string | null): LiveKeyStore {
+  return {
+    isUsable: (key) => isKeyUsable('gemini', key, ownerUid),
+    isOverBudget: (key) => isKeyOverDailyBudget('gemini', key, ownerUid),
+    lease: (key, holder) => leaseKey('gemini', key, holder, KEY_LEASE_TTL_MS, ownerUid),
+    release: (key, holder) => releaseKey('gemini', key, holder, ownerUid),
+    reserveDailyUse: (key) => reserveDailyUse('gemini', key, ownerUid),
+    refundDailyUse: (key) => refundDailyUse('gemini', key, ownerUid),
+    recordSuccess: (key, opts) => recordKeySuccess('gemini', key, { alreadyReserved: opts?.alreadyReserved }, ownerUid).then(() => undefined),
+    recordFailure: (key, status, message) =>
+      recordKeyFailure('gemini', key, { status, message }, ownerUid)
+        .then(async () => {
+          // R2-F05: a 401 means the key itself is invalid — the chat path
+          // permanently disables such keys (router Phase 4A); a 24 h park
+          // here would keep retrying a dead key every day.
+          if (status === 401) await disableKey('gemini', key, INVALID_KEY_MESSAGE, ownerUid).catch(() => undefined);
+        })
+        .then(() => undefined),
+  };
+}
+
+export const defaultLiveKeyStore: LiveKeyStore = createScopedLiveKeyStore();
 
 export interface LiveRecorder {
   /** Normal chat-history path (saveChatTurn) — the transcript survives. */
@@ -555,7 +575,14 @@ export interface LiveConnectInput {
 export type LiveConnectFn = (input: LiveConnectInput) => Promise<LiveSessionHandle>;
 
 export function defaultLiveConnect(input: LiveConnectInput): Promise<LiveSessionHandle> {
-  const ai = new GoogleGenAI({ apiKey: input.apiKey });
+  const ai = new GoogleGenAI({
+    apiKey: input.apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+  let setupCompleteSeen = false;
   return ai.live
     .connect({
       model: input.model,
@@ -565,12 +592,25 @@ export function defaultLiveConnect(input: LiveConnectInput): Promise<LiveSession
           input.callbacks.onopen?.();
         },
         onmessage: (msg: LiveServerMessage) => {
+          if (msg.setupComplete) setupCompleteSeen = true;
           input.callbacks.onmessage(mapLiveServerMessage(msg));
         },
         onerror: (e) => {
-          input.callbacks.onerror?.(new Error(e.message || 'Live connection error'));
+          input.callbacks.onerror?.(new Error(scrubKeyMaterial(e.message || 'Live connection error')));
         },
-        onclose: () => {
+        onclose: (e?: { code?: number; reason?: string }) => {
+          if (!setupCompleteSeen) {
+            const code = typeof e?.code === 'number' ? e.code : undefined;
+            const reason = typeof e?.reason === 'string' ? scrubKeyMaterial(e.reason.trim()) : '';
+            if (reason || (code !== undefined && code !== 1000 && code !== 1001 && code !== 1005)) {
+              const detail = reason
+                ? (code !== undefined ? `WS ${String(code)}: ${reason}` : reason)
+                : `WS close ${String(code)}`;
+              const err = new Error(detail) as Error & { code?: number };
+              if (code !== undefined) err.code = code;
+              input.callbacks.onerror?.(err);
+            }
+          }
           input.callbacks.onclose?.();
         },
       },
@@ -600,6 +640,9 @@ export interface VoiceLiveOptions {
   keyStore?: LiveKeyStore;
   connectLive?: LiveConnectFn;
   recorder?: LiveRecorder;
+  /** Test seam / explicit signed-in Firebase Auth uid. In production,
+   * start() resolves this server-side from the pairing's stored identity. */
+  googleSub?: string | null;
   /** Live-call execution (2026-12-03): runs a spoken turn through the
    * typed-message path (voiceTaskBridge.ts). Unset = transcript only,
    * the pre-2026-12-03 behaviour — tests that do not inject it keep
@@ -678,7 +721,7 @@ export class VoiceLiveSession {
   /** Audit A20 C3: the client drives its speaking UI from this — true
    * from the first model-audio part until turn-complete / interrupted. */
   private speaking = false;
-  private setupWaiter: ((result: { ok: boolean; status?: number; message?: string }) => void) | null = null;
+  private setupWaiter: ((result: { ok: boolean; status?: number; message?: string; isModelError?: boolean }) => void) | null = null;
   /** R4 voice R4-1 / R5 voice R5-1: attempt epoch — incremented per
    * attemptConnect, so a late message/handle/error/close from an
    * already-failed attempt can be told apart from the current
@@ -689,6 +732,10 @@ export class VoiceLiveSession {
   private ready = false;
   private conversationId = 'default';
   private readonly ownerKey: string;
+  private readonly pairingId: string | null;
+  private readonly hasInjectedListKeys: boolean;
+  private readonly hasInjectedKeyStore: boolean;
+  private resolvedGoogleSub: string | null | undefined;
   private userLines: string[] = [];
   private assistantLines: string[] = [];
   private pendingUser = '';
@@ -724,18 +771,32 @@ export class VoiceLiveSession {
    * duplicates are dropped so the call bar does not flicker. */
   private lastActionStatus = '';
 
-  constructor(socket: WebSocket, options: VoiceLiveOptions = {}, conversationId?: string, ownerKey?: string) {
+  constructor(
+    socket: WebSocket,
+    options: VoiceLiveOptions = {},
+    conversationId?: string,
+    ownerKey?: string,
+    pairingId?: string | null,
+  ) {
     this.socket = socket;
     this.deps = resolveDeps(options);
     this.id = `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.holder = `voice-live:${this.id}`;
     this.ownerKey = ownerKeyForPairing(ownerKey);
-    // R1 M2: the default key list is the SESSION owner's pool — a live
-    // call must not burn another pairing's dashboard/secrets keys (the
-    // bare readGeminiKeysFromStores default is env-only since R3 L1).
-    // A caller-supplied listKeys (tests) is used as-is.
+    this.pairingId = pairingId !== undefined
+      ? pairingId
+      : (this.ownerKey && this.ownerKey !== 'legacy' ? this.ownerKey : null);
+    this.hasInjectedListKeys = Boolean(options.listKeys);
+    this.hasInjectedKeyStore = Boolean(options.keyStore);
+    this.resolvedGoogleSub = options.googleSub !== undefined ? options.googleSub : undefined;
+    // R1 M2: the default key list is the SESSION owner's pool (plus the
+    // signed-in account's Firestore pool when googleSub resolves) — a
+    // live call must not burn another pairing's dashboard/secrets keys.
     if (!options.listKeys) {
-      this.deps.listKeys = () => readGeminiKeysFromStores(this.ownerKey);
+      this.deps.listKeys = () =>
+        this.resolvedGoogleSub
+          ? readGeminiKeysFromStores(this.ownerKey, { googleSub: this.resolvedGoogleSub })
+          : readGeminiKeysFromStores(this.ownerKey);
     }
     // S18-M3: a foreign conversationId never lands here — an unusable
     // id falls back to the caller's own default conversation.
@@ -762,6 +823,25 @@ export class VoiceLiveSession {
   // -- setup ---------------------------------------------------------------
   async start(): Promise<void> {
     this.armWatchdog();
+    if (this.resolvedGoogleSub === undefined) {
+      if (this.pairingId) {
+        try {
+          const identity = await getGoogleIdentity(this.pairingId);
+          this.resolvedGoogleSub = identity?.uid ?? null;
+        } catch (err) {
+          if (isGoogleIdentityReadError(err)) {
+            await this.failSetup('identity-read-failed', 'Could not verify your sign-in — please try again.');
+            return;
+          }
+          this.resolvedGoogleSub = null;
+        }
+      } else {
+        this.resolvedGoogleSub = null;
+      }
+    }
+    if (!this.hasInjectedKeyStore && this.resolvedGoogleSub) {
+      this.deps.keyStore = createScopedLiveKeyStore(this.resolvedGoogleSub);
+    }
     const result = await this.connectWithFailover();
     if (this.isClosed()) return;
     if (result.ok) return; // ready: setupComplete cleared the watchdog
@@ -811,12 +891,32 @@ export class VoiceLiveSession {
     for (;;) {
       let keys: string[] = [];
       try {
-        keys = await this.deps.listKeys();
+        keys = this.hasInjectedListKeys
+          ? await this.deps.listKeys()
+          : this.resolvedGoogleSub
+            ? await readGeminiKeysFromStores(this.ownerKey, { googleSub: this.resolvedGoogleSub })
+            : await readGeminiKeysFromStores(this.ownerKey);
       } catch (err) {
         console.error('[voice-live] Could not list Gemini keys:', err);
+        if (isGoogleIdentityReadError(err)) {
+          return {
+            ok: false,
+            code: 'identity-read-failed',
+            message: 'Could not verify your sign-in — please try again.',
+          };
+        }
+        if (isKeyPoolReadFailed(err)) {
+          return {
+            ok: false,
+            code: 'pool-read-failed',
+            message: 'Could not read your key pool — please try again.',
+          };
+        }
       }
       if (keys.length > 0) anyKeysListed = true;
       let triedAny = false;
+      let allAttemptsModelErrors = true;
+      let lastModelErrorMessage = '';
       for (const model of this.deps.models) {
         for (const key of keys) {
           if (this.isClosed() || Date.now() >= deadline) {
@@ -874,8 +974,21 @@ export class VoiceLiveSession {
           } catch {
             /* already closed */
           }
-          // 401/429 (or any failure): park the key per keyState rules and
-          // move on — the call must never die on one key/model.
+          if (attempt.isModelError) {
+            // Model-level failure (404 / WS 1008 not found or unsupported
+            // for bidiGenerateContent): no key will work on this model,
+            // so release this key WITHOUT parking it and move on to the
+            // next model with all healthy keys intact.
+            if (attempt.message) lastModelErrorMessage = attempt.message;
+            await this.releaseLease();
+            if (Date.now() >= deadline) {
+              return { ok: false, code: 'setup-timeout', message: 'Live session did not open within 20 s — falling back to push-to-talk.' };
+            }
+            break;
+          }
+          allAttemptsModelErrors = false;
+          // 401/429 (or any key/transient failure): park the key per
+          // keyState rules and move on — the call must never die on one key/model.
           await this.deps.keyStore
             .recordFailure(key, attempt.status, attempt.message)
             .catch(() => undefined);
@@ -901,6 +1014,13 @@ export class VoiceLiveSession {
           message: 'All Gemini keys are busy or cooling down — try again shortly.',
         };
       }
+      if (allAttemptsModelErrors) {
+        return {
+          ok: false,
+          code: 'model-unavailable',
+          message: scrubKeyMaterial(lastModelErrorMessage) || 'No configured Gemini Live model is available right now — falling back to push-to-talk.',
+        };
+      }
       // Whole round failed (transient Google failure / Render waking up):
       // back off and retry while the watchdog budget remains.
       const delay = this.deps.retryDelaysMs[Math.min(round, this.deps.retryDelaysMs.length - 1)];
@@ -923,17 +1043,19 @@ export class VoiceLiveSession {
     apiKey: string,
     model: string,
     deadline: number,
-  ): Promise<{ ok: boolean; status?: number; message?: string }> {
+  ): Promise<{ ok: boolean; status?: number; message?: string; isModelError?: boolean }> {
     return new Promise((resolve) => {
       // R4 voice R4-1: attempt epoch — captured by the callbacks and
       // the .then below, so a stale attempt's messages/handles are
       // recognised as stale once the failover loop has moved on.
       const epoch = ++this.setupEpoch;
       let settled = false;
+      const remaining = Math.max(0, deadline - Date.now());
+      const attemptTimeoutMs = this.deps.watchdogMs >= 10_000 ? Math.min(remaining, 7000) : remaining;
       const timer = setTimeout(() => {
         settle({ ok: false, message: 'Live connect timed out before setup.' });
-      }, Math.max(0, deadline - Date.now()));
-      const settle = (result: { ok: boolean; status?: number; message?: string }): void => {
+      }, attemptTimeoutMs);
+      const settle = (result: { ok: boolean; status?: number; message?: string; isModelError?: boolean }): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -962,7 +1084,12 @@ export class VoiceLiveSession {
               if (epoch !== this.setupEpoch) return;
               const classified = classifyLiveError(err);
               if (!this.ready) {
-                settle({ ok: false, status: classified.status, message: classified.message });
+                settle({
+                  ok: false,
+                  status: classified.status,
+                  message: classified.message,
+                  ...(classified.isModelError ? { isModelError: true } : {}),
+                });
               } else {
                 this.sendToBrowser({
                   type: 'error',
@@ -1018,7 +1145,12 @@ export class VoiceLiveSession {
         })
         .catch((err: unknown) => {
           const classified = classifyLiveError(err);
-          settle({ ok: false, status: classified.status, message: classified.message });
+          settle({
+            ok: false,
+            status: classified.status,
+            message: classified.message,
+            ...(classified.isModelError ? { isModelError: true } : {}),
+          });
         });
     });
   }
@@ -1291,6 +1423,7 @@ export class VoiceLiveSession {
         text: taskText,
         conversationId: this.conversationId,
         ownerKey: this.ownerKey,
+        googleSub: this.resolvedGoogleSub ?? null,
         history: this.buildHistoryForGate(),
         calledAnyTool: this.executedUserTexts.size > 0,
         onEvent: (ev) => {
@@ -1397,7 +1530,7 @@ export class VoiceLiveSession {
     if (this.isClosed()) return;
     this.clearWatchdog();
     await this.releaseLease();
-    this.sendToBrowser({ type: 'error', code, message, fallback: 'push-to-talk' });
+    this.sendToBrowser({ type: 'error', code, message: scrubKeyMaterial(message), fallback: 'push-to-talk' });
     await this.close('setup-failed');
   }
 
@@ -1646,7 +1779,8 @@ export function attachVoiceLive(
     // second pairing holds at most 2 calls and can never lock the
     // owner out. Bearer/?token= clients carry no pairing cookie, so
     // they count as the legacy owner.
-    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+    const pairingId = resolvePairingId(req);
+    const ownerKey = ownerKeyForPairing(pairingId);
     const ownSessions = [...liveSessions].filter((s) => s.getOwnerKey() === ownerKey).length;
     // Audit A20 H33: the global cap binds FIRST — the per-pairing check
     // alone let owner (4) + a second pairing (2) hold 6 sessions on a
@@ -1677,7 +1811,7 @@ export function attachVoiceLive(
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      const session = new VoiceLiveSession(ws, options, conversationId, ownerKey);
+      const session = new VoiceLiveSession(ws, options, conversationId, ownerKey, pairingId);
       liveSessions.add(session);
       ws.on('message', (data) => {
         session.handleBrowserMessage(data);
