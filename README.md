@@ -30,6 +30,7 @@ pkg install nodejs-lts git
 git clone <this-repo> website-builder-agent
 cd website-builder-agent
 npm install
+export WBA_LOCAL_ONLY=true   # phone/Termux use only: use the local llama-server model; without it the site runs in cloud mode and uses the dashboard key pool
 npm run dev
 termux-wake-lock   # keep it awake in a second session
 ```

@@ -2,7 +2,9 @@
 // Single source of truth for the pinned local model in the website-builder-agent-local repo.
 // The user runs Qwen2.5-Coder-1.5B-Instruct Q4_K_M in Termux via llama-server; the site talks to
 // its OpenAI-compatible API (GET {base}/models, POST {base}/chat/completions).
-// No cloud provider (Gemini/Groq/OpenRouter) is ever called from the agent routes in this repo.
+// Local-only is OPT-IN via WBA_LOCAL_ONLY=true (phone/Termux use). By default the agent runs
+// in cloud mode and uses the Gemini/Groq/OpenRouter key pool — that is what the Render
+// deployment needs, because the phone's localhost is unreachable from Render.
 
 export const LOCAL_MODEL_ID = 'Qwen2.5-Coder-1.5B-Instruct';
 export const LOCAL_MODEL_FILE = 'Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf';
@@ -10,9 +12,11 @@ export const DEFAULT_LOCAL_BASE_URL = 'http://127.0.0.1:8080/v1';
 /** Id of the synthetic local key the orchestrator injects in place of the cloud pool. */
 export const LOCAL_KEY_ID = 'local_termux_model';
 
-/** Hard-coded true in this repo: the agent runs only on the local Termux model. */
+/** Local-only mode: true only when WBA_LOCAL_ONLY=true (phone/Termux use).
+ * Default (unset/anything else) is cloud mode: turns and chat use the
+ * provider key pool, and no local endpoint is contacted. */
 export function isLocalOnly(): boolean {
-  return true;
+  return process.env.WBA_LOCAL_ONLY === 'true';
 }
 
 /**

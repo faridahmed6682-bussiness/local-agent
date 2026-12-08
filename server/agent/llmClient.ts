@@ -381,11 +381,13 @@ export interface ChatOnceOptions {
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
 export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
-  // LOCAL-ONLY (website-builder-agent-local repo): every model call goes to
-  // the user's Termux llama-server — no cloud provider is ever contacted.
+  // LOCAL-ONLY MODE (WBA_LOCAL_ONLY=true): every model call goes to the
+  // user's Termux llama-server — no cloud provider is ever contacted.
   // The local endpoint is OpenAI-compatible, so the external path below
   // serves it unchanged, with the pinned model, no API key and no
-  // reasoning_effort (llama-server takes none).
+  // reasoning_effort (llama-server takes none). In cloud mode (default)
+  // the external path / embedded router below serves the requested chain
+  // from the key pool instead.
   const localOnly = isLocalOnly();
   const baseUrl = localOnly
     ? resolveLocalBaseUrl(opts.localBaseUrl ?? null)

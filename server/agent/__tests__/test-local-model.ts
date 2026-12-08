@@ -207,9 +207,22 @@ await check('E4: unparseable base URL returns ok:false without any fetch', async
   assert.deepStrictEqual(seenUrls, []);
 });
 
-// --- F. pinned constants ---
-await check('F1: repo is pinned to the single Termux model', () => {
-  assert.strictEqual(isLocalOnly(), true);
+// --- F. pinned constants + local-only opt-in ---
+await check('F1: local-only is opt-in via WBA_LOCAL_ONLY (default off)', () => {
+  const saved = process.env.WBA_LOCAL_ONLY;
+  try {
+    delete process.env.WBA_LOCAL_ONLY;
+    assert.strictEqual(isLocalOnly(), false);
+    process.env.WBA_LOCAL_ONLY = 'true';
+    assert.strictEqual(isLocalOnly(), true);
+    process.env.WBA_LOCAL_ONLY = 'false';
+    assert.strictEqual(isLocalOnly(), false);
+    process.env.WBA_LOCAL_ONLY = '1';
+    assert.strictEqual(isLocalOnly(), false);
+  } finally {
+    if (saved === undefined) delete process.env.WBA_LOCAL_ONLY;
+    else process.env.WBA_LOCAL_ONLY = saved;
+  }
   assert.strictEqual(LOCAL_MODEL_ID, 'Qwen2.5-Coder-1.5B-Instruct');
   assert.strictEqual(LOCAL_MODEL_FILE, 'Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf');
   assert.strictEqual(DEFAULT_LOCAL_BASE_URL, 'http://127.0.0.1:8080/v1');
