@@ -1207,8 +1207,8 @@ export async function runParallelCoders(opts: {
   sendEvent?: (data: Record<string, unknown>) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
-  /** Coder engine for the first attempt ('chat' default). The
-   * wrote-nothing retry always runs on the cheap CHAT chain, whatever
+  /** Coder engine for the first attempt ('antigravity' default).
+   * The wrote-nothing retry always runs on the cheap CHAT chain, whatever
    * the engine — an Antigravity failure never triggers a second remote
    * interaction. */
   coderEngine?: CoderEngine;
@@ -1279,7 +1279,11 @@ export async function runParallelCoders(opts: {
       // pinned key failed (R1 M2 residual). The per-part call below
       // also passes ownerKey in opts; the construction-time value is
       // the one the adapter's key list uses.
-      (opts.coderEngine === 'antigravity' ? antigravityCoderFn({ ownerKey: runOwnerKey, googleSub: runGoogleSub }) : defaultCoderFn);
+      // 2026-12-08 (local): website builds default to the Antigravity
+      // coder (no site-side tool calls for the coding part) unless the
+      // caller explicitly asks for 'chat'. The retry below still uses
+      // the cheap chat chain as the fallback.
+      ((opts.coderEngine ?? 'antigravity') === 'antigravity' ? antigravityCoderFn({ ownerKey: runOwnerKey, googleSub: runGoogleSub }) : defaultCoderFn);
     // The retry below always runs on the cheap CHAT chain
     // (retryCoderFn), never a second Antigravity interaction — even
     // when the first attempt ran on Antigravity, the fallback is the
@@ -1451,7 +1455,7 @@ export async function runParallelCoders(opts: {
       // retry ran unpinned — say so, never assert the first attempt's
       // key for a retry that ran under different pinning.
       const retryKey = attempt > 1 ? retryKeyByPart.get(i) : undefined;
-      const engine = attempt > 1 ? 'chat' : (opts.coderEngine ?? 'chat');
+      const engine = attempt > 1 ? 'chat' : (opts.coderEngine ?? 'antigravity');
       const keyLabel = attempt > 1
         ? (retryKey ? `${retryKey.provider}/${retryKey.id}` : 'unpinned')
         : `${keys[i].provider}/${keys[i].id}`;
